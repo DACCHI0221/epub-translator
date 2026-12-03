@@ -60,33 +60,11 @@ fn compute_retry_temp(profile: &ModelProfile, stage_idx: usize) -> Option<f32> {
 }
 
 fn ttft_timeout_for_model(
-    model_id: &str,
-    thinking_level: Option<&str>,
-    approx_tokens: f64,
+    _model_id: &str,
+    _thinking_level: Option<&str>,
+    _approx_tokens: f64,
 ) -> Duration {
-    let lower = model_id.to_ascii_lowercase();
-    let think = thinking_level
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    let base_secs: u64 = if lower.contains("hydrogen")
-        || lower.contains("pro")
-        || think == "medium"
-        || think == "high"
-    {
-        60
-    } else if lower.contains("lite") && think == "minimal" {
-        25
-    } else {
-        35
-    };
-    let prompt_bonus: u64 = if approx_tokens >= 16_000.0 {
-        15
-    } else if approx_tokens >= 8_000.0 {
-        8
-    } else {
-        0
-    };
-    Duration::from_secs(base_secs + prompt_bonus)
+    Duration::from_secs(10)
 }
 
 fn count_unblocked_pairs(
@@ -1323,30 +1301,26 @@ mod tests {
     }
 
     #[test]
-    fn test_ttft_timeout_scales_by_model_and_tokens() {
+    fn test_ttft_timeout_uniform_10s() {
         assert_eq!(
             ttft_timeout_for_model("gemini-3.5-flash-lite", Some("minimal"), 2000.0),
-            Duration::from_secs(25)
+            Duration::from_secs(10)
         );
         assert_eq!(
             ttft_timeout_for_model("gemini-3.5-flash-lite", Some("minimal"), 18_000.0),
-            Duration::from_secs(40)
+            Duration::from_secs(10)
         );
         assert_eq!(
             ttft_timeout_for_model("gemini-3.7-flash", Some("low"), 3000.0),
-            Duration::from_secs(35)
+            Duration::from_secs(10)
         );
         assert_eq!(
-            ttft_timeout_for_model("gemini-3.7-flash", Some("low"), 20_000.0),
-            Duration::from_secs(50)
-        );
-        assert_eq!(
-            ttft_timeout_for_model("gemini-3-flash-preview", Some("high"), 3000.0),
-            Duration::from_secs(60)
+            ttft_timeout_for_model("gemini-3-flash-preview", Some("high"), 20_000.0),
+            Duration::from_secs(10)
         );
         assert_eq!(
             ttft_timeout_for_model("gemini-4-hydrogen", None, 20_000.0),
-            Duration::from_secs(75)
+            Duration::from_secs(10)
         );
     }
 }

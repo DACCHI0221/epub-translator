@@ -1,6 +1,6 @@
 [package]
 name = "epub-translator"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Fast native Windows EPUB translator with Kobo/Kindle bilingual support"
 
