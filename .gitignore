@@ -1,0 +1,14 @@
+.cargo/config.toml
+epub_translation_config.json
+sessions/
+logs/
+target/
+*.epub
+dist/app/*.exe
+dist/app/*.new.exe
+dist/app/*.bak
+*.tmp
+*.part
+*.log
+Thumbs.db
+.DS_Store

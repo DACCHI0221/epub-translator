@@ -1,0 +1,152 @@
+use crate::models::{default_model_profiles, AppConfig, ModelProfile};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const CONFIG_FILE_NAME: &str = "epub_translation_config.json";
+
+/// Resolves the portable root directory:
+/// - If executable lives inside `<root>/app/epub-translator.exe`, returns `<root>`.
+/// - If running via `cargo run` from `target/...`, falls back to current working directory.
+pub fn resolve_portable_root() -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let dir_name = exe_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if dir_name == "app" {
+                if let Some(root) = exe_dir.parent() {
+                    return root.to_path_buf();
+                }
+            }
+            // If running from target/(debug|release) during development, use CWD
+            let exe_str = exe_dir.to_string_lossy().to_ascii_lowercase();
+            if exe_str.contains("target\\debug")
+                || exe_str.contains("target/debug")
+                || exe_str.contains("target\\release")
+                || exe_str.contains("target/release")
+            {
+                if let Ok(cwd) = std::env::current_dir() {
+                    return cwd;
+                }
+            }
+            return exe_dir.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn resolve_app_exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(resolve_portable_root)
+}
+
+pub fn config_file_path() -> PathBuf {
+    let root = resolve_portable_root();
+    let candidate = root.join(CONFIG_FILE_NAME);
+    if candidate.exists() {
+        return candidate;
+    }
+    // Check parent directory in case rust_app is launched from inside rust_app/
+    if let Some(parent) = root.parent() {
+        let parent_candidate = parent.join(CONFIG_FILE_NAME);
+        if parent_candidate.exists() && root.file_name().and_then(|s| s.to_str()) == Some("rust_app") {
+            return candidate;
+        }
+    }
+    candidate
+}
+
+pub fn load_config() -> AppConfig {
+    let path = config_file_path();
+    load_config_from(&path)
+}
+
+pub fn load_config_from(path: &Path) -> AppConfig {
+    if let Ok(content) = fs::read_to_string(path) {
+        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
+            if cfg.model_profiles.is_empty() {
+                let mut profiles = default_model_profiles();
+                for legacy_id in &cfg.models {
+                    let trimmed = legacy_id.trim();
+                    if !trimmed.is_empty() && !profiles.iter().any(|p| p.id == trimmed) {
+                        let mut custom = ModelProfile::custom_default(trimmed);
+                        custom.base_temp = cfg.base_temp.clamp(0.0, 2.0);
+                        custom.retry_temp = cfg.retry_temp.clamp(0.0, 1.0);
+                        custom.chunk_size = cfg.chunk_size.clamp(5, 250);
+                        profiles.push(custom);
+                    }
+                }
+                cfg.model_profiles = profiles;
+            }
+            for p in &mut cfg.model_profiles {
+                p.id = p.id.trim().to_string();
+                if p.label.trim().is_empty() {
+                    p.label = p.id.clone();
+                }
+                p.base_temp = p.base_temp.clamp(0.0, 2.0);
+                p.top_p = p.top_p.clamp(0.1, 1.0);
+                p.retry_temp = p.retry_temp.clamp(0.0, 1.0);
+                if p.max_chunk_tokens == 0 {
+                    p.max_chunk_tokens = default_model_profiles()
+                        .into_iter()
+                        .find(|d| d.id == p.id)
+                        .map(|d| d.max_chunk_tokens)
+                        .unwrap_or(24576);
+                }
+                p.max_chunk_tokens = p.max_chunk_tokens.clamp(1024, 65535);
+                p.chunk_size = p.chunk_size.clamp(5, 250);
+                p.max_chunk_chars = p.max_chunk_chars.clamp(600, 30000);
+                if p.thinking_level.trim().is_empty() {
+                    p.thinking_level = "default".to_string();
+                }
+            }
+            cfg.model_profiles.retain(|p| !p.id.is_empty());
+            if cfg.model_profiles.is_empty() {
+                cfg.model_profiles = default_model_profiles();
+            }
+            cfg.sync_legacy_fields();
+            cfg.chunk_size = cfg.chunk_size.clamp(5, 250);
+            cfg.base_temp = cfg.base_temp.clamp(0.0, 2.0);
+            cfg.retry_temp = cfg.retry_temp.clamp(0.0, 2.0);
+            cfg.api_cooldown_secs = cfg.api_cooldown_secs.clamp(0.0, 60.0);
+            cfg.bilingual.orig_font_size_em = cfg.bilingual.orig_font_size_em.clamp(0.65, 1.15);
+            cfg.reader_font_size = cfg.reader_font_size.clamp(13.0, 24.0);
+            cfg.reader_line_height = cfg.reader_line_height.clamp(1.25, 2.30);
+            cfg.reader_paragraph_spacing = cfg.reader_paragraph_spacing.clamp(6.0, 40.0);
+            return cfg;
+        }
+    }
+    AppConfig::default()
+}
+
+pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+    let path = config_file_path();
+    save_config_to(&path, cfg)
+}
+
+pub fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("설정 디렉터리 생성 실패: {e}"))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("설정 직렬화 실패: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("임시 설정 파일 쓰기 실패: {e}"))?;
+    for attempt in 0..3 {
+        if fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    let write_res = fs::write(path, json.as_bytes());
+    let _ = fs::remove_file(&tmp);
+    write_res.map_err(|e| format!("설정 파일 저장 실패: {e}"))?;
+    Ok(())
+}

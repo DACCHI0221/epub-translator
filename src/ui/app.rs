@@ -1,0 +1,2290 @@
+﻿use crate::ai::gemini::{build_http_client, verify_api_key};
+use crate::ai::noun_extractor::run_noun_extraction;
+use crate::ai::translator::{
+    derive_edited_path, run_translation_pipeline, save_doc_checkpoint, ManualAction,
+};
+use crate::config::{load_config, resolve_portable_root, save_config};
+use crate::epub::{load_epub, save_epub};
+use crate::models::{
+    default_model_profiles, AppConfig, BilingualConfig, BilingualSaveMode, EpubDocument, LogEntry,
+    LogLevel, ModelProfile, ReleaseInfo, WorkerEvent, APP_VERSION,
+};
+use crate::session::{delete_checkpoint, load_checkpoint, SessionCheckpoint};
+use crate::ui::direct_edit::{show_direct_edit_viewport, DirectEditSource, DirectEditState};
+use crate::ui::theme::{
+    action_button, ease_out_cubic, font_medium, install_fonts_and_theme, lerp_color, nav_item,
+    paint_svg_in_rect, singleline_input, status_dot_label, ButtonVariant, IconKind, ACCENT,
+    ACCENT_SOFT, BG_BASE, BG_CARD, BG_CHROME, BG_INPUT, BG_RAISED, BORDER_STRONG, CONTROL_HEIGHT,
+    ERROR, HAIRLINE_SOLID, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SUCCESS, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+};
+use crate::ui::views::changelog::{render_changelog_view, ChangelogAction, ChangelogViewState};
+use crate::ui::views::edit::{render_edit_view, EditAction, EditOutputChoice, EditViewState};
+use crate::ui::views::guide::render_guide_view;
+use crate::ui::views::reader::{render_reader_view, ReaderAction, ReaderState};
+use crate::ui::views::settings::{render_settings_view, SettingsAction, SettingsViewState};
+use crate::ui::views::translate::{
+    render_translate_view, TranslateAction, TranslateViewState,
+};
+use crate::updater::{
+    apply_staged_update_and_exit, download_update, fetch_releases, fetch_remote_models,
+    merge_remote_profiles,
+};
+use chrono::Local;
+use egui::{
+    Color32, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Modifiers, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Vec2, ViewportCommand,
+};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainView {
+    Translate,
+    Reader,
+    Edit,
+    Settings,
+    Changelog,
+    Guide,
+}
+
+pub struct EpubTranslatorApp {
+    rt: tokio::runtime::Runtime,
+    tx: UnboundedSender<WorkerEvent>,
+    rx: UnboundedReceiver<WorkerEvent>,
+
+    config: AppConfig,
+    selected_model_idx: usize,
+    dragging_model_idx: Option<usize>,
+    new_custom_model_input: String,
+    remote_model_defaults: Vec<ModelProfile>,
+    new_api_key_input: String,
+    show_api_keys: bool,
+    is_syncing_models: bool,
+    models_sync_status: Option<Result<String, String>>,
+    active_tab: MainView,
+    tab_changed_at: Option<Instant>,
+    log_open_on_translate: bool,
+    log_open_on_other: bool,
+
+    logs: Vec<LogEntry>,
+    log_row_heights: Vec<f32>,
+    log_wrap_width_px: u32,
+    log_file_path: PathBuf,
+    log_sel_anchor: Option<(usize, usize)>,
+    log_sel_head: Option<(usize, usize)>,
+    log_selecting: bool,
+    last_translated_pos: Option<(String, String)>,
+
+    // Translate state
+    selected_file: Option<PathBuf>,
+    checkpoint: Option<SessionCheckpoint>,
+    progress: f32,
+    is_translating: bool,
+    is_extracting_nouns: bool,
+    is_testing_api: bool,
+    translate_doc: Option<Arc<RwLock<EpubDocument>>>,
+    translate_cancel: Option<Arc<AtomicBool>>,
+    noun_extract_cancel: Option<Arc<AtomicBool>>,
+    noun_extract_handle: Option<tokio::task::JoinHandle<()>>,
+    manual_tx: Option<UnboundedSender<ManualAction>>,
+    pending_manual: Option<(String, String, String)>,
+    manual_input_text: String,
+    refresh_after_cancel: bool,
+
+    // Reader state
+    reader_state: ReaderState,
+    reader_standalone_doc: Option<Arc<RwLock<EpubDocument>>>,
+
+    // Edit state
+    edit_file_path: Option<PathBuf>,
+    is_loading_edit: bool,
+    is_saving_edit: bool,
+    edit_doc: Option<Arc<RwLock<EpubDocument>>>,
+    rule_find: String,
+    rule_replace: String,
+    replace_rules: Vec<(String, String)>,
+    edit_output_choice: EditOutputChoice,
+    edit_bilingual_cfg: BilingualConfig,
+
+    // Direct Edit viewport
+    direct_edit: DirectEditState,
+
+    // Updater
+    is_checking_update: bool,
+    has_checked_update: bool,
+    is_downloading_update: bool,
+    download_progress: f32,
+    update_ready_to_apply: bool,
+    latest_is_newer: bool,
+    banner_dismissed: bool,
+    releases: Vec<ReleaseInfo>,
+    update_error: Option<String>,
+    initial_update_triggered: bool,
+
+    // Dialogs
+    close_confirm_open: bool,
+    notice_modal: Option<(String, String)>,
+}
+
+impl EpubTranslatorApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts_and_theme(&cc.egui_ctx);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (tx, rx) = unbounded_channel();
+
+        let config = load_config();
+        let edit_bilingual_cfg = config.bilingual.clone();
+        let log_open_on_translate = config.show_log_panel;
+        let mut reader_state = ReaderState::default();
+        reader_state.apply_saved_prefs(
+            config.reader_font_size,
+            config.reader_line_height,
+            config.reader_paragraph_spacing,
+            config.reader_spread_zero_one,
+            config.reader_spread_rtl,
+        );
+
+        let log_file_path = resolve_portable_root().join("logs").join(format!(
+            "translation_log_{}.txt",
+            Local::now().format("%Y%m%d_%H%M%S")
+        ));
+
+        Self {
+            rt,
+            tx,
+            rx,
+            config,
+            selected_model_idx: 0,
+            dragging_model_idx: None,
+            new_custom_model_input: String::new(),
+            remote_model_defaults: default_model_profiles(),
+            new_api_key_input: String::new(),
+            show_api_keys: false,
+            is_syncing_models: false,
+            models_sync_status: None,
+            active_tab: MainView::Translate,
+            tab_changed_at: None,
+            log_open_on_translate,
+            log_open_on_other: false,
+            logs: Vec::new(),
+            log_row_heights: Vec::new(),
+            log_wrap_width_px: 0,
+            log_file_path,
+            log_sel_anchor: None,
+            log_sel_head: None,
+            log_selecting: false,
+            last_translated_pos: None,
+            selected_file: None,
+            checkpoint: None,
+            progress: 0.0,
+            is_translating: false,
+            is_extracting_nouns: false,
+            is_testing_api: false,
+            translate_doc: None,
+            translate_cancel: None,
+            noun_extract_cancel: None,
+            noun_extract_handle: None,
+            manual_tx: None,
+            pending_manual: None,
+            manual_input_text: String::new(),
+            refresh_after_cancel: false,
+            reader_state,
+            reader_standalone_doc: None,
+            edit_file_path: None,
+            is_loading_edit: false,
+            is_saving_edit: false,
+            edit_doc: None,
+            rule_find: String::new(),
+            rule_replace: String::new(),
+            replace_rules: Vec::new(),
+            edit_output_choice: EditOutputChoice::KeepCurrent,
+            edit_bilingual_cfg,
+            direct_edit: DirectEditState::default(),
+            is_checking_update: false,
+            has_checked_update: false,
+            is_downloading_update: false,
+            download_progress: 0.0,
+            update_ready_to_apply: false,
+            latest_is_newer: false,
+            banner_dismissed: false,
+            releases: Vec::new(),
+            update_error: None,
+            initial_update_triggered: false,
+            close_confirm_open: false,
+            notice_modal: None,
+        }
+    }
+
+    fn is_log_visible(&self) -> bool {
+        if self.pending_manual.is_some() {
+            return true;
+        }
+        match self.active_tab {
+            MainView::Translate => self.log_open_on_translate,
+            _ => self.log_open_on_other,
+        }
+    }
+
+    fn toggle_log_panel(&mut self) {
+        match self.active_tab {
+            MainView::Translate => {
+                self.log_open_on_translate = !self.log_open_on_translate;
+                self.config.show_log_panel = self.log_open_on_translate;
+                self.persist_config();
+            }
+            _ => {
+                self.log_open_on_other = !self.log_open_on_other;
+            }
+        }
+    }
+
+    fn switch_tab(&mut self, tab: MainView) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.tab_changed_at = Some(Instant::now());
+        }
+    }
+
+    fn set_reader_fullscreen(&mut self, ctx: &egui::Context, enable: bool) {
+        if self.reader_state.is_fullscreen == enable {
+            return;
+        }
+        self.reader_state.is_fullscreen = enable;
+        self.reader_state.row_heights.clear();
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(enable));
+        if !enable {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1180.0, 740.0)));
+        }
+    }
+
+    fn start_remote_models_sync(&mut self, ctx: &egui::Context, force_apply: bool) {
+        if self.is_syncing_models {
+            return;
+        }
+        self.is_syncing_models = true;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            match fetch_remote_models().await {
+                Ok(models) => {
+                    let _ = tx.send(WorkerEvent::RemoteModelsFetched {
+                        models: Some(models),
+                        error: None,
+                        force_apply,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::RemoteModelsFetched {
+                        models: None,
+                        error: Some(e),
+                        force_apply,
+                    });
+                }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn all_keys_verified(&self) -> bool {
+        !self.config.api_keys.is_empty()
+            && self
+                .config
+                .api_keys
+                .iter()
+                .all(|k| *self.config.verified_keys.get(k).unwrap_or(&false))
+    }
+
+    fn push_log(&mut self, level: LogLevel, text: String) {
+        let ts = Local::now().format("%H:%M:%S").to_string();
+        if let Some(parent) = self.log_file_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut file_opt = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_file_path)
+            .ok();
+        for line in text.split('\n') {
+            if let Some(f) = file_opt.as_mut() {
+                let _ = writeln!(f, "[{ts}] {line}");
+            }
+            self.logs.push(LogEntry {
+                timestamp: ts.clone(),
+                level: level.clone(),
+                text: line.to_string(),
+            });
+        }
+        if self.logs.len() > 20_000 {
+            let excess = self.logs.len() - 15_000;
+            self.logs.drain(..excess);
+            let drain_h = excess.min(self.log_row_heights.len());
+            self.log_row_heights.drain(..drain_h);
+            self.log_sel_anchor = None;
+            self.log_sel_head = None;
+            self.log_selecting = false;
+        }
+    }
+
+    fn save_logs_to_txt_dialog(&mut self) {
+        let default_name = format!(
+            "epub_translator_log_{}.txt",
+            Local::now().format("%Y%m%d_%H%M%S")
+        );
+        if let Some(dest) = rfd::FileDialog::new()
+            .add_filter("Text Files", &["txt"])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            let mut out = String::new();
+            for entry in &self.logs {
+                out.push_str(&format!("[{}] {}\n", entry.timestamp, entry.text));
+            }
+            match fs::write(&dest, out) {
+                Ok(()) => self.push_log(
+                    LogLevel::Success,
+                    format!("[로그 저장] TXT 파일로 저장 완료: {}", dest.display()),
+                ),
+                Err(e) => self.push_log(
+                    LogLevel::Error,
+                    format!("[로그 저장 실패] {e}"),
+                ),
+            }
+        }
+    }
+
+    fn persist_config(&mut self) {
+        if let Err(e) = save_config(&self.config) {
+            self.push_log(LogLevel::Error, format!("설정 저장 실패: {e}"));
+        }
+    }
+
+    fn select_translate_file(&mut self, path: PathBuf) {
+        self.checkpoint = load_checkpoint(&path);
+        self.selected_file = Some(path.clone());
+        self.last_translated_pos = None;
+        if let Some(cp) = &self.checkpoint {
+            self.progress = cp.progress_ratio();
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "[체크포인트] 이전 진행률 {:.0}% ({}/{}) 복구 가능",
+                    cp.progress_ratio() * 100.0,
+                    cp.completed.len(),
+                    cp.total_sentences
+                ),
+            );
+        } else {
+            self.progress = 0.0;
+        }
+    }
+
+    fn open_reader_file(&mut self, path: PathBuf) {
+        match load_epub(&path, true) {
+            Ok(doc) => {
+                self.reader_standalone_doc = Some(Arc::new(RwLock::new(doc)));
+                self.reader_state.reset_for_new_doc();
+            }
+            Err(e) => {
+                self.notice_modal = Some(("열기 실패".to_string(), format!("EPUB 로드 실패: {e}")));
+            }
+        }
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.is_checking_update {
+            return;
+        }
+        self.is_checking_update = true;
+        self.update_error = None;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            match fetch_releases().await {
+                Ok((newer, releases)) => {
+                    let _ = tx.send(WorkerEvent::UpdateCheckFinished {
+                        latest_is_newer: newer,
+                        releases,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::UpdateCheckFinished {
+                        latest_is_newer: false,
+                        releases: Vec::new(),
+                        error: Some(e),
+                    });
+                }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context) {
+        if self.is_downloading_update {
+            return;
+        }
+        let Some(latest) = self.releases.first() else {
+            return;
+        };
+        let Some(exe_url) = latest.exe_download_url.clone() else {
+            self.notice_modal = Some((
+                "업데이트 안내".to_string(),
+                "최신 릴리즈에서 Windows 실행 파일(.exe)을 찾지 못했습니다. GitHub 릴리즈 페이지를 확인해주세요.".to_string(),
+            ));
+            return;
+        };
+        let sha_url = latest.sha256_url.clone();
+        self.is_downloading_update = true;
+        self.download_progress = 0.0;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+
+        self.rt.spawn(async move {
+            let tx_prog = tx.clone();
+            let rep_prog = repaint.clone();
+            let res = download_update(&exe_url, sha_url.as_deref(), move |p| {
+                let _ = tx_prog.send(WorkerEvent::UpdateDownloadProgress(p));
+                rep_prog.request_repaint();
+            })
+            .await;
+
+            match res {
+                Ok(_) => {
+                    let _ = tx.send(WorkerEvent::UpdateDownloadFinished {
+                        ready_to_apply: true,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::UpdateDownloadFinished {
+                        ready_to_apply: false,
+                        error: Some(e),
+                    });
+                }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_api_verification(&mut self, ctx: &egui::Context) {
+        self.persist_config();
+        let keys = self.config.api_keys.clone();
+        if keys.is_empty() {
+            self.notice_modal = Some((
+                "안내".to_string(),
+                "API 키를 하나 이상 입력해주세요.".to_string(),
+            ));
+            return;
+        }
+        self.is_testing_api = true;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(WorkerEvent::Log {
+                level: LogLevel::Info,
+                text: "API 키 검증을 시작합니다...".to_string(),
+            });
+            repaint.request_repaint();
+
+            let mut results = HashMap::new();
+            match build_http_client() {
+                Ok(client) => {
+                    for (i, key) in keys.iter().enumerate() {
+                        match verify_api_key(&client, key).await {
+                            Ok(()) => {
+                                let _ = tx.send(WorkerEvent::Log {
+                                    level: LogLevel::Success,
+                                    text: format!(
+                                        "Key {} : 정상 작동 확인 (유효한 API 키입니다)",
+                                        i + 1
+                                    ),
+                                });
+                                results.insert(key.clone(), true);
+                            }
+                            Err(e) => {
+                                let _ = tx.send(WorkerEvent::Log {
+                                    level: LogLevel::Error,
+                                    text: format!(
+                                        "Key {} : 유효하지 않은 API 키입니다.\n오류 내용: {e}",
+                                        i + 1
+                                    ),
+                                });
+                                results.insert(key.clone(), false);
+                            }
+                        }
+                        repaint.request_repaint();
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::Log {
+                        level: LogLevel::Error,
+                        text: format!("HTTP 클라이언트 초기화 실패: {e}"),
+                    });
+                }
+            }
+            let _ = tx.send(WorkerEvent::Log {
+                level: LogLevel::Info,
+                text: "API 키 검증이 완료되었습니다.\n".to_string(),
+            });
+            let _ = tx.send(WorkerEvent::ApiTestFinished(results));
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_noun_extraction(&mut self, ctx: &egui::Context) {
+        if self.is_extracting_nouns {
+            return;
+        }
+        let Some(path) = self.selected_file.clone() else {
+            self.notice_modal = Some((
+                "안내".to_string(),
+                "고유 명사를 추출할 EPUB 파일을 먼저 선택해주세요.".to_string(),
+            ));
+            return;
+        };
+        self.persist_config();
+        self.is_extracting_nouns = true;
+        self.push_log(LogLevel::Info, "=".repeat(35));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.noun_extract_cancel = Some(cancel.clone());
+        let cfg = self.config.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+
+        let handle = self.rt.spawn(async move {
+            run_noun_extraction(cfg, path, cancel, tx, repaint).await;
+        });
+        self.noun_extract_handle = Some(handle);
+    }
+
+    fn stop_noun_extraction(&mut self) {
+        if !self.is_extracting_nouns {
+            return;
+        }
+        if let Some(c) = self.noun_extract_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.noun_extract_handle.take() {
+            handle.abort();
+        }
+        self.is_extracting_nouns = false;
+        self.push_log(
+            LogLevel::Warning,
+            "[고유명사 추출] 사용자 요청으로 추출을 강제 중단했습니다.".to_string(),
+        );
+        self.push_log(LogLevel::Info, "=".repeat(55));
+    }
+
+    fn start_translation(&mut self, ctx: &egui::Context, resume_from_existing_doc: bool) {
+        self.persist_config();
+        let Some(path) = self.selected_file.clone() else {
+            self.notice_modal = Some(("안내".to_string(), "EPUB 파일을 선택해주세요.".to_string()));
+            return;
+        };
+        if self.config.active_model_profiles().is_empty() {
+            self.notice_modal = Some((
+                "안내".to_string(),
+                "설정 탭에서 사용할 모델을 하나 이상 활성화해주세요.".to_string(),
+            ));
+            return;
+        }
+
+        let doc_lock = if resume_from_existing_doc {
+            if let Some(existing) = &self.translate_doc {
+                existing.clone()
+            } else {
+                return;
+            }
+        } else {
+            self.push_log(
+                LogLevel::Info,
+                "\n[준비] 전체 문서 구조를 선행 분석 중입니다...".to_string(),
+            );
+            let mut doc = match load_epub(&path, false) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.push_log(LogLevel::Error, format!("EPUB 로드 실패: {e}"));
+                    self.notice_modal = Some(("오류".to_string(), format!("EPUB 로드 실패: {e}")));
+                    return;
+                }
+            };
+            if let Some(cp) = &self.checkpoint {
+                doc.apply_checkpoint(&cp.completed, &cp.failed_ids);
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "[체크포인트] {}개 완료 문장을 복원하여 이어서 번역을 시작합니다.",
+                        cp.completed.len()
+                    ),
+                );
+            }
+            let arc = Arc::new(RwLock::new(doc));
+            self.translate_doc = Some(arc.clone());
+            self.last_translated_pos = None;
+            self.reader_state.reset_for_new_doc();
+            arc
+        };
+
+        self.is_translating = true;
+        self.pending_manual = None;
+        self.refresh_after_cancel = false;
+        if !resume_from_existing_doc && self.checkpoint.is_none() {
+            self.progress = 0.0;
+        }
+
+        self.push_log(LogLevel::Info, "=".repeat(55));
+        self.push_log(LogLevel::Info, "번역 작업을 시작합니다.".to_string());
+        if !self.config.user_note.trim().is_empty() {
+            self.push_log(
+                LogLevel::Info,
+                format!("[적용된 번역 노트]\n{}", self.config.user_note.trim()),
+            );
+        }
+        self.push_log(LogLevel::Info, "=".repeat(55));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (manual_tx, mut manual_rx) = unbounded_channel();
+        self.translate_cancel = Some(cancel.clone());
+        self.manual_tx = Some(manual_tx);
+
+        let cfg = self.config.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+
+        self.rt.spawn(async move {
+            run_translation_pipeline(cfg, doc_lock, cancel, &mut manual_rx, tx, repaint).await;
+        });
+    }
+
+    fn load_edit_file(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.edit_file_path.clone() else {
+            return;
+        };
+        self.is_loading_edit = true;
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "\n[준비] 선택하신 EPUB ({}) 파일을 편집용으로 분석 중입니다...",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+        );
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+
+        self.rt.spawn_blocking(move || {
+            match load_epub(&path, true) {
+                Ok(doc) => {
+                    let _ = tx.send(WorkerEvent::EditLoaded { doc });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::EditLoadFailed(e));
+                }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn save_edited_file(&mut self, ctx: &egui::Context) {
+        let Some(doc_lock) = self.edit_doc.clone() else {
+            return;
+        };
+        let Some(src_path) = self.edit_file_path.clone() else {
+            return;
+        };
+        let out_path = derive_edited_path(&src_path);
+        let rules = self.replace_rules.clone();
+        let save_mode = match self.edit_output_choice {
+            EditOutputChoice::KeepCurrent => BilingualSaveMode::KeepCurrent,
+            EditOutputChoice::ApplyStyle => {
+                BilingualSaveMode::ApplyConfig(self.edit_bilingual_cfg.clone())
+            }
+            EditOutputChoice::StripOriginal => BilingualSaveMode::StripOriginal,
+        };
+
+        self.is_saving_edit = true;
+        self.push_log(
+            LogLevel::Info,
+            "\n단어 치환 규칙과 직접 수정한 내용을 병합해 저장을 시작합니다...".to_string(),
+        );
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+
+        self.rt.spawn_blocking(move || {
+            let doc_snapshot = doc_lock.read().unwrap().clone();
+            match save_epub(&doc_snapshot, &out_path, &save_mode, &rules) {
+                Ok(()) => {
+                    let _ = tx.send(WorkerEvent::EditSaved {
+                        output_path: Some(out_path),
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::EditSaved {
+                        output_path: None,
+                        error: Some(e),
+                    });
+                }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn drain_worker_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                WorkerEvent::Log { level, text } => self.push_log(level, text),
+                WorkerEvent::ApiTestFinished(results) => {
+                    self.is_testing_api = false;
+                    for (k, v) in results {
+                        self.config.verified_keys.insert(k, v);
+                    }
+                    self.persist_config();
+                }
+                WorkerEvent::TranslationProgress(p) => {
+                    self.progress = p;
+                }
+                WorkerEvent::ChapterUpdated(fname) => {
+                    self.direct_edit.row_heights.retain(|(ch, _), _| ch != &fname);
+                    if let Some(doc_lock) = &self.translate_doc {
+                        if let Some(ch_idx) = doc_lock
+                            .read()
+                            .unwrap()
+                            .chapters
+                            .iter()
+                            .position(|c| c.filename == fname)
+                        {
+                            self.reader_state.invalidate_chapter_heights(ch_idx);
+                        }
+                    }
+                }
+                WorkerEvent::SentenceRealtime {
+                    filename: fname,
+                    sent_id,
+                } => {
+                    self.last_translated_pos = Some((fname.clone(), sent_id));
+                    self.direct_edit.row_heights.retain(|(ch, _), _| ch != &fname);
+                    if let Some(doc_lock) = &self.translate_doc {
+                        if let Some(ch_idx) = doc_lock
+                            .read()
+                            .unwrap()
+                            .chapters
+                            .iter()
+                            .position(|c| c.filename == fname)
+                        {
+                            self.reader_state.invalidate_chapter_heights(ch_idx);
+                        }
+                    }
+                }
+                WorkerEvent::RequestManualInput {
+                    sent_id,
+                    filename,
+                    original,
+                } => {
+                    self.last_translated_pos = Some((filename.clone(), sent_id.clone()));
+                    self.reader_state.pending_jump_pos =
+                        Some((filename.clone(), sent_id.clone()));
+                    self.direct_edit.pending_jump_pos =
+                        Some((filename.clone(), sent_id.clone()));
+                    self.pending_manual = Some((sent_id, filename, original.clone()));
+                    self.manual_input_text.clear();
+                    self.push_log(
+                        LogLevel::Warning,
+                        "\n[수동 입력 필요] 5회 재시도 실패로 진행이 정지되었습니다.".to_string(),
+                    );
+                    self.push_log(LogLevel::Info, format!("원문: {original}"));
+                    self.push_log(
+                        LogLevel::Info,
+                        "하단 입력칸에 번역을 입력한 뒤 Enter를 눌러주세요.".to_string(),
+                    );
+                }
+                WorkerEvent::TranslationFinished {
+                    output_path,
+                    cancelled,
+                    error,
+                } => {
+                    self.is_translating = false;
+                    self.pending_manual = None;
+                    self.manual_tx = None;
+
+                    if self.refresh_after_cancel {
+                        self.refresh_after_cancel = false;
+                        self.start_translation(ctx, true);
+                        continue;
+                    }
+
+                    if let Some(err) = error {
+                        self.notice_modal = Some(("오류".to_string(), err));
+                    } else if let Some(out) = output_path {
+                        self.edit_file_path = Some(out.clone());
+                        if !cancelled {
+                            self.checkpoint = None;
+                            self.switch_tab(MainView::Edit);
+                            self.push_log(
+                                LogLevel::Success,
+                                "\n수정 탭으로 완료된 파일이 전달되었습니다.".to_string(),
+                            );
+                        } else {
+                            if let Some(src) = &self.selected_file {
+                                self.checkpoint = load_checkpoint(src);
+                            }
+                            self.push_log(
+                                LogLevel::Warning,
+                                "\n작업이 중단되었습니다. 다시 시도로 이어서 번역하거나 수정 탭에서 검수할 수 있습니다."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                WorkerEvent::EditLoaded { doc } => {
+                    self.is_loading_edit = false;
+                    if let Some(mode) = doc.detected_bilingual {
+                        self.edit_bilingual_cfg.mode = mode;
+                        self.edit_output_choice = EditOutputChoice::KeepCurrent;
+                    }
+                    self.edit_doc = Some(Arc::new(RwLock::new(doc)));
+                    self.push_log(
+                        LogLevel::Success,
+                        "편집용 파일 로드가 완료되었습니다.".to_string(),
+                    );
+                }
+                WorkerEvent::EditLoadFailed(err) => {
+                    self.is_loading_edit = false;
+                    self.push_log(LogLevel::Error, format!("EPUB 편집용 로드 중 오류: {err}"));
+                    self.notice_modal = Some(("로드 실패".to_string(), err));
+                }
+                WorkerEvent::EditSaved { output_path, error } => {
+                    self.is_saving_edit = false;
+                    if let Some(err) = error {
+                        self.push_log(LogLevel::Error, format!("저장 중 오류 발생: {err}"));
+                        self.notice_modal = Some(("저장 오류".to_string(), err));
+                    } else if let Some(out) = output_path {
+                        self.edit_file_path = Some(out.clone());
+                        self.push_log(
+                            LogLevel::Success,
+                            format!("저장 완료: {}", out.display()),
+                        );
+                        self.notice_modal = Some((
+                            "저장 완료".to_string(),
+                            format!("수정 사항이 저장되었습니다.\n{}", out.display()),
+                        ));
+                    }
+                }
+                WorkerEvent::NounsExtracted { result, error } => {
+                    self.noun_extract_handle = None;
+                    self.noun_extract_cancel = None;
+                    if !self.is_extracting_nouns {
+                        continue;
+                    }
+                    self.is_extracting_nouns = false;
+                    if let Some(res_text) = result {
+                        let trimmed = self.config.user_note.trim().to_string();
+                        if trimmed.is_empty() {
+                            self.config.user_note = res_text;
+                        } else {
+                            self.config.user_note = format!("{trimmed}\n\n{res_text}");
+                        }
+                        self.persist_config();
+                        self.notice_modal = Some((
+                            "추출 완료".to_string(),
+                            "추출된 고유 명사가 번역 노트에 입력되었습니다.".to_string(),
+                        ));
+                    } else if let Some(err) = error {
+                        self.notice_modal = Some(("추출 오류".to_string(), err));
+                    }
+                    self.push_log(LogLevel::Info, "=".repeat(55));
+                }
+                WorkerEvent::UpdateCheckFinished {
+                    latest_is_newer,
+                    releases,
+                    error,
+                } => {
+                    self.is_checking_update = false;
+                    self.has_checked_update = true;
+                    self.latest_is_newer = latest_is_newer;
+                    if !releases.is_empty() {
+                        self.releases = releases;
+                    }
+                    self.update_error = error.clone();
+                    if latest_is_newer {
+                        if let Some(r) = self.releases.first() {
+                            self.push_log(
+                                LogLevel::Info,
+                                format!("[업데이트] 새 버전 {} 출시됨", r.tag_name),
+                            );
+                        }
+                    } else if error.is_none() {
+                        self.push_log(LogLevel::Info, "[버전 확인] 최신 버전입니다.".to_string());
+                    }
+                }
+                WorkerEvent::UpdateDownloadProgress(p) => {
+                    self.download_progress = p;
+                }
+                WorkerEvent::UpdateDownloadFinished {
+                    ready_to_apply,
+                    error,
+                } => {
+                    self.is_downloading_update = false;
+                    self.update_ready_to_apply = ready_to_apply;
+                    if let Some(err) = error {
+                        self.notice_modal = Some(("업데이트 실패".to_string(), err));
+                    } else if ready_to_apply {
+                        self.push_log(
+                            LogLevel::Success,
+                            "[업데이트] 다운로드 완료. 재실행하여 적용할 수 있습니다.".to_string(),
+                        );
+                    }
+                }
+                WorkerEvent::RemoteModelsFetched {
+                    models,
+                    error,
+                    force_apply,
+                } => {
+                    self.is_syncing_models = false;
+                    if let Some(remote_models) = models {
+                        let status_msg = format!("GitHub 동기화 ({}개)", remote_models.len());
+                        self.models_sync_status = Some(Ok(status_msg));
+                        self.remote_model_defaults = remote_models.clone();
+                        let reset_to_remote =
+                            force_apply || !self.config.models_custom_override;
+                        let merged = merge_remote_profiles(
+                            &self.config.model_profiles,
+                            remote_models,
+                            reset_to_remote,
+                        );
+                        let changed_list = merged != self.config.model_profiles
+                            || (force_apply && self.config.models_custom_override);
+                        self.config.model_profiles = merged;
+                        if force_apply {
+                            self.config.models_custom_override = false;
+                        }
+                        self.config.sync_legacy_fields();
+                        if !self.config.model_profiles.is_empty()
+                            && self.selected_model_idx >= self.config.model_profiles.len()
+                        {
+                            self.selected_model_idx = self.config.model_profiles.len() - 1;
+                        }
+                        if changed_list {
+                            self.persist_config();
+                        }
+                        if force_apply {
+                            self.push_log(
+                                LogLevel::Success,
+                                format!(
+                                    "[모델 동기화] GitHub에서 {}개 모델과 권장 설정을 적용했습니다.",
+                                    self.config.model_profiles.len()
+                                ),
+                            );
+                        }
+                    } else if let Some(err) = error {
+                        self.models_sync_status = Some(Err(err.clone()));
+                        if force_apply {
+                            self.push_log(
+                                LogLevel::Warning,
+                                format!("[모델 동기화] GitHub 조회 실패: {err}"),
+                            );
+                            self.notice_modal = Some(("동기화 실패".to_string(), err));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn submit_manual_input(&mut self) {
+        let text = self.manual_input_text.trim().to_string();
+        if text.is_empty() {
+            self.notice_modal = Some(("안내".to_string(), "번역 문장을 입력해주세요.".to_string()));
+            return;
+        }
+        if let Some((sent_id, fname, _)) = self.pending_manual.take() {
+            if let Some(doc_lock) = &self.translate_doc {
+                {
+                    let mut doc = doc_lock.write().unwrap();
+                    doc.update_sentence(&fname, &sent_id, text.clone(), true);
+                }
+                if let Some(src) = &self.selected_file {
+                    save_doc_checkpoint(doc_lock, src);
+                }
+            }
+            if let Some(tx) = &self.manual_tx {
+                let _ = tx.send(ManualAction::Input { sent_id, text });
+            }
+            self.manual_input_text.clear();
+        }
+    }
+
+    fn request_app_close(&mut self, ctx: &egui::Context) {
+        if self.is_translating || self.is_extracting_nouns {
+            self.close_confirm_open = true;
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for EpubTranslatorApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.initial_update_triggered {
+            self.initial_update_triggered = true;
+            self.start_update_check(ctx);
+            self.start_remote_models_sync(ctx, false);
+        }
+
+        self.drain_worker_events(ctx);
+
+        if self.active_tab == MainView::Reader {
+            let toggle_fs = self.reader_state.lightbox.is_none()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F11));
+            let exit_fs_esc = self.reader_state.is_fullscreen
+                && self.reader_state.lightbox.is_none()
+                && !self.reader_state.settings_popover_open
+                && self.reader_state.editing_sent_id.is_none()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if toggle_fs {
+                let target = !self.reader_state.is_fullscreen;
+                self.set_reader_fullscreen(ctx, target);
+            } else if exit_fs_esc {
+                self.set_reader_fullscreen(ctx, false);
+            }
+        } else if self.reader_state.is_fullscreen {
+            self.set_reader_fullscreen(ctx, false);
+        }
+
+        let is_dragging_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        for df in dropped_files {
+            if let Some(path) = df.path {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("epub"))
+                    .unwrap_or(false)
+                {
+                    if self.active_tab == MainView::Reader {
+                        self.open_reader_file(path);
+                    } else if self.active_tab == MainView::Edit
+                        && !self.is_loading_edit
+                        && !self.is_saving_edit
+                    {
+                        self.edit_file_path = Some(path);
+                    } else if !self.is_translating && !self.is_extracting_nouns {
+                        self.select_translate_file(path);
+                        self.switch_tab(MainView::Translate);
+                    }
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && (self.is_translating || self.is_extracting_nouns)
+            && !self.close_confirm_open
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.close_confirm_open = true;
+        }
+
+        let reader_fs = self.active_tab == MainView::Reader && self.reader_state.is_fullscreen;
+
+        // 1. Warm Charcoal Custom Titlebar (40px, hidden in fullscreen Reader)
+        if !reader_fs {
+            egui::TopBottomPanel::top("custom_titlebar")
+            .exact_height(40.0)
+            .frame(
+                Frame::new()
+                    .fill(BG_CHROME)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
+                    .inner_margin(Margin::symmetric(14, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (mark_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                    paint_svg_in_rect(ui, mark_rect, IconKind::BookMark, 18.0, ACCENT);
+                    ui.label(
+                        RichText::new("EPUB 번역기")
+                            .font(font_medium(13.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("v{APP_VERSION}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Close button
+                        let (close_rect, close_resp) =
+                            ui.allocate_exact_size(Vec2::new(32.0, 26.0), Sense::click());
+                        if close_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let close_t = ctx.animate_bool_with_time(
+                            Id::new("tb_close_h"),
+                            close_resp.hovered(),
+                            0.10,
+                        );
+                        ui.painter().rect_filled(
+                            close_rect,
+                            CornerRadius::same(RADIUS_PILL),
+                            lerp_color(Color32::TRANSPARENT, Color32::from_rgb(0xB8, 0x3B, 0x3B), close_t),
+                        );
+                        paint_svg_in_rect(
+                            ui,
+                            close_rect,
+                            IconKind::Close,
+                            13.0,
+                            lerp_color(TEXT_SECONDARY, Color32::WHITE, close_t),
+                        );
+                        if close_resp.clicked() {
+                            self.request_app_close(ctx);
+                        }
+
+                        // Minimize button
+                        let (min_rect, min_resp) =
+                            ui.allocate_exact_size(Vec2::new(30.0, 26.0), Sense::click());
+                        if min_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let min_t = ctx.animate_bool_with_time(
+                            Id::new("tb_min_h"),
+                            min_resp.hovered(),
+                            0.10,
+                        );
+                        ui.painter().rect_filled(
+                            min_rect,
+                            CornerRadius::same(RADIUS_PILL),
+                            lerp_color(Color32::TRANSPARENT, BG_RAISED, min_t),
+                        );
+                        paint_svg_in_rect(
+                            ui,
+                            min_rect,
+                            IconKind::Minimize,
+                            13.0,
+                            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, min_t),
+                        );
+                        if min_resp.clicked() {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
+
+                        ui.add_space(4.0);
+
+                        // Log drawer toggle
+                        let log_vis = self.is_log_visible();
+                        let (log_rect, log_resp) =
+                            ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+                        if log_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let log_bg = if log_vis {
+                            BG_RAISED
+                        } else if log_resp.hovered() {
+                            BG_CARD
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter()
+                            .rect_filled(log_rect, CornerRadius::same(RADIUS_PILL), log_bg);
+                        paint_svg_in_rect(
+                            ui,
+                            log_rect,
+                            IconKind::Terminal,
+                            14.0,
+                            if log_vis { TEXT_PRIMARY } else { TEXT_MUTED },
+                        );
+                        if log_resp
+                            .on_hover_text(if log_vis { "로그 숨기기" } else { "로그 보기" })
+                            .clicked()
+                        {
+                            self.toggle_log_panel();
+                        }
+
+                        ui.add_space(6.0);
+
+                        if self.is_translating || self.is_extracting_nouns {
+                            status_dot_label(
+                                ui,
+                                if self.is_translating {
+                                    "번역 중"
+                                } else {
+                                    "추출 중"
+                                },
+                                ACCENT,
+                                TEXT_SECONDARY,
+                            );
+                        }
+
+                        let drag_w = ui.available_width().max(20.0);
+                        let (_drag_rect, drag_resp) = ui.allocate_exact_size(
+                            Vec2::new(drag_w, 26.0),
+                            Sense::click_and_drag(),
+                        );
+                        if drag_resp.drag_started() || drag_resp.is_pointer_button_down_on() {
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
+                    });
+                });
+            });
+
+        // 2. Left Sidebar (180px fixed, clean 6 tabs, no duplicate Direct Edit button)
+        egui::SidePanel::left("main_sidebar")
+            .exact_width(180.0)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(BG_CHROME)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
+                    .inner_margin(Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                let nav_items = [
+                    (MainView::Translate, "번역", false),
+                    (MainView::Reader, "읽기", false),
+                    (MainView::Edit, "수정", false),
+                    (MainView::Settings, "설정", false),
+                    (MainView::Changelog, "업데이트", self.latest_is_newer),
+                    (MainView::Guide, "안내", false),
+                ];
+
+                let mut active_center_y = None;
+                let mut sidebar_left_x = 0.0_f32;
+                let mut clicked_tab = None;
+
+                for (tab, label, dot) in nav_items {
+                    let locked_during_translate =
+                        self.is_translating && matches!(tab, MainView::Edit | MainView::Settings);
+                    let is_sel = self.active_tab == tab;
+                    let (resp, rect) = nav_item(
+                        ui,
+                        label,
+                        label,
+                        is_sel,
+                        !locked_during_translate,
+                        dot,
+                    );
+                    if is_sel {
+                        active_center_y = Some(rect.center().y);
+                        sidebar_left_x = rect.left();
+                    }
+                    if resp.clicked() && !locked_during_translate {
+                        clicked_tab = Some(tab);
+                    }
+                    ui.add_space(3.0);
+                }
+                if let Some(tab) = clicked_tab {
+                    self.switch_tab(tab);
+                }
+
+                if let Some(target_y) = active_center_y {
+                    let anim_y = ctx.animate_value_with_time(
+                        Id::new("sidebar_active_rail_y"),
+                        target_y,
+                        0.15,
+                    );
+                    let rail_rect = Rect::from_center_size(
+                        Pos2::new(sidebar_left_x + 3.0, anim_y),
+                        Vec2::new(2.5, 16.0),
+                    );
+                    ui.painter()
+                        .rect_filled(rail_rect, CornerRadius::same(2), ACCENT);
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new("DACCHI0221")
+                            .monospace()
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
+
+        // 3. Right Log Drawer (auto-shown on Translate tab; auto-hidden on other tabs unless toggled)
+        let target_log_w = if self.is_log_visible() {
+            332.0_f32
+        } else {
+            0.0_f32
+        };
+        let anim_log_w =
+            ctx.animate_value_with_time(Id::new("log_panel_width"), target_log_w, 0.16);
+        if anim_log_w > 24.0 {
+            egui::SidePanel::right("log_panel")
+                .exact_width(anim_log_w)
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(BG_CHROME)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
+                        .inner_margin(Margin::same(12)),
+                )
+                .show(ctx, |ui| {
+                    egui::TopBottomPanel::top("log_panel_header")
+                        .frame(
+                            Frame::new()
+                                .fill(BG_CHROME)
+                                .inner_margin(Margin {
+                                    top: 0,
+                                    bottom: 6,
+                                    left: 0,
+                                    right: 0,
+                                }),
+                        )
+                        .show_separator_line(false)
+                        .show_inside(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_height(CONTROL_HEIGHT);
+                                ui.label(
+                                    RichText::new("작업 로그")
+                                        .font(font_medium(13.0))
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if action_button(
+                                            ui,
+                                            "log_clear",
+                                            !self.logs.is_empty(),
+                                            ButtonVariant::Ghost,
+                                            "지우기",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.logs.clear();
+                                            self.log_row_heights.clear();
+                                            self.log_sel_anchor = None;
+                                            self.log_sel_head = None;
+                                            self.log_selecting = false;
+                                        }
+                                        ui.add_space(4.0);
+                                        if action_button(
+                                            ui,
+                                            "log_save_txt",
+                                            !self.logs.is_empty(),
+                                            ButtonVariant::Ghost,
+                                            "TXT 저장",
+                                        )
+                                        .on_hover_text(format!(
+                                            "자동 저장: {}\n클릭하여 별도 .txt 파일로 저장",
+                                            self.log_file_path.display()
+                                        ))
+                                        .clicked()
+                                        {
+                                            self.save_logs_to_txt_dialog();
+                                        }
+                                    },
+                                );
+                            });
+                        });
+
+                    egui::TopBottomPanel::bottom("log_panel_footer")
+                        .frame(
+                            Frame::new()
+                                .fill(BG_CHROME)
+                                .inner_margin(Margin {
+                                    top: 8,
+                                    bottom: 0,
+                                    left: 0,
+                                    right: 0,
+                                }),
+                        )
+                        .show_separator_line(false)
+                        .show_inside(ui, |ui| {
+                            let manual_active = self.pending_manual.is_some();
+                            ui.horizontal(|ui| {
+                                ui.set_height(CONTROL_HEIGHT);
+                                let edit_w = (ui.available_width() - 58.0 - 8.0).max(80.0);
+                                let resp = singleline_input(
+                                    ui,
+                                    manual_active,
+                                    &mut self.manual_input_text,
+                                    if manual_active {
+                                        "수동 번역 입력"
+                                    } else {
+                                        "재시도 실패 시 수동 입력"
+                                    },
+                                    edit_w,
+                                );
+                                if manual_active
+                                    && resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    self.submit_manual_input();
+                                }
+                                if action_button(
+                                    ui,
+                                    "manual_submit",
+                                    manual_active,
+                                    ButtonVariant::Primary,
+                                    "입력",
+                                )
+                                .clicked()
+                                {
+                                    self.submit_manual_input();
+                                }
+                            });
+                        });
+
+                    egui::CentralPanel::default()
+                        .frame(
+                            Frame::new()
+                                .fill(BG_INPUT)
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
+                                .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                                .inner_margin(Margin::same(10)),
+                        )
+                        .show_inside(ui, |ui| {
+                            ScrollArea::vertical()
+                                .id_salt("main_log_scroll")
+                                .stick_to_bottom(true)
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
+                                .show_viewport(ui, |ui, viewport| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let wrap_w = (332.0_f32 - 24.0 - 20.0 - 16.0).max(120.0);
+                                    let wrap_px = wrap_w.round() as u32;
+                                    if self.log_wrap_width_px != wrap_px {
+                                        self.log_row_heights.clear();
+                                        self.log_wrap_width_px = wrap_px;
+                                    }
+                                    if self.log_row_heights.len() > self.logs.len() {
+                                        self.log_row_heights.truncate(self.logs.len());
+                                    }
+                                    if self.log_row_heights.len() < self.logs.len() {
+                                        let start = self.log_row_heights.len();
+                                        for entry in &self.logs[start..] {
+                                            let h = if entry.text.trim().is_empty() {
+                                                8.0_f32
+                                            } else {
+                                                let line_txt =
+                                                    format!("[{}] {}", entry.timestamp, entry.text);
+                                                let g_h = ui.fonts(|f| {
+                                                    f.layout(
+                                                        line_txt,
+                                                        egui::FontId::monospace(11.0),
+                                                        TEXT_SECONDARY,
+                                                        wrap_w,
+                                                    )
+                                                    .size()
+                                                    .y
+                                                });
+                                                g_h.ceil().max(14.0) + 3.0
+                                            };
+                                            self.log_row_heights.push(h);
+                                        }
+                                    }
+
+                                    let n = self.logs.len();
+                                    if n == 0 {
+                                        ui.allocate_exact_size(
+                                            Vec2::new(wrap_w, 16.0),
+                                            Sense::hover(),
+                                        );
+                                        return;
+                                    }
+
+                                    let mut offsets = Vec::with_capacity(n + 1);
+                                    let mut acc = 0.0_f32;
+                                    offsets.push(0.0);
+                                    for &h in &self.log_row_heights {
+                                        acc += h;
+                                        offsets.push(acc);
+                                    }
+
+                                    let vis_min = (viewport.min.y - 60.0).max(0.0);
+                                    let vis_max = viewport.max.y + 60.0;
+                                    let first_vis = offsets[..n]
+                                        .partition_point(|&y| y < vis_min)
+                                        .saturating_sub(1);
+                                    let last_vis_excl =
+                                        offsets[..n].partition_point(|&y| y <= vis_max).min(n);
+
+                                    let top_skip = offsets[first_vis];
+                                    if top_skip > 0.0 {
+                                        ui.allocate_exact_size(
+                                            Vec2::new(wrap_w, top_skip),
+                                            Sense::hover(),
+                                        );
+                                    }
+
+                                    let clip_rect = ui.clip_rect();
+                                    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+                                    let primary_pressed =
+                                        ui.input(|i| i.pointer.primary_pressed());
+                                    let primary_down = ui.input(|i| i.pointer.primary_down());
+                                    if !primary_down {
+                                        self.log_selecting = false;
+                                    } else if primary_pressed {
+                                        if let Some(pp) = pointer_pos {
+                                            if clip_rect.contains(pp) {
+                                                self.log_selecting = true;
+                                            } else {
+                                                self.log_sel_anchor = None;
+                                                self.log_sel_head = None;
+                                                self.log_selecting = false;
+                                            }
+                                        }
+                                    }
+
+                                    type VisLogRow =
+                                        (usize, Rect, Option<(Arc<egui::Galley>, Color32)>);
+                                    let mut vis_galleys: Vec<VisLogRow> =
+                                        Vec::with_capacity(last_vis_excl.saturating_sub(first_vis));
+
+                                    for idx in first_vis..last_vis_excl {
+                                        let entry = &self.logs[idx];
+                                        let row_h = self.log_row_heights[idx];
+                                        let (rect, row_resp) = ui.allocate_exact_size(
+                                            Vec2::new(wrap_w, row_h),
+                                            Sense::click_and_drag(),
+                                        );
+                                        if row_resp.hovered() {
+                                            ctx.set_cursor_icon(CursorIcon::Text);
+                                        }
+                                        let g_opt = if !entry.text.trim().is_empty() {
+                                            let color = match entry.level {
+                                                LogLevel::Info => TEXT_SECONDARY,
+                                                LogLevel::Success => SUCCESS,
+                                                LogLevel::Warning => WARNING,
+                                                LogLevel::Error => ERROR,
+                                                LogLevel::Debug => TEXT_MUTED,
+                                            };
+                                            let line_txt =
+                                                format!("[{}] {}", entry.timestamp, entry.text);
+                                            let galley = ui.fonts(|f| {
+                                                f.layout(
+                                                    line_txt,
+                                                    egui::FontId::monospace(11.0),
+                                                    color,
+                                                    wrap_w,
+                                                )
+                                            });
+                                            Some((galley, color))
+                                        } else {
+                                            None
+                                        };
+                                        vis_galleys.push((idx, rect, g_opt));
+                                    }
+
+                                    // Hit-test pointer for click-drag text selection across rows
+                                    if self.log_selecting {
+                                        if let Some(pp) = pointer_pos {
+                                            if !vis_galleys.is_empty() {
+                                                let hit_pos = if let Some((idx, rect, g_opt)) =
+                                                    vis_galleys
+                                                        .iter()
+                                                        .find(|(_, r, _)| pp.y >= r.top() && pp.y <= r.bottom())
+                                                {
+                                                    let ch = g_opt
+                                                        .as_ref()
+                                                        .map(|(g, _)| {
+                                                            g.cursor_from_pos(pp - rect.min)
+                                                                .ccursor
+                                                                .index
+                                                        })
+                                                        .unwrap_or(0);
+                                                    (*idx, ch)
+                                                } else if pp.y < vis_galleys[0].1.top() {
+                                                    (vis_galleys[0].0, 0)
+                                                } else {
+                                                    let last = vis_galleys.last().unwrap();
+                                                    let end_ch = last
+                                                        .2
+                                                        .as_ref()
+                                                        .map(|(g, _)| g.text().chars().count())
+                                                        .unwrap_or(0);
+                                                    (last.0, end_ch)
+                                                };
+                                                if primary_pressed {
+                                                    self.log_sel_anchor = Some(hit_pos);
+                                                }
+                                                self.log_sel_head = Some(hit_pos);
+                                            }
+                                        }
+                                    }
+
+                                    let sel_ordered = match (self.log_sel_anchor, self.log_sel_head)
+                                    {
+                                        (Some(a), Some(b)) if a != b => {
+                                            if a <= b {
+                                                Some((a, b))
+                                            } else {
+                                                Some((b, a))
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    let sel_fill =
+                                        Color32::from_rgba_unmultiplied(0xD9, 0x77, 0x57, 78);
+
+                                    for (idx, rect, g_opt) in vis_galleys {
+                                        if let Some((galley, color)) = g_opt {
+                                            if let Some(((s_idx, s_ch), (e_idx, e_ch))) =
+                                                sel_ordered
+                                            {
+                                                if idx >= s_idx && idx <= e_idx {
+                                                    let line_len = galley.text().chars().count();
+                                                    let c0 = if idx == s_idx { s_ch } else { 0 };
+                                                    let c1 =
+                                                        if idx == e_idx { e_ch } else { line_len };
+                                                    if c0 < c1 {
+                                                        let mut row_c0 = 0usize;
+                                                        for row in &galley.rows {
+                                                            let r_len = row.glyphs.len()
+                                                                + usize::from(row.ends_with_newline);
+                                                            let row_c1 = row_c0 + r_len;
+                                                            let ov0 = c0.max(row_c0);
+                                                            let ov1 = c1.min(row_c1);
+                                                            if ov0 < ov1 {
+                                                                let x0 = if ov0 <= row_c0 {
+                                                                    row.rect.left()
+                                                                } else {
+                                                                    galley
+                                                                        .pos_from_ccursor(
+                                                                            egui::text::CCursor::new(ov0),
+                                                                        )
+                                                                        .left()
+                                                                };
+                                                                let x1 = if ov1 >= row_c1 {
+                                                                    row.rect.right()
+                                                                } else {
+                                                                    galley
+                                                                        .pos_from_ccursor(
+                                                                            egui::text::CCursor::new(ov1),
+                                                                        )
+                                                                        .left()
+                                                                };
+                                                                let hi_rect = Rect::from_min_max(
+                                                                    rect.min
+                                                                        + Vec2::new(x0, row.rect.top()),
+                                                                    rect.min
+                                                                        + Vec2::new(
+                                                                            x1.max(x0),
+                                                                            row.rect.bottom(),
+                                                                        ),
+                                                                );
+                                                                ui.painter().rect_filled(
+                                                                    hi_rect,
+                                                                    CornerRadius::same(2),
+                                                                    sel_fill,
+                                                                );
+                                                            }
+                                                            row_c0 = row_c1;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            ui.painter().galley(rect.min, galley, color);
+                                        }
+                                    }
+
+                                    if let (Some(a), Some(b)) =
+                                        (self.log_sel_anchor, self.log_sel_head)
+                                    {
+                                        if a != b && !ctx.wants_keyboard_input() {
+                                            let copy_req = ctx.input(|i| {
+                                                i.events.iter().any(|e| {
+                                                    matches!(e, egui::Event::Copy)
+                                                }) || (i.modifiers.command
+                                                    && i.key_pressed(Key::C))
+                                            });
+                                            if copy_req {
+                                                let txt =
+                                                    extract_log_selection(&self.logs, a, b);
+                                                if !txt.is_empty() {
+                                                    ctx.copy_text(txt);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    let bottom_skip = (acc - offsets[last_vis_excl]).max(0.0);
+                                    if bottom_skip > 0.0 {
+                                        ui.allocate_exact_size(
+                                            Vec2::new(wrap_w, bottom_skip),
+                                            Sense::hover(),
+                                        );
+                                    }
+                                });
+                        });
+                });
+        }
+        } // end if !reader_fs
+
+        // 4. Central Workspace
+        let central_margin = if reader_fs {
+            Margin::symmetric(18, 10)
+        } else {
+            Margin::same(20)
+        };
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG_BASE).inner_margin(central_margin))
+            .show(ctx, |ui| {
+                if let Some(t0) = self.tab_changed_at {
+                    let elapsed = t0.elapsed().as_secs_f32();
+                    if elapsed < 0.12 {
+                        let pad = (1.0 - ease_out_cubic(elapsed / 0.12)) * 6.0;
+                        ui.add_space(pad);
+                        ctx.request_repaint();
+                    } else {
+                        self.tab_changed_at = None;
+                    }
+                }
+
+                if !reader_fs
+                    && (self.latest_is_newer || self.update_ready_to_apply)
+                    && !self.banner_dismissed
+                {
+                    let latest_tag = self
+                        .releases
+                        .first()
+                        .map(|r| r.tag_name.clone())
+                        .unwrap_or_else(|| "새 버전".to_string());
+                    Frame::new()
+                        .fill(ACCENT_SOFT)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
+                        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                status_dot_label(
+                                    ui,
+                                    &format!("새 버전 {latest_tag} 이 출시되었습니다"),
+                                    ACCENT,
+                                    TEXT_PRIMARY,
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if action_button(
+                                            ui,
+                                            "bn_close",
+                                            true,
+                                            ButtonVariant::Ghost,
+                                            "닫기",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.banner_dismissed = true;
+                                        }
+                                        if self.update_ready_to_apply {
+                                            if action_button(
+                                                ui,
+                                                "bn_apply",
+                                                true,
+                                                ButtonVariant::Primary,
+                                                "재실행하여 적용",
+                                            )
+                                            .clicked()
+                                            {
+                                                apply_staged_update_and_exit();
+                                            }
+                                        } else if action_button(
+                                            ui,
+                                            "bn_dl",
+                                            !self.is_downloading_update,
+                                            ButtonVariant::Primary,
+                                            if self.is_downloading_update {
+                                                "다운로드 중..."
+                                            } else {
+                                                "업데이트"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            self.start_update_download(ctx);
+                                        }
+                                        if action_button(
+                                            ui,
+                                            "bn_log",
+                                            true,
+                                            ButtonVariant::Secondary,
+                                            "변경 내역",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.switch_tab(MainView::Changelog);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                match self.active_tab {
+                    MainView::Translate => {
+                        let all_verified = self.all_keys_verified();
+                        let actions = render_translate_view(
+                            ui,
+                            TranslateViewState {
+                                config: &mut self.config,
+                                selected_file: &self.selected_file,
+                                checkpoint: &self.checkpoint,
+                                progress: self.progress,
+                                is_translating: self.is_translating,
+                                is_extracting_nouns: self.is_extracting_nouns,
+                                all_keys_verified: all_verified,
+                                has_active_doc: self.translate_doc.is_some(),
+                                is_dragging_file,
+                            },
+                        );
+                        for act in actions {
+                            match act {
+                                TranslateAction::PickFile => {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("EPUB Files", &["epub"])
+                                        .pick_file()
+                                    {
+                                        self.select_translate_file(p);
+                                    }
+                                }
+                                TranslateAction::ClearCheckpoint => {
+                                    if let Some(p) = &self.selected_file {
+                                        delete_checkpoint(p);
+                                    }
+                                    self.checkpoint = None;
+                                    self.progress = 0.0;
+                                    self.push_log(
+                                        LogLevel::Info,
+                                        "[체크포인트] 이전 진행 기록이 초기화되었습니다.".to_string(),
+                                    );
+                                }
+                                TranslateAction::ExtractNouns => {
+                                    self.start_noun_extraction(ctx);
+                                }
+                                TranslateAction::StopNounExtraction => {
+                                    self.stop_noun_extraction();
+                                }
+                                TranslateAction::StartTranslation => {
+                                    self.start_translation(ctx, false);
+                                }
+                                TranslateAction::ResumeOrRetry => {
+                                    if self.is_translating {
+                                        self.refresh_after_cancel = true;
+                                        if let Some(c) = &self.translate_cancel {
+                                            c.store(true, Ordering::Relaxed);
+                                        }
+                                        self.push_log(
+                                            LogLevel::Warning,
+                                            "\n[다시 시도] 현재 통신을 끊고 멈춘 부분부터 즉시 다시 시작합니다..."
+                                                .to_string(),
+                                        );
+                                    } else {
+                                        self.start_translation(ctx, true);
+                                    }
+                                }
+                                TranslateAction::StopTranslation => {
+                                    self.refresh_after_cancel = false;
+                                    if let Some(c) = &self.translate_cancel {
+                                        c.store(true, Ordering::Relaxed);
+                                    }
+                                    self.push_log(
+                                        LogLevel::Warning,
+                                        "\n중지 요청됨. 현재 작업 마무리 후 안전하게 종료합니다."
+                                            .to_string(),
+                                    );
+                                }
+                                TranslateAction::OpenDirectEdit => {
+                                    self.direct_edit.source = DirectEditSource::Translate;
+                                    self.direct_edit.is_open = true;
+                                }
+                                TranslateAction::ConfigChanged => {
+                                    self.persist_config();
+                                }
+                            }
+                        }
+                    }
+                    MainView::Reader => {
+                        let active_doc = self
+                            .translate_doc
+                            .clone()
+                            .or_else(|| self.reader_standalone_doc.clone())
+                            .or_else(|| self.edit_doc.clone());
+                        let cp_src = if self.translate_doc.is_some() {
+                            self.selected_file.as_ref()
+                        } else {
+                            None
+                        };
+                        let rd_last_pos = if self.translate_doc.is_some() {
+                            self.last_translated_pos.as_ref()
+                        } else {
+                            None
+                        };
+                        let rd_manual_pos_owned = if self.translate_doc.is_some() {
+                            self.pending_manual
+                                .as_ref()
+                                .map(|(sid, fname, _)| (fname.clone(), sid.clone()))
+                        } else {
+                            None
+                        };
+                        let actions = render_reader_view(
+                            ui,
+                            &mut self.reader_state,
+                            active_doc.as_ref(),
+                            cp_src,
+                            self.is_translating,
+                            rd_last_pos,
+                            rd_manual_pos_owned.as_ref(),
+                        );
+                        for act in actions {
+                            match act {
+                                ReaderAction::PickFileToRead => {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("EPUB Files", &["epub"])
+                                        .pick_file()
+                                    {
+                                        self.open_reader_file(p);
+                                    }
+                                }
+                                ReaderAction::ToggleFullscreen => {
+                                    let target = !self.reader_state.is_fullscreen;
+                                    self.set_reader_fullscreen(ctx, target);
+                                }
+                                ReaderAction::PreferencesChanged => {
+                                    self.config.reader_font_size = self.reader_state.font_size;
+                                    self.config.reader_line_height = self.reader_state.line_height;
+                                    self.config.reader_paragraph_spacing =
+                                        self.reader_state.paragraph_spacing;
+                                    self.config.reader_spread_zero_one =
+                                        self.reader_state.spread_zero_one;
+                                    self.config.reader_spread_rtl = self.reader_state.spread_rtl;
+                                    self.persist_config();
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        ScrollArea::vertical()
+                            .id_salt(("main_content_scroll", self.active_tab as u8))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.active_tab {
+                                MainView::Translate | MainView::Reader => {}
+                                MainView::Edit => {
+                                    let detected_bi = self
+                                        .edit_doc
+                                        .as_ref()
+                                        .and_then(|d| d.read().unwrap().detected_bilingual);
+                                    let actions = render_edit_view(
+                                        ui,
+                                        EditViewState {
+                                            edit_file_path: &self.edit_file_path,
+                                            is_loading: self.is_loading_edit,
+                                            is_saving: self.is_saving_edit,
+                                            has_loaded_doc: self.edit_doc.is_some(),
+                                            detected_bilingual: detected_bi,
+                                            rule_find: &mut self.rule_find,
+                                            rule_replace: &mut self.rule_replace,
+                                            replace_rules: &mut self.replace_rules,
+                                            output_choice: &mut self.edit_output_choice,
+                                            style_cfg: &mut self.edit_bilingual_cfg,
+                                        },
+                                    );
+                                    for act in actions {
+                                        match act {
+                                            EditAction::PickFile => {
+                                                if let Some(p) = rfd::FileDialog::new()
+                                                    .add_filter("EPUB Files", &["epub"])
+                                                    .pick_file()
+                                                {
+                                                    self.edit_file_path = Some(p);
+                                                }
+                                            }
+                                            EditAction::LoadFile => self.load_edit_file(ctx),
+                                            EditAction::OpenDirectEdit => {
+                                                self.direct_edit.source = DirectEditSource::Edit;
+                                                self.direct_edit.is_open = true;
+                                            }
+                                            EditAction::SaveEdited => self.save_edited_file(ctx),
+                                        }
+                                    }
+                                }
+                                MainView::Settings => {
+                                    let actions = render_settings_view(
+                                        ui,
+                                        SettingsViewState {
+                                            config: &mut self.config,
+                                            selected_model_idx: &mut self.selected_model_idx,
+                                            dragging_model_idx: &mut self.dragging_model_idx,
+                                            new_custom_model_input: &mut self.new_custom_model_input,
+                                            remote_model_defaults: &self.remote_model_defaults,
+                                            new_api_key_input: &mut self.new_api_key_input,
+                                            show_api_keys: &mut self.show_api_keys,
+                                            is_testing_api: self.is_testing_api,
+                                            is_syncing_models: self.is_syncing_models,
+                                            models_sync_status: &self.models_sync_status,
+                                            busy_translating: self.is_translating,
+                                        },
+                                    );
+                                    for act in actions {
+                                        match act {
+                                            SettingsAction::SettingsChanged => {
+                                                self.persist_config()
+                                            }
+                                            SettingsAction::VerifyApiKeys => {
+                                                self.start_api_verification(ctx)
+                                            }
+                                            SettingsAction::SyncRemoteModels => {
+                                                self.start_remote_models_sync(ctx, true)
+                                            }
+                                        }
+                                    }
+                                }
+                                MainView::Changelog => {
+                                    let actions = render_changelog_view(
+                                        ui,
+                                        ChangelogViewState {
+                                            is_checking: self.is_checking_update,
+                                            has_checked: self.has_checked_update,
+                                            is_downloading: self.is_downloading_update,
+                                            download_progress: self.download_progress,
+                                            update_ready_to_apply: self.update_ready_to_apply,
+                                            latest_is_newer: self.latest_is_newer,
+                                            releases: &self.releases,
+                                            error: &self.update_error,
+                                        },
+                                    );
+                                    for act in actions {
+                                        match act {
+                                            ChangelogAction::CheckUpdates => {
+                                                self.start_update_check(ctx)
+                                            }
+                                            ChangelogAction::DownloadLatestUpdate => {
+                                                self.start_update_download(ctx)
+                                            }
+                                            ChangelogAction::ApplyUpdateNow => {
+                                                apply_staged_update_and_exit()
+                                            }
+                                        }
+                                    }
+                                }
+                                MainView::Guide => {
+                                    render_guide_view(ui);
+                                }
+                            });
+                    }
+                }
+            });
+
+        // Subtle 1px outer border around entire frameless window (omitted in fullscreen Reader)
+        if !reader_fs {
+            let screen_rect = ctx.screen_rect();
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                Id::new("window_outer_border"),
+            ))
+            .rect_stroke(
+                screen_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, BORDER_STRONG),
+                StrokeKind::Inside,
+            );
+        }
+
+        // 5. Separate OS Window for Direct Edit
+        if self.direct_edit.is_open {
+            let active_doc = match self.direct_edit.source {
+                DirectEditSource::Translate => self.translate_doc.clone(),
+                DirectEditSource::Edit => self.edit_doc.clone(),
+            };
+            if let Some(doc_lock) = active_doc {
+                let cp_src = self.selected_file.as_ref();
+                let de_last_pos = if self.direct_edit.source == DirectEditSource::Translate {
+                    self.last_translated_pos.as_ref()
+                } else {
+                    None
+                };
+                let de_manual_pos_owned =
+                    if self.direct_edit.source == DirectEditSource::Translate {
+                        self.pending_manual
+                            .as_ref()
+                            .map(|(sid, fname, _)| (fname.clone(), sid.clone()))
+                    } else {
+                        None
+                    };
+                show_direct_edit_viewport(
+                    ctx,
+                    &mut self.direct_edit,
+                    &doc_lock,
+                    cp_src,
+                    de_last_pos,
+                    de_manual_pos_owned.as_ref(),
+                );
+            } else {
+                self.direct_edit.is_open = false;
+            }
+        }
+
+        // 6. Notice Modal
+        if let Some((title, msg)) = self.notice_modal.clone() {
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .auto_sized()
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .frame(
+                    Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                        .corner_radius(CornerRadius::same(RADIUS_CARD))
+                        .inner_margin(Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_min_width(300.0);
+                    ui.set_max_width(420.0);
+                    ui.add(egui::Label::new(RichText::new(msg).color(TEXT_PRIMARY)).wrap());
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.set_height(CONTROL_HEIGHT);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action_button(ui, "modal_ok", true, ButtonVariant::Primary, "확인")
+                                .clicked()
+                            {
+                                self.notice_modal = None;
+                            }
+                        });
+                    });
+                });
+        }
+
+        // 7. Close Confirmation Modal
+        if self.close_confirm_open {
+            egui::Window::new("종료 확인")
+                .collapsible(false)
+                .resizable(false)
+                .auto_sized()
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .frame(
+                    Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                        .corner_radius(CornerRadius::same(RADIUS_CARD))
+                        .inner_margin(Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_min_width(300.0);
+                    ui.set_max_width(380.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "현재 백그라운드에서 작업이 진행 중입니다.\n종료할까요?",
+                            )
+                            .color(TEXT_PRIMARY),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.set_height(CONTROL_HEIGHT);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action_button(ui, "close_yes", true, ButtonVariant::Danger, "종료")
+                                .clicked()
+                            {
+                                if let Some(c) = &self.translate_cancel {
+                                    c.store(true, Ordering::Relaxed);
+                                }
+                                if let Some(c) = self.noun_extract_cancel.take() {
+                                    c.store(true, Ordering::Relaxed);
+                                }
+                                if let Some(h) = self.noun_extract_handle.take() {
+                                    h.abort();
+                                }
+                                self.is_translating = false;
+                                self.is_extracting_nouns = false;
+                                self.close_confirm_open = false;
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                            if action_button(
+                                ui,
+                                "close_no",
+                                true,
+                                ButtonVariant::Secondary,
+                                "취소",
+                            )
+                            .clicked()
+                            {
+                                self.close_confirm_open = false;
+                            }
+                        });
+                    });
+                });
+        }
+    }
+}
+
+fn extract_log_selection(logs: &[LogEntry], anchor: (usize, usize), head: (usize, usize)) -> String {
+    if logs.is_empty() {
+        return String::new();
+    }
+    let ((s_idx, s_ch), (e_idx, e_ch)) = if anchor <= head {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    };
+    let max_idx = logs.len() - 1;
+    let from = s_idx.min(max_idx);
+    let to = e_idx.min(max_idx);
+    let mut parts = Vec::new();
+    for (idx, entry) in logs.iter().enumerate().take(to + 1).skip(from) {
+        let line = if entry.text.trim().is_empty() {
+            String::new()
+        } else {
+            format!("[{}] {}", entry.timestamp, entry.text)
+        };
+        let chars: Vec<char> = line.chars().collect();
+        let a = if idx == from { s_ch.min(chars.len()) } else { 0 };
+        let b = if idx == to {
+            e_ch.min(chars.len())
+        } else {
+            chars.len()
+        };
+        if a <= b {
+            parts.push(chars[a..b].iter().collect::<String>());
+        }
+    }
+    parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_log_selection() {
+        let logs = vec![
+            LogEntry {
+                timestamp: "01:02:03".to_string(),
+                level: LogLevel::Info,
+                text: "첫 번째 줄".to_string(),
+            },
+            LogEntry {
+                timestamp: "01:02:04".to_string(),
+                level: LogLevel::Success,
+                text: "두 번째 줄".to_string(),
+            },
+        ];
+        // Line 0: "[01:02:03] 첫 번째 줄"
+        assert_eq!(extract_log_selection(&logs, (0, 0), (0, 10)), "[01:02:03]");
+        assert_eq!(
+            extract_log_selection(&logs, (1, 12), (0, 11)),
+            "첫 번째 줄\n[01:02:04] 두"
+        );
+    }
+}

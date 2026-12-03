@@ -1,0 +1,1119 @@
+use crate::config::resolve_portable_root;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MAX_REPEAT: usize = 6;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CensorshipStage {
+    pub max_tokens: usize,
+    pub stream: bool,
+}
+
+pub const BYPASS_STAGES: [CensorshipStage; 5] = [
+    CensorshipStage {
+        max_tokens: 65535,
+        stream: true,
+    },
+    CensorshipStage {
+        max_tokens: 8191,
+        stream: false,
+    },
+    CensorshipStage {
+        max_tokens: 1024,
+        stream: false,
+    },
+    CensorshipStage {
+        max_tokens: 128,
+        stream: false,
+    },
+    CensorshipStage {
+        max_tokens: 16,
+        stream: false,
+    },
+];
+
+// --- 1. Bijective Base-52 ID Encoding / Decoding ---
+
+#[allow(dead_code)]
+pub fn encode_id(n: usize) -> String {
+    if n < 26 {
+        return ((b'A' + n as u8) as char).to_string();
+    }
+    if n < 52 {
+        return ((b'a' + (n - 26) as u8) as char).to_string();
+    }
+    if n < 2756 {
+        let e = n - 52;
+        return format!("{}{}", encode_id(e / 52), encode_id(e % 52));
+    }
+    let e = n - 2756;
+    format!("{}{}", encode_id(e / 2704), encode_id((e % 2704) + 52))
+}
+
+fn decode_base52_char(b: u8) -> Option<usize> {
+    match b {
+        b'A'..=b'Z' => Some((b - b'A') as usize),
+        b'a'..=b'z' => Some((b - b'a') as usize + 26),
+        _ => None,
+    }
+}
+
+pub fn decode_id(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 6 {
+        return None;
+    }
+    let mut t = decode_base52_char(bytes[0])?;
+    for &b in &bytes[1..] {
+        let v = decode_base52_char(b)?;
+        t = (t + 1).checked_mul(52)?.checked_add(v)?;
+    }
+    Some(t)
+}
+
+// --- 2. Script-Weighted Token Estimation ---
+
+pub fn estimate_tokens(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let utf16_len = s.encode_utf16().count() as f64;
+    let double_newlines = s.matches("\n\n").count() as f64;
+    let mut spaces = 0.0_f64;
+    let mut latin = 0.0_f64;
+    let mut cyrillic = 0.0_f64;
+    let mut kana = 0.0_f64;
+    let mut han = 0.0_f64;
+    let mut hangul = 0.0_f64;
+    let mut arabic = 0.0_f64;
+    let mut devanagari = 0.0_f64;
+    let mut thai = 0.0_f64;
+    let mut hebrew = 0.0_f64;
+    let mut greek = 0.0_f64;
+    let mut tamil = 0.0_f64;
+    let mut bengali = 0.0_f64;
+    let mut armenian = 0.0_f64;
+
+    for ch in s.chars() {
+        let u = ch as u32;
+        if ch == ' ' {
+            spaces += 1.0;
+        } else if ch.is_ascii_alphabetic()
+            || matches!(u, 0x00C0..=0x00D6 | 0x00D8..=0x00F6 | 0x00F8..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F)
+        {
+            latin += 1.0;
+        } else if matches!(u, 0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F) {
+            cyrillic += 1.0;
+        } else if matches!(u, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF65..=0xFF9F) {
+            kana += 1.0;
+        } else if matches!(u, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x20000..=0x2CEAF)
+        {
+            han += 1.0;
+        } else if matches!(u, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF)
+        {
+            hangul += 1.0;
+        } else if matches!(u, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF) {
+            arabic += 1.0;
+        } else if matches!(u, 0x0900..=0x097F) {
+            devanagari += 1.0;
+        } else if matches!(u, 0x0E00..=0x0E7F) {
+            thai += 1.0;
+        } else if matches!(u, 0x0590..=0x05FF) {
+            hebrew += 1.0;
+        } else if matches!(u, 0x0370..=0x03FF | 0x1F00..=0x1FFF) {
+            greek += 1.0;
+        } else if matches!(u, 0x0B80..=0x0BFF) {
+            tamil += 1.0;
+        } else if matches!(u, 0x0980..=0x09FF) {
+            bengali += 1.0;
+        } else if matches!(u, 0x0530..=0x058F) {
+            armenian += 1.0;
+        }
+    }
+
+    let raw = utf16_len
+        - double_newlines * 1.0
+        - spaces * 1.0
+        - latin * 0.805
+        - cyrillic * 0.746
+        - kana * 0.495
+        - han * 0.333
+        - hangul * 0.257
+        - arabic * 0.635
+        - devanagari * 0.666
+        - thai * 0.645
+        - hebrew * 0.484
+        - greek * 0.575
+        - tamil * 0.739
+        - bengali * 0.723
+        - armenian * 0.407;
+    raw.max(0.0)
+}
+
+pub fn line_tokens(line: &str) -> f64 {
+    if line.trim().is_empty() {
+        0.0
+    } else {
+        estimate_tokens(line) + 10.0
+    }
+}
+
+// --- 3. Path-Compressed Skip Array Dynamic Chunking ---
+
+#[derive(Debug, Clone)]
+pub struct SkipArray {
+    next: Vec<usize>,
+}
+
+impl SkipArray {
+    pub fn new(len: usize) -> Self {
+        Self {
+            next: (0..len).collect(),
+        }
+    }
+
+    pub fn mark_done(&mut self, idx: usize) {
+        if idx < self.next.len() && self.next[idx] == idx {
+            self.next[idx] = idx + 1;
+        }
+    }
+
+    pub fn find_next(&mut self, start: usize) -> usize {
+        let n = self.next.len();
+        let mut root = start.min(n);
+        while root < n && self.next[root] != root {
+            root = self.next[root];
+        }
+        let mut cur = start.min(n);
+        while cur < root {
+            let nxt = self.next[cur];
+            self.next[cur] = root;
+            cur = nxt;
+        }
+        root
+    }
+
+    pub fn first_pending(&mut self) -> Option<usize> {
+        let idx = self.find_next(0);
+        (idx < self.next.len()).then_some(idx)
+    }
+
+    pub fn is_all_done(&mut self) -> bool {
+        self.first_pending().is_none()
+    }
+
+    pub fn build_chunk(&mut self, lines: &[String], max_tokens: usize) -> Vec<(usize, String)> {
+        self.build_chunk_filtered(lines, max_tokens, |_| true)
+    }
+
+    pub fn build_chunk_filtered(
+        &mut self,
+        lines: &[String],
+        max_tokens: usize,
+        predicate: impl Fn(usize) -> bool,
+    ) -> Vec<(usize, String)> {
+        let expansion = 1.6_f64;
+        let max_tok = (max_tokens.max(1)) as f64;
+        let mut acc = 0.0_f64;
+        let mut chunk = Vec::new();
+        let mut cursor = self.find_next(0);
+
+        while cursor < lines.len() && cursor < self.next.len() {
+            if predicate(cursor) {
+                let t = line_tokens(&lines[cursor]);
+                if !chunk.is_empty() && (acc + t) * expansion > max_tok {
+                    break;
+                }
+                acc += t;
+                chunk.push((cursor, lines[cursor].clone()));
+            }
+            cursor = self.find_next(cursor + 1);
+        }
+        chunk
+    }
+}
+
+// --- 4. Prompt Builder & Assistant Prefill ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptMessage {
+    pub role: String, // "system" | "user" | "assistant"
+    pub content: String,
+}
+
+pub fn should_use_prefill(model_id: &str, thinking_level: Option<&str>) -> bool {
+    let has_explicit_thinking = thinking_level
+        .map(|s| {
+            let t = s.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("default")
+        })
+        .unwrap_or(false);
+    if has_explicit_thinking {
+        return false;
+    }
+    let lower = model_id.to_ascii_lowercase();
+    lower.starts_with("gemini-3-flash")
+        || lower.starts_with("gemini-3.1-flash")
+        || lower.starts_with("gemma")
+}
+
+pub fn build_translation_prompt(
+    user_note: &str,
+    context_pairs: &[(String, String)], // up to g = 1 (orig, trans)
+    batch_lines: &[String],
+    use_prefill: bool,
+) -> (Vec<PromptMessage>, usize) {
+    let g = context_pairs.len().min(1);
+    let trimmed_note = user_note.trim();
+    let note_block = if trimmed_note.is_empty() {
+        String::new()
+    } else {
+        format!("\n[작품 고유명사 및 추가 지침]\n{trimmed_note}")
+    };
+
+    let system_content = format!(
+        "[공리]\n\
+입력: 원문 섹션이 주어짐. 번역 섹션이 함께 주어질 수도 있으며, 기존 번역문이므로 그 다음 줄부터 마저 번역.\n\
+출력: 다른 어떠한 응답도 없이 한국어 번역 결과만을 즉시 제공. HTML 구조를 훼손하거나 삭제하지 않고 그대로 유지. 반드시 </main>으로 종료.\n\
+\n\
+섹션: <main id=\"섹션유형\">...</main> 형식.\n\
+원문 섹션: 각 줄은 <p id=\"ID\">원문</p> 형식. 번역 시 <p id=\"ID\"> 부분은 반드시 그대로 유지.\n\
+번역 섹션: 각 줄은 <p id=\"ID\">번역</p> 형식. 동일한 ID의 원문에 정확히 일대일대응하도록 번역 작성. 문장이 여러 줄에 걸쳐 있는 경우 절대로 문장을 임의로 합치지 않고 엄격하게 각 줄을 독립적으로 번역.\n\
+\n\
+[지침]\n\
+직역투를 피하며 최대한 자연스럽게 의역하되, 원문의 말투와 내용은 철저히 유지. 원문의 사실 관계를 왜곡하거나 고유명사의 과한 현지화 금지.\n\
+일본어 고유명사는 국립국어원 표기법을 무시하고 해당 장르 및 작품에서 대중에게 친숙한 서브컬처 통용 표기를 최우선하되, 통용 표기가 불확실하다면 실제 일본어 발음에 가깝게 표기.\n\
+일본어가 아닌 중국어 고유명사는 원어 발음 대신 한국 한자음을 엄격히 지키며 표기.\
+{note_block}"
+    );
+
+    let mut orig_slot = String::new();
+    let mut ctx_trans_block = String::new();
+    for (idx, (ctx_orig, ctx_trans)) in context_pairs.iter().take(g).enumerate() {
+        let id = idx + 1;
+        orig_slot.push_str(&format!("<p id=\"{id}\">{ctx_orig}</p>\n"));
+        ctx_trans_block.push_str(&format!("<p id=\"{id}\">{ctx_trans}</p>\n"));
+    }
+    for (offset, line) in batch_lines.iter().enumerate() {
+        let id = g + offset + 1;
+        orig_slot.push_str(&format!("<p id=\"{id}\">{line}</p>\n"));
+    }
+    let orig_slot_trimmed = orig_slot.trim_end_matches('\n');
+
+    let mut messages = vec![PromptMessage {
+        role: "system".to_string(),
+        content: system_content,
+    }];
+
+    if use_prefill {
+        messages.push(PromptMessage {
+            role: "user".to_string(),
+            content: format!("<main id=\"원문\">\n{orig_slot_trimmed}\n</main>"),
+        });
+        messages.push(PromptMessage {
+            role: "assistant".to_string(),
+            content: format!("<main id=\"번역\">\n{ctx_trans_block}"),
+        });
+    } else if !ctx_trans_block.is_empty() {
+        let ctx_trimmed = ctx_trans_block.trim_end_matches('\n');
+        messages.push(PromptMessage {
+            role: "user".to_string(),
+            content: format!(
+                "<main id=\"원문\">\n{orig_slot_trimmed}\n</main>\n<main id=\"번역\">\n{ctx_trimmed}\n</main>"
+            ),
+        });
+    } else {
+        messages.push(PromptMessage {
+            role: "user".to_string(),
+            content: format!("<main id=\"원문\">\n{orig_slot_trimmed}\n</main>"),
+        });
+    }
+
+    (messages, g)
+}
+
+// --- 5. Streaming Line Parser ---
+
+fn main_open_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)<main\s+id="([^"]*)">(.*)"#).expect("valid main_open_re"))
+}
+
+fn p_line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?is)<p(?:\s+id="([A-Za-z0-9]+)")?>(.*)"#).expect("valid p_line_re")
+    })
+}
+
+fn p_strip_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)</?p(?:\s[^>]*)?>").expect("valid p_strip_re"))
+}
+
+fn has_closing_p(s: &str) -> bool {
+    s.to_ascii_lowercase().contains("</p>")
+}
+
+fn starts_tag_boundary(trimmed: &str) -> bool {
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("<p>")
+        || low.starts_with("<p ")
+        || low.starts_with("<main")
+        || low.starts_with("</main")
+        || low.starts_with("<hr")
+}
+
+fn parse_line_id(id_str: &str) -> Option<usize> {
+    if !id_str.is_empty() && id_str.bytes().all(|b| b.is_ascii_digit()) {
+        id_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+    } else {
+        decode_id(id_str)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamLineEvent {
+    Translated {
+        rel_idx: Option<usize>,
+        text: String,
+    },
+    ChapterSeparator,
+}
+
+#[derive(Debug)]
+pub struct XmlLineStreamParser {
+    line_buf: String,
+    pending_p: Option<String>,
+    in_section: Option<String>,
+    context_count: usize,
+    stopped: bool,
+}
+
+impl XmlLineStreamParser {
+    pub fn new(context_count: usize) -> Self {
+        Self {
+            line_buf: String::new(),
+            pending_p: None,
+            in_section: None,
+            context_count,
+            stopped: false,
+        }
+    }
+
+    pub fn feed_chunk(&mut self, delta: &str) -> Vec<StreamLineEvent> {
+        let mut events = Vec::new();
+        if self.stopped {
+            return events;
+        }
+        self.line_buf.push_str(delta);
+        while let Some(nl_pos) = self.line_buf.find('\n') {
+            let raw_line = self.line_buf[..nl_pos].trim_end_matches('\r').to_string();
+            self.line_buf.drain(..=nl_pos);
+            let trimmed = raw_line.trim();
+
+            if self.pending_p.is_some() {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if starts_tag_boundary(trimmed) {
+                    let prev = self.pending_p.take().unwrap_or_default();
+                    if let Some(ev) = self.process_line(&prev) {
+                        let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
+                        events.push(ev);
+                        if is_sep {
+                            self.stopped = true;
+                            break;
+                        }
+                    }
+                    // Fall through to handle `trimmed` normally
+                } else {
+                    if let Some(buf) = self.pending_p.as_mut() {
+                        buf.push(' ');
+                        buf.push_str(trimmed);
+                    }
+                    let is_closed = self
+                        .pending_p
+                        .as_deref()
+                        .is_some_and(has_closing_p);
+                    if is_closed {
+                        let completed = self.pending_p.take().unwrap_or_default();
+                        if let Some(ev) = self.process_line(&completed) {
+                            let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
+                            events.push(ev);
+                            if is_sep {
+                                self.stopped = true;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if trimmed.is_empty() {
+                continue;
+            }
+            if p_line_re().is_match(trimmed)
+                && !has_closing_p(trimmed)
+                && !trimmed.to_ascii_lowercase().contains("</main>")
+                && !trimmed.to_ascii_lowercase().contains("<hr")
+            {
+                self.pending_p = Some(trimmed.to_string());
+                continue;
+            }
+
+            if let Some(ev) = self.process_line(trimmed) {
+                let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
+                events.push(ev);
+                if is_sep {
+                    self.stopped = true;
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamLineEvent> {
+        let pending = self.pending_p.take();
+        let rem_buf = std::mem::take(&mut self.line_buf);
+        if self.stopped {
+            return Vec::new();
+        }
+        let rem_trimmed = rem_buf.trim();
+        let combined = match (pending, rem_trimmed.is_empty()) {
+            (Some(mut p), false) => {
+                p.push(' ');
+                p.push_str(rem_trimmed);
+                p
+            }
+            (Some(p), true) => p,
+            (None, false) => rem_trimmed.to_string(),
+            (None, true) => return Vec::new(),
+        };
+        if !has_closing_p(&combined) {
+            return Vec::new();
+        }
+        self.process_line(&combined).into_iter().collect()
+    }
+
+    fn process_line(&mut self, raw_line: &str) -> Option<StreamLineEvent> {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.contains("<hr id=\"ChapterSeparator\"")
+            || trimmed.contains("<hr id='ChapterSeparator'")
+        {
+            return Some(StreamLineEvent::ChapterSeparator);
+        }
+        if trimmed.contains("</main>") {
+            self.in_section = None;
+            return None;
+        }
+        if let Some(caps) = main_open_re().captures(trimmed) {
+            let sec_id = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+            let rest = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
+            self.in_section = Some(sec_id);
+            if rest.is_empty() || rest == "</main>" {
+                if rest == "</main>" {
+                    self.in_section = None;
+                }
+                return None;
+            }
+            return self.extract_p_line(rest);
+        }
+
+        // Ignore obvious echoed source section if model echoed `<main id="원문">`
+        if self.in_section.as_deref() == Some("원문") {
+            return None;
+        }
+        self.extract_p_line(trimmed)
+    }
+
+    fn extract_p_line(&self, line: &str) -> Option<StreamLineEvent> {
+        let caps = p_line_re().captures(line)?;
+        let raw_id = caps.get(1).map(|m| m.as_str());
+        let body = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        let cleaned = p_strip_re().replace_all(body, "").trim().to_string();
+
+        if let Some(id_str) = raw_id {
+            if let Some(decoded) = parse_line_id(id_str) {
+                if decoded < self.context_count {
+                    // Echoed context line
+                    return None;
+                }
+                return Some(StreamLineEvent::Translated {
+                    rel_idx: Some(decoded - self.context_count),
+                    text: cleaned,
+                });
+            }
+        }
+        Some(StreamLineEvent::Translated {
+            rel_idx: None,
+            text: cleaned,
+        })
+    }
+}
+
+// --- 6. Repetition Compression Preprocessor ---
+
+const KANA_PAIRS: [(&str, char); 20] = [
+    ("あぁ", 'あ'),
+    ("いぃ", 'い'),
+    ("うぅ", 'う'),
+    ("えぇ", 'え'),
+    ("おぉ", 'お'),
+    ("かヵ", 'か'),
+    ("けヶ", 'け'),
+    ("つっ", 'つ'),
+    ("やゃ", 'や'),
+    ("ゆゅ", 'ゆ'),
+    ("よょ", 'よ'),
+    ("わゎ", 'わ'),
+    ("アァ", 'ア'),
+    ("イィ", 'イ'),
+    ("ウゥ", 'ウ'),
+    ("エェ", 'エ'),
+    ("オォ", 'オ'),
+    ("ツッ", 'ツ'),
+    ("ヤャ", 'ヤ'),
+    ("ワヮ", 'ワ'),
+];
+
+const EXTRA_SMALL_PAIRS: [(&str, char); 4] = [
+    ("カヵヶ", 'カ'),
+    ("ユュ", 'ユ'),
+    ("ヨョ", 'ヨ'),
+    ("ンん", 'ん'),
+];
+
+fn canonical_kana_for_pair(ch: char) -> Option<(usize, char)> {
+    for (idx, &(chars, canon)) in KANA_PAIRS.iter().enumerate() {
+        if chars.contains(ch) {
+            return Some((idx, canon));
+        }
+    }
+    for (offset, &(chars, canon)) in EXTRA_SMALL_PAIRS.iter().enumerate() {
+        if chars.contains(ch) {
+            return Some((KANA_PAIRS.len() + offset, canon));
+        }
+    }
+    None
+}
+
+pub fn compress_repetition(input: &str) -> String {
+    if input.chars().count() <= MAX_REPEAT {
+        return input.to_string();
+    }
+
+    // Pass 1: Compress Japanese small/large kana runs (> MAX_REPEAT -> 6x canonical kana)
+    let chars: Vec<char> = input.chars().collect();
+    let mut pass1 = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((pair_idx, canon)) = canonical_kana_for_pair(chars[i]) {
+            let mut j = i + 1;
+            while j < chars.len() {
+                if let Some((next_idx, _)) = canonical_kana_for_pair(chars[j]) {
+                    if next_idx == pair_idx {
+                        j += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let run_len = j - i;
+            if run_len > MAX_REPEAT {
+                for _ in 0..MAX_REPEAT {
+                    pass1.push(canon);
+                }
+            } else {
+                pass1.extend_from_slice(&chars[i..j]);
+            }
+            i = j;
+        } else {
+            pass1.push(chars[i]);
+            i += 1;
+        }
+    }
+
+    // Pass 2: General non-whitespace substring runs (period 1..=24, count > MAX_REPEAT -> 6x)
+    let mut out = Vec::with_capacity(pass1.len());
+    let mut pos = 0;
+    while pos < pass1.len() {
+        let mut compressed = false;
+        let max_period = ((pass1.len() - pos) / (MAX_REPEAT + 1)).min(24);
+        for period in 1..=max_period {
+            let unit = &pass1[pos..pos + period];
+            if unit.iter().all(|c| c.is_whitespace()) {
+                continue;
+            }
+            let mut reps = 1usize;
+            while pos + (reps + 1) * period <= pass1.len()
+                && &pass1[pos + reps * period..pos + (reps + 1) * period] == unit
+            {
+                reps += 1;
+            }
+            if reps > MAX_REPEAT {
+                for _ in 0..MAX_REPEAT {
+                    out.extend_from_slice(unit);
+                }
+                pos += reps * period;
+                compressed = true;
+                break;
+            }
+        }
+        if !compressed {
+            out.push(pass1[pos]);
+            pos += 1;
+        }
+    }
+
+    out.into_iter().collect()
+}
+
+// --- 7. Postprocessor: Clean Ruby & Parens (Korean body only) ---
+
+fn rb_rp_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?is)</?rb\b[^>]*>|<rp\b[^>]*>.*?</rp>").expect("valid rb_rp_re")
+    })
+}
+
+fn ruby_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?is)<ruby\b[^>]*>(.*?)<rt\b[^>]*>(.*?)</rt>.*?</ruby>")
+            .expect("valid ruby_tag_re")
+    })
+}
+
+fn jp_or_kanji_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[\u{3040}-\u{309F}\u{30A0}-\u{30FF}\u{4E00}-\u{9FFF}\u{FF65}-\u{FF9F}]")
+            .expect("valid jp_or_kanji_re")
+    })
+}
+
+fn hangul_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\u{AC00}-\u{D7AF}\u{1100}-\u{11FF}\u{3130}-\u{318F}]").expect("valid hangul_re"))
+}
+
+fn cyrillic_paren_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r" *\(([\u{0400}-\u{04FF}\s]+)\)").expect("valid cyrillic_paren_re")
+    })
+}
+
+fn cyrillic_kr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[\u{0400}-\u{04FF}]+\s*\(([\u{AC00}-\u{D7AF}[^)]]+)\)")
+            .expect("valid cyrillic_kr_re")
+    })
+}
+
+fn strip_duplicate_parens(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '(' {
+            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ')') {
+                let inner: String = chars[i + 1..i + 1 + close_rel].iter().collect();
+                let inner_trimmed = inner.trim();
+                if !inner_trimmed.is_empty() && out.ends_with(inner_trimmed) {
+                    i = i + 1 + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn clean_ruby_and_parens(input: &str) -> String {
+    let mut s = rb_rp_re().replace_all(input, "").into_owned();
+
+    // Clean <ruby>base<rt>ruby</rt></ruby> into clean Korean body text
+    s = ruby_tag_re()
+        .replace_all(&s, |caps: &regex::Captures| {
+            let base = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+            let ruby = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
+            if base.is_empty() {
+                return ruby.to_string();
+            }
+            if jp_or_kanji_re().is_match(base)
+                && !ruby.is_empty()
+                && (!jp_or_kanji_re().is_match(ruby) || hangul_re().is_match(ruby))
+                && base != ruby
+            {
+                // Swap: Korean ruby becomes main body text
+                ruby.to_string()
+            } else if hangul_re().is_match(base) {
+                base.to_string()
+            } else if hangul_re().is_match(ruby) {
+                ruby.to_string()
+            } else {
+                base.to_string()
+            }
+        })
+        .into_owned();
+
+    // Remove Cyrillic hallucinations and normalize (・)
+    s = cyrillic_kr_re().replace_all(&s, "$1").into_owned();
+    s = cyrillic_paren_re().replace_all(&s, "").into_owned();
+    s = s.replace("(・)", "・");
+    s = strip_duplicate_parens(&s);
+    s.trim().to_string()
+}
+
+// --- 8. Lightweight Untranslated Check ---
+
+fn html_strip_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<[^>]*>").expect("valid html_strip_re"))
+}
+
+fn kana_only_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[\u{3040}-\u{309F}\u{30A0}-\u{30FF}\u{FF65}-\u{FF9F}]")
+            .expect("valid kana_only_re")
+    })
+}
+
+pub fn is_obviously_untranslated(orig_raw: &str, trans: &str) -> bool {
+    let trans_plain = html_strip_re().replace_all(trans, "");
+    let trans_trimmed = trans_plain.trim();
+    if trans_trimmed.is_empty() {
+        return true;
+    }
+    if kana_only_re().is_match(trans_trimmed) {
+        return true;
+    }
+    let orig_plain = html_strip_re().replace_all(orig_raw, "");
+    let orig_trimmed = orig_plain.trim();
+    if jp_or_kanji_re().is_match(orig_trimmed) && trans_trimmed == orig_trimmed {
+        return true;
+    }
+    let orig_non_ws = orig_trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    let trans_non_ws = trans_trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    orig_non_ws >= 20 && trans_non_ws <= 4
+}
+
+// --- 9. Two-Tier Model-Key Blacklist (Session + 1-Hour Persistent) ---
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HourlyBlacklistFile {
+    entries: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelKeyBlacklist {
+    session_failed: HashSet<(String, String)>,
+    session_rate_limited: HashSet<(String, String)>,
+    hourly_failed: HashMap<String, u64>,
+    persist_path: Option<PathBuf>,
+}
+
+impl ModelKeyBlacklist {
+    pub fn load_default() -> Self {
+        let path = resolve_portable_root().join("sessions").join("blacklist.json");
+        Self::load_from_path(Some(path))
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self::load_from_path(None)
+    }
+
+    pub fn load_from_path(path: Option<PathBuf>) -> Self {
+        let now_hour = current_hour_bucket();
+        let mut hourly_failed = HashMap::new();
+        if let Some(p) = &path {
+            if let Ok(content) = fs::read_to_string(p) {
+                if let Ok(parsed) = serde_json::from_str::<HourlyBlacklistFile>(&content) {
+                    for (k, h) in parsed.entries {
+                        if h == now_hour {
+                            hourly_failed.insert(k, h);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            session_failed: HashSet::new(),
+            session_rate_limited: HashSet::new(),
+            hourly_failed,
+            persist_path: path,
+        }
+    }
+
+    fn key_model_pair(api_key: &str, model_id: &str) -> (String, String) {
+        (api_key.to_string(), model_id.to_string())
+    }
+
+    fn hashed_hourly_key(api_key: &str, model_id: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(api_key.as_bytes());
+        hasher.update(b"::");
+        hasher.update(model_id.as_bytes());
+        let hex_str = hex::encode(hasher.finalize());
+        hex_str[..16].to_string()
+    }
+
+    pub fn is_blocked(&mut self, api_key: &str, model_id: &str) -> bool {
+        let pair = Self::key_model_pair(api_key, model_id);
+        if self.session_failed.contains(&pair) || self.session_rate_limited.contains(&pair) {
+            return true;
+        }
+        let hkey = Self::hashed_hourly_key(api_key, model_id);
+        let now_hour = current_hour_bucket();
+        if let Some(&bucket) = self.hourly_failed.get(&hkey) {
+            if bucket == now_hour {
+                return true;
+            }
+            self.hourly_failed.remove(&hkey);
+        }
+        false
+    }
+
+    pub fn is_rate_limited(&self, api_key: &str, model_id: &str) -> bool {
+        self.session_rate_limited
+            .contains(&Self::key_model_pair(api_key, model_id))
+    }
+
+    pub fn is_hourly_blocked(&mut self, api_key: &str, model_id: &str) -> bool {
+        let hkey = Self::hashed_hourly_key(api_key, model_id);
+        let now_hour = current_hour_bucket();
+        if let Some(&bucket) = self.hourly_failed.get(&hkey) {
+            if bucket == now_hour {
+                return true;
+            }
+            self.hourly_failed.remove(&hkey);
+        }
+        false
+    }
+
+    pub fn mark_session_failed(&mut self, api_key: &str, model_id: &str) {
+        self.session_failed
+            .insert(Self::key_model_pair(api_key, model_id));
+    }
+
+    pub fn mark_session_rate_limited(&mut self, api_key: &str, model_id: &str) {
+        self.session_rate_limited
+            .insert(Self::key_model_pair(api_key, model_id));
+    }
+
+    pub fn mark_hourly_failed(&mut self, api_key: &str, model_id: &str) {
+        let now_hour = current_hour_bucket();
+        let hkey = Self::hashed_hourly_key(api_key, model_id);
+        self.hourly_failed.insert(hkey, now_hour);
+        self.hourly_failed.retain(|_, &mut b| b == now_hour);
+        self.save_hourly();
+    }
+
+    pub fn clear_session_failures(&mut self) {
+        self.session_failed.clear();
+    }
+
+    fn save_hourly(&self) {
+        let Some(p) = &self.persist_path else {
+            return;
+        };
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = HourlyBlacklistFile {
+            entries: self.hourly_failed.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            let _ = fs::write(p, json);
+        }
+    }
+}
+
+fn current_hour_bucket() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 3600)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_base52_id_round_trip() {
+        let samples = [0, 1, 25, 26, 51, 52, 53, 100, 2755, 2756, 2757, 10_000, 143_363];
+        for n in samples {
+            let enc = encode_id(n);
+            assert!((1..=6).contains(&enc.len()), "id len out of range for {n}: {enc}");
+            assert_eq!(decode_id(&enc), Some(n), "round-trip failed for {n} ({enc})");
+        }
+        assert_eq!(encode_id(0), "A");
+        assert_eq!(encode_id(25), "Z");
+        assert_eq!(encode_id(26), "a");
+        assert_eq!(encode_id(51), "z");
+        assert_eq!(encode_id(52), "AA");
+        assert_eq!(encode_id(2755), "zz");
+        assert_eq!(encode_id(2756), "AAA");
+        assert_eq!(decode_id(""), None);
+        assert_eq!(decode_id("A1"), None);
+        assert_eq!(decode_id("AAAAAAA"), None);
+    }
+
+    #[test]
+    fn test_skip_array_path_compression_and_chunking() {
+        let lines = vec![
+            "一行目です。".to_string(),
+            String::new(),
+            "二行目です。".to_string(),
+            "三行目です。".to_string(),
+        ];
+        let mut skip = SkipArray::new(lines.len());
+        skip.mark_done(1); // blank line
+
+        let c1 = skip.build_chunk(&lines, 100);
+        assert_eq!(c1.len(), 3);
+        assert_eq!(c1[0].0, 0);
+        assert_eq!(c1[1].0, 2);
+        assert_eq!(c1[2].0, 3);
+
+        // Partial completion (line 0 and 2 done)
+        skip.mark_done(0);
+        skip.mark_done(2);
+        let c2 = skip.build_chunk(&lines, 100);
+        assert_eq!(c2, vec![(3, "三行目です。".to_string())]);
+
+        skip.mark_done(3);
+        assert!(skip.is_all_done());
+    }
+
+    #[test]
+    fn test_compress_repetition() {
+        let kana = "あっあっあっあっあっあっあっあっあっあっ";
+        let comp = compress_repetition("ああああああああああ");
+        assert_eq!(comp, "ああああああ");
+        let small_mix = "はぁぁぁぁぁぁぁぁぁ";
+        assert_eq!(compress_repetition(small_mix), "はああああああ");
+        let phrase = "테스트".repeat(12);
+        assert_eq!(compress_repetition(&phrase), "테스트".repeat(6));
+        assert!(!compress_repetition(kana).is_empty());
+    }
+
+    #[test]
+    fn test_stream_parser_maps_ids_and_skips_context() {
+        let mut parser = XmlLineStreamParser::new(1);
+        let events1 = parser.feed_chunk("<main id=\"번역\">\n<p id=\"A\">이전 문맥</p>\n<p id=\"B\">첫 <em>번역</em></p>\n");
+        assert_eq!(
+            events1,
+            vec![StreamLineEvent::Translated {
+                rel_idx: Some(0),
+                text: "첫 <em>번역</em>".to_string()
+            }]
+        );
+        let events2 = parser.feed_chunk("<p>두 번째 번역</p>\n<hr id=\"ChapterSeparator\">\n");
+        assert_eq!(
+            events2,
+            vec![
+                StreamLineEvent::Translated {
+                    rel_idx: None,
+                    text: "두 번째 번역".to_string()
+                },
+                StreamLineEvent::ChapterSeparator
+            ]
+        );
+    }
+
+    #[test]
+    fn test_clean_ruby_and_parens_and_untranslated_check() {
+        assert_eq!(
+            clean_ruby_and_parens("<ruby>漢字<rp>(</rp><rt>한자</rt><rp>)</rp></ruby> 테스트(테스트)"),
+            "한자 테스트"
+        );
+        assert_eq!(
+            clean_ruby_and_parens("Текст(텍스트) (Текст) 항목(・)A"),
+            "텍스트 항목・A"
+        );
+        assert!(!is_obviously_untranslated("剣を抜く", "검을 뽑다"));
+        assert!(!is_obviously_untranslated("魔法少女", "마법少女")); // partial kanji won't loop 5x
+        assert!(is_obviously_untranslated("魔法少女", "魔法少女")); // exact echo -> retry
+        assert!(is_obviously_untranslated("あいう", "あいう")); // kana remaining -> retry
+        // Severed translation fragment guard
+        assert!(is_obviously_untranslated(
+            "唐突に声を荒らげたココちゃんに、ボクらはびくりと肩を震わせた。",
+            "갑작"
+        ));
+        assert!(is_obviously_untranslated(
+            "「たしかにマーゴちゃんは声真似ができるかもしれないけど……でも、なにも声真似じゃなくたってミリアちゃんの声を偽装することは可能なはずだよ」",
+            "지요."
+        ));
+        assert!(!is_obviously_untranslated("……なるほど。", "……과연."));
+    }
+
+    #[test]
+    fn test_stream_parser_discards_unclosed_eof_and_joins_multiline_p() {
+        let mut parser = XmlLineStreamParser::new(1);
+        let ev1 = parser.feed_chunk(
+            "<main id=\"번역\">\n<p id=\"1\">이전</p>\n<p id=\"2\">첫 줄\n둘째 줄</p>\n<p id=\"3\">갑작",
+        );
+        assert_eq!(
+            ev1,
+            vec![StreamLineEvent::Translated {
+                rel_idx: Some(0),
+                text: "첫 줄 둘째 줄".to_string()
+            }]
+        );
+        // Unclosed trailing EOF fragment must NOT be emitted
+        assert!(parser.finish().is_empty());
+
+        let mut parser2 = XmlLineStreamParser::new(0);
+        assert!(parser2
+            .feed_chunk("<p id=\"1\">완전한 문장</p>\n<p id=\"2\">잘린")
+            .len()
+            == 1);
+        assert!(parser2.finish().is_empty());
+    }
+
+    #[test]
+    fn test_blacklist_two_tier_behavior() {
+        let mut bl = ModelKeyBlacklist::in_memory();
+        assert!(!bl.is_blocked("k1", "m1"));
+        bl.mark_session_failed("k1", "m1");
+        assert!(bl.is_blocked("k1", "m1"));
+        assert!(!bl.is_hourly_blocked("k1", "m1"));
+        bl.clear_session_failures();
+        assert!(!bl.is_blocked("k1", "m1"));
+
+        // Rate-limited model/key must remain excluded for the rest of the session
+        bl.mark_session_rate_limited("k1", "m_rl");
+        assert!(bl.is_blocked("k1", "m_rl"));
+        assert!(bl.is_rate_limited("k1", "m_rl"));
+        bl.clear_session_failures();
+        assert!(bl.is_blocked("k1", "m_rl"));
+
+        bl.mark_hourly_failed("k1", "m1");
+        assert!(bl.is_blocked("k1", "m1"));
+        assert!(bl.is_hourly_blocked("k1", "m1"));
+        bl.clear_session_failures();
+        assert!(bl.is_blocked("k1", "m1"));
+    }
+}

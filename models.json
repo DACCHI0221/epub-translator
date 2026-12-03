@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "models": [
+    {
+      "id": "gemini-3.7-flash",
+      "label": "Gemini 3.7 Flash",
+      "enabled": false,
+      "base_temp": 1.0,
+      "top_p": 0.8,
+      "retry_temp": 0.15,
+      "max_chunk_tokens": 49152,
+      "chunk_size": 90,
+      "max_chunk_chars": 9000,
+      "thinking_level": "low",
+      "censor_resilient": true,
+      "prefer_for_nouns": false
+    },
+    {
+      "id": "gemini-3-flash-preview",
+      "label": "Gemini 3 Flash Preview",
+      "enabled": false,
+      "base_temp": 1.0,
+      "top_p": 0.8,
+      "retry_temp": 0.15,
+      "max_chunk_tokens": 32768,
+      "chunk_size": 80,
+      "max_chunk_chars": 8000,
+      "thinking_level": "default",
+      "censor_resilient": true,
+      "prefer_for_nouns": false
+    },
+    {
+      "id": "gemini-3.6-flash",
+      "label": "Gemini 3.6 Flash",
+      "enabled": false,
+      "base_temp": 1.0,
+      "top_p": 0.8,
+      "retry_temp": 0.15,
+      "max_chunk_tokens": 32768,
+      "chunk_size": 75,
+      "max_chunk_chars": 7500,
+      "thinking_level": "low",
+      "censor_resilient": true,
+      "prefer_for_nouns": false
+    },
+    {
+      "id": "gemini-3.5-flash-lite",
+      "label": "Gemini 3.5 Flash-Lite",
+      "enabled": true,
+      "base_temp": 1.0,
+      "top_p": 0.8,
+      "retry_temp": 0.15,
+      "max_chunk_tokens": 8192,
+      "chunk_size": 60,
+      "max_chunk_chars": 6000,
+      "thinking_level": "minimal",
+      "censor_resilient": true,
+      "prefer_for_nouns": true
+    },
+    {
+      "id": "gemini-3.1-flash-lite",
+      "label": "Gemini 3.1 Flash-Lite",
+      "enabled": true,
+      "base_temp": 1.0,
+      "top_p": 0.8,
+      "retry_temp": 0.15,
+      "max_chunk_tokens": 6144,
+      "chunk_size": 50,
+      "max_chunk_chars": 5000,
+      "thinking_level": "minimal",
+      "censor_resilient": false,
+      "prefer_for_nouns": true
+    }
+  ]
+}
