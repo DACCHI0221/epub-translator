@@ -35,6 +35,8 @@ jobs:
           Copy-Item target/release/epub-translator.exe release_pkg/epub-translator.exe
           Copy-Item "dist/실행 파일.bat" "release_pkg/실행 파일.bat"
           Copy-Item "dist/사용법.txt" "release_pkg/사용법.txt"
+          Copy-Item "LICENSE" "release_pkg/LICENSE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "release_pkg/THIRD_PARTY_NOTICES.md"
           $hash = (Get-FileHash release_pkg/epub-translator.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  epub-translator.exe" | Set-Content -Encoding ascii release_pkg/checksums.txt
 
@@ -46,4 +48,6 @@ jobs:
             release_pkg/checksums.txt
             release_pkg/실행 파일.bat
             release_pkg/사용법.txt
+            release_pkg/LICENSE
+            release_pkg/THIRD_PARTY_NOTICES.md
           generate_release_notes: true

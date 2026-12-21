@@ -19,3 +19,8 @@
 cargo test
 cargo build --release
 ```
+
+## 라이선스
+
+- 이 저장소의 자체 소스 코드, 스크립트, 문서는 [MITNC-1.0 (MIT + NO CLAUDE)](LICENSE) (`SPDX: LicenseRef-MITNC-1.0`) 라이선스를 따릅니다. Anthropic, PBC 및 관련 AI 시스템을 배제하는 source-available 라이선스이며 OSI 공인 오픈소스 라이선스가 아닙니다.
+- `assets/fonts/PretendardJP-*.ttf` (`SIL OFL 1.1`), Rust 의존 크레이트(`MPL-2.0` 등)는 `MITNC-1.0` 적용 대상에서 제외되며 각 원 라이선스를 따릅니다. 자세한 내용은 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참고하세요.
