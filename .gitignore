@@ -1,4 +1,5 @@
 .cargo/config.toml
+AGENTS.md
 epub_translation_config.json
 sessions/
 logs/
