@@ -83,48 +83,30 @@ fn safety_settings_with_threshold(threshold: &str) -> Value {
     ])
 }
 
-fn build_thinking_config(model: &str, thinking_level: Option<&str>) -> Option<Value> {
+fn build_thinking_config(model: &str, _thinking_level: Option<&str>) -> Option<Value> {
     let lower = model.to_ascii_lowercase();
-    let req = thinking_level
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "default");
 
-    if lower.starts_with("gemini-3") || lower.starts_with("gemini-4") {
-        let lvl = req?;
-        let is_pro_or_high_tier = lower.contains("pro")
-            || lower.contains("hydrogen")
-            || lower.contains("3.8-flash")
-            || lower.contains("3.7-flash")
-            || lower.contains("3.6-flash");
-        let mapped = if is_pro_or_high_tier && lvl == "minimal" {
-            "low"
-        } else {
-            lvl.as_str()
-        };
-        return Some(json!({ "thinkingLevel": mapped }));
+    if lower.starts_with("gemini-2.5-flash") {
+        return Some(json!({ "thinkingBudget": 0 }));
     }
 
     if lower.starts_with("gemini-2.5-pro") {
-        let budget = match req.as_deref() {
-            Some("low") => 1024,
-            Some("medium") => 8192,
-            Some("high") => 24576,
-            _ => 128,
-        };
-        return Some(json!({ "thinkingBudget": budget }));
+        return Some(json!({ "thinkingBudget": 128 }));
     }
 
-    if lower.starts_with("gemini-2.5-flash") {
-        let budget = match req.as_deref() {
-            Some("low") => 1024,
-            Some("medium") => 8192,
-            Some("high") => 24576,
-            _ => 0,
-        };
-        return Some(json!({ "thinkingBudget": budget }));
+    if lower.starts_with("gemini-3") || lower.starts_with("gemini-4") {
+        let is_high_tier = lower.contains("pro")
+            || lower.contains("hydrogen")
+            || lower.contains("neon")
+            || lower.contains("carbon")
+            || lower.contains("3.8-flash")
+            || lower.contains("3.7-flash")
+            || lower.contains("3.6-flash");
+        let lvl = if is_high_tier { "low" } else { "minimal" };
+        return Some(json!({ "thinkingLevel": lvl }));
     }
 
-    req.map(|lvl| json!({ "thinkingLevel": lvl }))
+    None
 }
 
 fn build_generation_config_simple(
@@ -193,16 +175,19 @@ pub fn build_gemini_request_body(
         );
     }
     payload.insert("contents".to_string(), Value::Array(contents));
-    payload.insert(
-        "generationConfig".to_string(),
-        build_generation_config_simple(
-            model,
-            temperature,
-            Some(top_p),
-            max_output_tokens,
-            eff_thinking,
-        ),
+    let mut gen_cfg = build_generation_config_simple(
+        model,
+        temperature,
+        Some(top_p),
+        max_output_tokens,
+        eff_thinking,
     );
+    if !include_thinking {
+        if let Some(obj) = gen_cfg.as_object_mut() {
+            obj.remove("thinkingConfig");
+        }
+    }
+    payload.insert("generationConfig".to_string(), gen_cfg);
     payload.insert(
         "safetySettings".to_string(),
         safety_settings_with_threshold(safety_threshold),
@@ -326,7 +311,7 @@ pub async fn generate_content_text(
     if !resp.status().is_success() {
         let status = resp.status();
         let err_text = resp.text().await.unwrap_or_default();
-        if thinking_level.is_some() && should_retry_compat_400(status, &err_text) {
+        if should_retry_compat_400(status, &err_text) {
             payload = build_gemini_request_body(
                 &msgs,
                 model,
@@ -696,5 +681,40 @@ mod tests {
             classify_http_error(reqwest::StatusCode::TOO_MANY_REQUESTS, "Rate limit RPM"),
             GeminiCallError::RateLimited(_)
         ));
+    }
+
+    #[test]
+    fn test_build_thinking_config_always_minimal_or_low() {
+        assert_eq!(
+            build_thinking_config("gemini-3.5-flash-lite", Some("high")),
+            Some(json!({ "thinkingLevel": "minimal" }))
+        );
+        assert_eq!(
+            build_thinking_config("gemini-3.8-flash", Some("high")),
+            Some(json!({ "thinkingLevel": "low" }))
+        );
+        assert_eq!(
+            build_thinking_config("gemini-4-neon", None),
+            Some(json!({ "thinkingLevel": "low" }))
+        );
+        assert_eq!(
+            build_thinking_config("gemini-2.5-flash", Some("high")),
+            Some(json!({ "thinkingBudget": 0 }))
+        );
+        assert_eq!(
+            build_thinking_config("gemini-2.5-pro", Some("high")),
+            Some(json!({ "thinkingBudget": 128 }))
+        );
+        let stripped = build_gemini_request_body(
+            &[],
+            "gemini-3.5-flash-lite",
+            None,
+            0.8,
+            None,
+            1024,
+            "BLOCK_NONE",
+            false,
+        );
+        assert!(stripped.pointer("/generationConfig/thinkingConfig").is_none());
     }
 }

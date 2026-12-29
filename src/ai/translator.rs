@@ -383,24 +383,18 @@ pub async fn run_translation_pipeline(
         }
         batch_num += 1;
 
-        // Collect g = 1 immediate predecessor context if translated
+        // Collect previous translated context lines (chronological) and lookahead source-only lines
         let first_idx = chunk[0].0;
-        let mut context_pairs: Vec<(String, String)> = Vec::new();
-        {
-            let doc = doc_lock.read().unwrap();
-            for prev_i in (0..first_idx).rev() {
-                if preprocessed_originals[prev_i].trim().is_empty() {
-                    continue;
-                }
-                let prev_it = &all_items[prev_i];
-                if let Some(prev_trans) =
-                    find_completed_sentence(&doc, &prev_it.filename, &prev_it.sent_id)
-                {
-                    context_pairs.push((preprocessed_originals[prev_i].clone(), prev_trans));
-                    break;
-                }
-            }
-        }
+        let last_idx = chunk.last().map(|&(i, _)| i).unwrap_or(first_idx);
+        let context_pairs = collect_prev_context(
+            &doc_lock,
+            &all_items,
+            &preprocessed_originals,
+            first_idx,
+            cfg.prev_context_lines,
+        );
+        let lookahead_lines =
+            collect_lookahead_lines(&preprocessed_originals, last_idx, cfg.next_context_lines);
 
         let batch_lines: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
         let thinking_opt = if profile.thinking_level.eq_ignore_ascii_case("default") {
@@ -409,8 +403,13 @@ pub async fn run_translation_pipeline(
             Some(profile.thinking_level.as_str())
         };
         let use_prefill = should_use_prefill(&profile.id, thinking_opt);
-        let (messages, ctx_cnt) =
-            build_translation_prompt(&cfg.user_note, &context_pairs, &batch_lines, use_prefill);
+        let (messages, ctx_cnt) = build_translation_prompt(
+            &cfg.user_note,
+            &context_pairs,
+            &batch_lines,
+            &lookahead_lines,
+            use_prefill,
+        );
         let call_temp = compute_retry_temp(&profile, stage_idx);
 
         let approx_tokens: f64 = chunk.iter().map(|&(idx, _)| line_weights[idx]).sum();
@@ -1040,7 +1039,7 @@ async fn run_generic_backend_pipeline(
                 fail_finish(format!("{} 실행 파일을 찾지 못했습니다.", tool.label()));
                 return;
             }
-            max_chunk_tokens = cfg.cli.max_chunk_tokens;
+            max_chunk_tokens = cfg.cli.chunk_tokens_for(tool);
         }
     }
 
@@ -1141,27 +1140,35 @@ async fn run_generic_backend_pipeline(
         }
         batch_num += 1;
 
-        let first_idx = chunk[0].0;
-        let mut context_pairs: Vec<(String, String)> = Vec::new();
-        {
-            let doc = doc_lock.read().unwrap();
-            for prev_i in (0..first_idx).rev() {
-                if preprocessed_originals[prev_i].trim().is_empty() {
-                    continue;
-                }
-                let prev_it = &all_items[prev_i];
-                if let Some(prev_trans) =
-                    find_completed_sentence(&doc, &prev_it.filename, &prev_it.sent_id)
-                {
-                    context_pairs.push((preprocessed_originals[prev_i].clone(), prev_trans));
-                    break;
-                }
+        let (prev_ctx_limit, next_ctx_limit) = match cfg.translation_provider {
+            TranslationProvider::Api => {
+                (cfg.openai.prev_context_lines, cfg.openai.next_context_lines)
             }
-        }
+            TranslationProvider::Local => {
+                (cfg.local.prev_context_lines, cfg.local.next_context_lines)
+            }
+            TranslationProvider::Cli => (cfg.cli.prev_context_lines, cfg.cli.next_context_lines),
+        };
+        let first_idx = chunk[0].0;
+        let last_idx = chunk.last().map(|&(i, _)| i).unwrap_or(first_idx);
+        let context_pairs = collect_prev_context(
+            &doc_lock,
+            &all_items,
+            &preprocessed_originals,
+            first_idx,
+            prev_ctx_limit,
+        );
+        let lookahead_lines =
+            collect_lookahead_lines(&preprocessed_originals, last_idx, next_ctx_limit);
 
         let batch_lines: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
-        let (messages, ctx_cnt) =
-            build_translation_prompt(&cfg.user_note, &context_pairs, &batch_lines, false);
+        let (messages, ctx_cnt) = build_translation_prompt(
+            &cfg.user_note,
+            &context_pairs,
+            &batch_lines,
+            &lookahead_lines,
+            false,
+        );
         let approx_tokens: f64 = chunk.iter().map(|&(idx, _)| line_weights[idx]).sum();
         emit(
             LogLevel::Info,
@@ -1279,6 +1286,7 @@ async fn run_generic_backend_pipeline(
                     true,
                     temp,
                     16384,
+                    false,
                     Some(Duration::from_secs(30)),
                     &cancel,
                     |delta| apply_events(parser.feed_chunk(delta)),
@@ -1301,6 +1309,7 @@ async fn run_generic_backend_pipeline(
                     true,
                     Some(cfg.local.temperature),
                     cfg.local.context_size.min(8192),
+                    true,
                     None,
                     &cancel,
                     |delta| apply_events(parser.feed_chunk(delta)),
@@ -1311,10 +1320,13 @@ async fn run_generic_backend_pipeline(
             }
             TranslationProvider::Cli => {
                 let tool = cfg.cli.tool;
+                let model = cfg.cli.model_for(tool);
+                let effort = cfg.cli.effort_for(tool, model);
                 call_cli_stream(
                     tool,
                     cfg.cli.path_for(tool),
-                    cfg.cli.model_for(tool),
+                    model,
+                    &effort,
                     &messages,
                     cfg.cli.timeout_secs,
                     &cancel,
@@ -1431,8 +1443,13 @@ async fn run_generic_backend_pipeline(
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let (messages, ctx_cnt) =
-                build_translation_prompt(&cfg.user_note, &[], &[compress_repetition(&item.original)], false);
+            let (messages, ctx_cnt) = build_translation_prompt(
+                &cfg.user_note,
+                &[],
+                &[compress_repetition(&item.original)],
+                &[],
+                false,
+            );
             let mut parser = XmlLineStreamParser::new(ctx_cnt);
             let mut parsed: Option<String> = None;
             let res: Result<(), GeminiCallError> = match cfg.translation_provider {
@@ -1450,6 +1467,7 @@ async fn run_generic_backend_pipeline(
                             false,
                             Some(0.2),
                             2048,
+                            false,
                             None,
                             &cancel,
                             |delta| {
@@ -1482,6 +1500,7 @@ async fn run_generic_backend_pipeline(
                         false,
                         Some(0.2),
                         2048,
+                        true,
                         None,
                         &cancel,
                         |delta| {
@@ -1499,10 +1518,13 @@ async fn run_generic_backend_pipeline(
                 }
                 TranslationProvider::Cli => {
                     let tool = cfg.cli.tool;
+                    let model = cfg.cli.model_for(tool);
+                    let effort = cfg.cli.effort_for(tool, model);
                     call_cli_stream(
                         tool,
                         cfg.cli.path_for(tool),
-                        cfg.cli.model_for(tool),
+                        model,
+                        &effort,
                         &messages,
                         cfg.cli.timeout_secs,
                         &cancel,
@@ -1718,7 +1740,8 @@ async fn run_standalone_retry_queue(
         } else {
             Some(profile.thinking_level.as_str())
         };
-        let (messages, ctx_cnt) = build_translation_prompt(&cfg.user_note, &[], &batch_lines, false);
+        let (messages, ctx_cnt) =
+            build_translation_prompt(&cfg.user_note, &[], &batch_lines, &[], false);
         let call_temp = compute_retry_temp(&profile, stage_idx);
 
         let mut parser = XmlLineStreamParser::new(ctx_cnt);
@@ -1908,6 +1931,57 @@ async fn sleep_cancelable(total: Duration, cancel: &Arc<AtomicBool>) -> bool {
         elapsed += d;
     }
     cancel.load(Ordering::Relaxed)
+}
+
+fn collect_prev_context(
+    doc_lock: &Arc<RwLock<EpubDocument>>,
+    all_items: &[SentenceWorkItem],
+    preprocessed_originals: &[String],
+    first_idx: usize,
+    max_lines: usize,
+) -> Vec<(String, String)> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut pairs = Vec::new();
+    let doc = doc_lock.read().unwrap();
+    for prev_i in (0..first_idx).rev() {
+        if preprocessed_originals[prev_i].trim().is_empty() {
+            continue;
+        }
+        let prev_it = &all_items[prev_i];
+        if let Some(prev_trans) =
+            find_completed_sentence(&doc, &prev_it.filename, &prev_it.sent_id)
+        {
+            pairs.push((preprocessed_originals[prev_i].clone(), prev_trans));
+            if pairs.len() >= max_lines {
+                break;
+            }
+        }
+    }
+    pairs.reverse();
+    pairs
+}
+
+fn collect_lookahead_lines(
+    preprocessed_originals: &[String],
+    last_idx: usize,
+    max_lines: usize,
+) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in preprocessed_originals.iter().skip(last_idx.saturating_add(1)) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        out.push(line.clone());
+        if out.len() >= max_lines {
+            break;
+        }
+    }
+    out
 }
 
 fn find_completed_sentence(doc: &EpubDocument, filename: &str, sent_id: &str) -> Option<String> {

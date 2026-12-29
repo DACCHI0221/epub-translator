@@ -109,7 +109,7 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         hf_repo: "unsloth/gemma-4-E4B-it-GGUF",
         file_name: "gemma-4-E4B-it-UD-Q4_K_XL.gguf",
         approx_size_gb: 4.77,
-        gpu_req_vram_gb: 6.0,
+        gpu_req_vram_gb: 5.5,
         is_moe: false,
     },
     LocalModelArtifact {
@@ -120,7 +120,7 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         hf_repo: "unsloth/gemma-4-E4B-it-GGUF",
         file_name: "gemma-4-E4B-it-UD-Q5_K_XL.gguf",
         approx_size_gb: 6.20,
-        gpu_req_vram_gb: 7.5,
+        gpu_req_vram_gb: 7.0,
         is_moe: false,
     },
     LocalModelArtifact {
@@ -131,7 +131,7 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         hf_repo: "unsloth/gemma-4-12b-it-GGUF",
         file_name: "gemma-4-12b-it-UD-Q4_K_XL.gguf",
         approx_size_gb: 6.86,
-        gpu_req_vram_gb: 8.0,
+        gpu_req_vram_gb: 7.5,
         is_moe: false,
     },
     LocalModelArtifact {
@@ -142,7 +142,7 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         hf_repo: "unsloth/gemma-4-12b-it-GGUF",
         file_name: "gemma-4-12b-it-UD-Q5_K_XL.gguf",
         approx_size_gb: 8.01,
-        gpu_req_vram_gb: 10.0,
+        gpu_req_vram_gb: 9.5,
         is_moe: false,
     },
     LocalModelArtifact {
@@ -153,7 +153,7 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         hf_repo: "unsloth/gemma-4-26B-A4B-it-GGUF",
         file_name: "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
         approx_size_gb: 15.84,
-        gpu_req_vram_gb: 18.0,
+        gpu_req_vram_gb: 17.5,
         is_moe: true,
     },
     LocalModelArtifact {
@@ -164,7 +164,7 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         hf_repo: "unsloth/gemma-4-26B-A4B-it-GGUF",
         file_name: "gemma-4-26B-A4B-it-UD-Q5_K_XL.gguf",
         approx_size_gb: 19.76,
-        gpu_req_vram_gb: 22.0,
+        gpu_req_vram_gb: 21.5,
         is_moe: true,
     },
     LocalModelArtifact {
@@ -175,7 +175,7 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         hf_repo: "unsloth/gemma-4-31B-it-GGUF",
         file_name: "gemma-4-31B-it-UD-Q4_K_XL.gguf",
         approx_size_gb: 17.53,
-        gpu_req_vram_gb: 20.0,
+        gpu_req_vram_gb: 19.5,
         is_moe: false,
     },
     LocalModelArtifact {
@@ -186,7 +186,7 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         hf_repo: "unsloth/gemma-4-31B-it-GGUF",
         file_name: "gemma-4-31B-it-UD-Q5_K_XL.gguf",
         approx_size_gb: 20.39,
-        gpu_req_vram_gb: 23.5,
+        gpu_req_vram_gb: 23.0,
         is_moe: false,
     },
     LocalModelArtifact {
@@ -197,7 +197,7 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         hf_repo: "17slever17/translate-gemma-4-sub-e4b-GGUF",
         file_name: "translate_gemma4_sub-E4B-Q4_K_XL.gguf",
         approx_size_gb: 4.77,
-        gpu_req_vram_gb: 6.0,
+        gpu_req_vram_gb: 5.5,
         is_moe: false,
     },
 ];
@@ -220,19 +220,19 @@ pub fn lookup_artifact(
 }
 
 pub fn recommend_local_model(hw: &HardwareInfo) -> LocalRecommendation {
-    if hw.vram_gb >= 23.5 {
+    if hw.vram_gb >= 23.0 {
         LocalRecommendation {
             family: LocalModelFamily::Gemma4_31B,
             quant: LocalQuant::UdQ5KXl,
             run_mode: "GPU",
         }
-    } else if hw.vram_gb >= 20.0 {
+    } else if hw.vram_gb >= 19.5 {
         LocalRecommendation {
             family: LocalModelFamily::Gemma4_31B,
             quant: LocalQuant::UdQ4KXl,
             run_mode: "GPU",
         }
-    } else if hw.vram_gb >= 18.0 {
+    } else if hw.vram_gb >= 17.5 {
         LocalRecommendation {
             family: LocalModelFamily::Gemma4_26B,
             quant: LocalQuant::UdQ4KXl,
@@ -244,25 +244,25 @@ pub fn recommend_local_model(hw: &HardwareInfo) -> LocalRecommendation {
             quant: LocalQuant::UdQ4KXl,
             run_mode: "하이브리드",
         }
-    } else if hw.vram_gb >= 10.0 {
+    } else if hw.vram_gb >= 9.5 {
         LocalRecommendation {
             family: LocalModelFamily::Gemma4_12B,
             quant: LocalQuant::UdQ5KXl,
             run_mode: "GPU",
         }
-    } else if hw.vram_gb >= 8.0 {
+    } else if hw.vram_gb >= 7.5 {
         LocalRecommendation {
             family: LocalModelFamily::Gemma4_12B,
             quant: LocalQuant::UdQ4KXl,
             run_mode: "GPU",
         }
-    } else if hw.vram_gb >= 7.5 {
+    } else if hw.vram_gb >= 7.0 {
         LocalRecommendation {
             family: LocalModelFamily::Gemma4E4B,
             quant: LocalQuant::UdQ5KXl,
             run_mode: "GPU",
         }
-    } else if hw.vram_gb >= 6.0 {
+    } else if hw.vram_gb >= 5.5 {
         LocalRecommendation {
             family: LocalModelFamily::Gemma4E4B,
             quant: LocalQuant::UdQ4KXl,
@@ -417,6 +417,9 @@ mod tests {
 
         let r6 = recommend_local_model(&hw(6.0, 16.0));
         assert_eq!((r6.family, r6.quant, r6.run_mode), (LocalModelFamily::Gemma4E4B, LocalQuant::UdQ4KXl, "GPU"));
+
+        let r78 = recommend_local_model(&hw(7.8, 31.2));
+        assert_eq!((r78.family, r78.quant, r78.run_mode), (LocalModelFamily::Gemma4_12B, LocalQuant::UdQ4KXl, "GPU"));
 
         let r8 = recommend_local_model(&hw(8.0, 16.0));
         assert_eq!((r8.family, r8.quant, r8.run_mode), (LocalModelFamily::Gemma4_12B, LocalQuant::UdQ4KXl, "GPU"));

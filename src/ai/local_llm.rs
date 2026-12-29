@@ -1,11 +1,12 @@
 use crate::ai::hardware::{lookup_artifact, HardwareInfo, LocalModelArtifact};
 use crate::config::resolve_portable_root;
 use crate::models::{
-    LocalLlmConfig, LocalModelFamily, LocalServerStatus, LogLevel, ScannedGgufModel, WorkerEvent,
+    LocalLlmConfig, LocalModelFamily, LocalServerStatus, LogLevel, ScannedGgufModel,
+    ScannedModelKind, WorkerEvent,
 };
 use futures_util::StreamExt;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::net::TcpListener;
@@ -43,15 +44,22 @@ pub fn resolve_models_dir(cfg: &LocalLlmConfig) -> PathBuf {
 
 pub fn scan_gguf_files(dir: &Path) -> Vec<ScannedGgufModel> {
     let mut results = Vec::new();
+    let mut seen_paths = HashSet::new();
     if !dir.is_dir() {
         return results;
     }
-    collect_gguf_in_dir(dir, 0, &mut results);
-    results.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+    collect_gguf_in_dir(dir, 0, &mut seen_paths, &mut results);
+    collect_ollama_manifests(dir, &mut seen_paths, &mut results);
+    results.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
     results
 }
 
-fn collect_gguf_in_dir(dir: &Path, depth: usize, out: &mut Vec<ScannedGgufModel>) {
+fn collect_gguf_in_dir(
+    dir: &Path,
+    depth: usize,
+    seen_paths: &mut HashSet<PathBuf>,
+    out: &mut Vec<ScannedGgufModel>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -61,8 +69,8 @@ fn collect_gguf_in_dir(dir: &Path, depth: usize, out: &mut Vec<ScannedGgufModel>
             continue;
         };
         if meta.is_dir() {
-            if depth == 0 {
-                collect_gguf_in_dir(&path, depth + 1, out);
+            if depth < 4 {
+                collect_gguf_in_dir(&path, depth + 1, seen_paths, out);
             }
             continue;
         }
@@ -76,12 +84,139 @@ fn collect_gguf_in_dir(dir: &Path, depth: usize, out: &mut Vec<ScannedGgufModel>
         if !lower.ends_with(".gguf") || lower.starts_with("mmproj") || lower.ends_with(".part") {
             continue;
         }
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen_paths.insert(key) {
+            continue;
+        }
+        let display_name = file_name.clone();
         out.push(ScannedGgufModel {
             path,
             file_name,
+            display_name,
             size_bytes: meta.len(),
+            source_kind: ScannedModelKind::GgufFile,
         });
     }
+}
+
+fn collect_ollama_manifests(
+    root: &Path,
+    seen_paths: &mut HashSet<PathBuf>,
+    out: &mut Vec<ScannedGgufModel>,
+) {
+    let blobs_dir = root.join("blobs");
+    if !blobs_dir.is_dir() {
+        return;
+    }
+    for manifest_root_name in ["manifests", "manifests-v2"] {
+        let manifest_root = root.join(manifest_root_name);
+        if manifest_root.is_dir() {
+            walk_ollama_manifest_dir(&manifest_root, &manifest_root, &blobs_dir, 0, seen_paths, out);
+        }
+    }
+}
+
+fn walk_ollama_manifest_dir(
+    manifest_root: &Path,
+    dir: &Path,
+    blobs_dir: &Path,
+    depth: usize,
+    seen_paths: &mut HashSet<PathBuf>,
+    out: &mut Vec<ScannedGgufModel>,
+) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            walk_ollama_manifest_dir(manifest_root, &path, blobs_dir, depth + 1, seen_paths, out);
+            continue;
+        }
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 1024 * 1024 {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(layers) = json.get("layers").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let Some(model_layer) = layers.iter().find(|l| {
+            l.get("mediaType")
+                .and_then(|v| v.as_str())
+                .is_some_and(|mt| mt == "application/vnd.ollama.image.model")
+        }) else {
+            continue;
+        };
+        let Some(digest) = model_layer.get("digest").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let blob_name = digest.replace(':', "-");
+        let blob_path = blobs_dir.join(&blob_name);
+        let Ok(blob_meta) = fs::metadata(&blob_path) else {
+            continue;
+        };
+        if !blob_meta.is_file() {
+            continue;
+        }
+        let key = fs::canonicalize(&blob_path).unwrap_or_else(|_| blob_path.clone());
+        if !seen_paths.insert(key) {
+            continue;
+        }
+        let (repo_hint, tag) = parse_ollama_manifest_relpath(manifest_root, &path);
+        let display_name = if tag.is_empty() {
+            repo_hint.clone()
+        } else {
+            format!("{repo_hint} : {tag}")
+        };
+        let size_bytes = model_layer
+            .get("size")
+            .and_then(|v| v.as_u64())
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| blob_meta.len());
+        out.push(ScannedGgufModel {
+            path: blob_path,
+            file_name: blob_name,
+            display_name,
+            size_bytes,
+            source_kind: ScannedModelKind::OllamaBlob { repo_hint, tag },
+        });
+    }
+}
+
+fn parse_ollama_manifest_relpath(manifest_root: &Path, manifest_path: &Path) -> (String, String) {
+    let rel = manifest_path.strip_prefix(manifest_root).unwrap_or(manifest_path);
+    let comps: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if comps.len() < 2 {
+        let name = comps.last().cloned().unwrap_or_else(|| "ollama-model".to_string());
+        return (name, String::new());
+    }
+    let tag = comps[comps.len() - 1].clone();
+    let repo_parts = &comps[..comps.len() - 1];
+    let stripped = if repo_parts.len() >= 3
+        && repo_parts[0].eq_ignore_ascii_case("registry.ollama.ai")
+        && repo_parts[1].eq_ignore_ascii_case("library")
+    {
+        &repo_parts[2..]
+    } else if repo_parts.len() >= 2 && repo_parts[0].eq_ignore_ascii_case("hf.co") {
+        &repo_parts[1..]
+    } else {
+        repo_parts
+    };
+    (stripped.join("/"), tag)
 }
 
 pub fn find_artifact_local_path(
@@ -94,9 +229,29 @@ pub fn find_artifact_local_path(
         return Some(direct);
     }
     let target_lower = artifact.file_name.to_ascii_lowercase();
+    if let Some(found) = scanned.iter().find(|m| {
+        matches!(m.source_kind, ScannedModelKind::GgufFile)
+            && m.file_name.to_ascii_lowercase() == target_lower
+    }) {
+        return Some(found.path.clone());
+    }
+    let hf_repo_lower = artifact.hf_repo.to_ascii_lowercase();
+    let repo_suffix = hf_repo_lower
+        .rsplit('/')
+        .next()
+        .unwrap_or(&hf_repo_lower);
+    let quant_lower = artifact.quant_label.to_ascii_lowercase();
     scanned
         .iter()
-        .find(|m| m.file_name.to_ascii_lowercase() == target_lower)
+        .find(|m| match &m.source_kind {
+            ScannedModelKind::OllamaBlob { repo_hint, tag } => {
+                let rh = repo_hint.to_ascii_lowercase();
+                let rh_suffix = rh.rsplit('/').next().unwrap_or(&rh);
+                (rh == hf_repo_lower || rh_suffix == repo_suffix)
+                    && tag.to_ascii_lowercase() == quant_lower
+            }
+            ScannedModelKind::GgufFile => false,
+        })
         .map(|m| m.path.clone())
 }
 
@@ -114,14 +269,19 @@ pub fn resolve_active_model_path(
             if !p.is_file() {
                 return None;
             }
-            let size_gb = fs::metadata(&p)
-                .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
+            let matched = scanned.iter().find(|m| m.path == p);
+            let size_gb = matched
+                .map(|m| m.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                .or_else(|| {
+                    fs::metadata(&p)
+                        .ok()
+                        .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
+                })
                 .unwrap_or(6.0);
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("custom.gguf")
-                .to_string();
+            let name = matched
+                .map(|m| m.display_name.clone())
+                .or_else(|| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| "custom.gguf".to_string());
             let lower = name.to_ascii_lowercase();
             let is_moe = lower.contains("a4b") || lower.contains("a3b") || lower.contains("moe");
             Some((p, name, is_moe, size_gb))
@@ -678,38 +838,13 @@ impl LocalServerManager {
         );
 
         let port = pick_free_port(cfg.port);
-        let res = self
-            .spawn_and_wait(
-                &exe,
-                port,
-                cfg.context_size,
-                cfg.gpu_layers,
-                hw,
-                &model_path,
-                &model_label,
-                is_moe,
-                model_size_gb,
-                false,
-                &cancel,
-                &tx,
-                &repaint,
-            )
-            .await;
+        let mut use_ot_fallback = false;
+        let mut disable_thinking_flag = true;
+        let mut last_err = String::new();
 
-        match res {
-            Ok((p, mode)) => Ok((p, mode)),
-            Err(first_err)
-                if is_moe
-                    && first_err.contains("unknown argument")
-                    && !cancel.load(Ordering::Relaxed) =>
-            {
-                let _ = tx.send(WorkerEvent::Log {
-                    level: LogLevel::Warning,
-                    text: "[로컬] --cpu-moe 미지원 버전 감지, -ot 폴백으로 재시도합니다."
-                        .to_string(),
-                });
-                repaint.request_repaint();
-                self.spawn_and_wait(
+        for attempt in 0..3 {
+            match self
+                .spawn_and_wait(
                     &exe,
                     port,
                     cfg.context_size,
@@ -719,15 +854,52 @@ impl LocalServerManager {
                     &model_label,
                     is_moe,
                     model_size_gb,
-                    true,
+                    use_ot_fallback,
+                    disable_thinking_flag,
                     &cancel,
                     &tx,
                     &repaint,
                 )
                 .await
+            {
+                Ok((p, mode)) => return Ok((p, mode)),
+                Err(err) => {
+                    let can_retry = attempt < 2
+                        && err.contains("unknown argument")
+                        && !cancel.load(Ordering::Relaxed);
+                    if !can_retry {
+                        return Err(err);
+                    }
+                    let mut adjusted = false;
+                    if disable_thinking_flag
+                        && (err.contains("chat-template-kwargs") || err.contains("enable_thinking"))
+                    {
+                        disable_thinking_flag = false;
+                        adjusted = true;
+                        let _ = tx.send(WorkerEvent::Log {
+                            level: LogLevel::Warning,
+                            text: "[로컬] --chat-template-kwargs 미지원 버전 감지, 옵션 제외 후 재시도합니다."
+                                .to_string(),
+                        });
+                    }
+                    if is_moe && !use_ot_fallback && err.contains("cpu-moe") {
+                        use_ot_fallback = true;
+                        adjusted = true;
+                        let _ = tx.send(WorkerEvent::Log {
+                            level: LogLevel::Warning,
+                            text: "[로컬] --cpu-moe 미지원 버전 감지, -ot 폴백으로 재시도합니다."
+                                .to_string(),
+                        });
+                    }
+                    if !adjusted {
+                        return Err(err);
+                    }
+                    last_err = err;
+                    repaint.request_repaint();
+                }
             }
-            Err(e) => Err(e),
         }
+        Err(last_err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -743,6 +915,7 @@ impl LocalServerManager {
         is_moe: bool,
         model_size_gb: f64,
         use_ot_fallback: bool,
+        disable_thinking_flag: bool,
         cancel: &Arc<AtomicBool>,
         tx: &UnboundedSender<WorkerEvent>,
         repaint: &egui::Context,
@@ -760,6 +933,10 @@ impl LocalServerManager {
             .arg("--ctx-size")
             .arg(context_size.to_string())
             .arg("--jinja");
+        if disable_thinking_flag {
+            cmd.arg("--chat-template-kwargs")
+                .arg(r#"{"enable_thinking":false}"#);
+        }
         for arg in &offload_args {
             cmd.arg(arg);
         }
@@ -963,5 +1140,65 @@ mod tests {
         let (a_cpu, m_cpu) = compute_offload_args(0, &hw12, false, 6.86, false);
         assert_eq!(a_cpu, vec!["-ngl", "0"]);
         assert_eq!(m_cpu, "CPU");
+    }
+
+    #[test]
+    fn test_scan_ollama_manifests_and_match_artifact() {
+        use crate::models::LocalQuant;
+
+        let dir = std::env::temp_dir().join(format!("epub_tr_ollama_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let blobs = dir.join("blobs");
+        let m1_dir = dir
+            .join("manifests")
+            .join("hf.co")
+            .join("unsloth")
+            .join("gemma-4-12b-it-GGUF");
+        let m2_dir = dir
+            .join("manifests-v2")
+            .join("hf.co")
+            .join("unsloth")
+            .join("gemma-4-12b-it-GGUF");
+        let m3_dir = dir
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("medgemma2");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&m1_dir).unwrap();
+        fs::create_dir_all(&m2_dir).unwrap();
+        fs::create_dir_all(&m3_dir).unwrap();
+
+        let digest1 = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let blob1 = blobs.join("sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        fs::write(&blob1, b"modelbytes").unwrap();
+        let manifest1 = format!(
+            r#"{{"schemaVersion":2,"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"{digest1}","size":7366423360}},{{"mediaType":"application/vnd.ollama.image.projector","digest":"sha256:bbbb","size":100}}]}}"#
+        );
+        fs::write(m1_dir.join("UD-Q4_K_XL"), &manifest1).unwrap();
+        fs::write(m2_dir.join("UD-Q4_K_XL"), &manifest1).unwrap();
+
+        let digest2 = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let blob2 = blobs.join("sha256-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+        fs::write(&blob2, b"med").unwrap();
+        let manifest2 = format!(
+            r#"{{"schemaVersion":2,"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"{digest2}","size":4000000000}}]}}"#
+        );
+        fs::write(m3_dir.join("e4b"), &manifest2).unwrap();
+
+        let found = scan_gguf_files(&dir);
+        assert_eq!(found.len(), 2, "manifests-v2 duplicate must be deduplicated");
+        assert_eq!(found[0].display_name, "medgemma2 : e4b");
+        assert_eq!(found[1].display_name, "unsloth/gemma-4-12b-it-GGUF : UD-Q4_K_XL");
+
+        let cfg = LocalLlmConfig {
+            models_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let art = lookup_artifact(LocalModelFamily::Gemma4_12B, LocalQuant::UdQ4KXl).unwrap();
+        let matched = find_artifact_local_path(&cfg, art, &found);
+        assert_eq!(matched.as_deref(), Some(blob1.as_path()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

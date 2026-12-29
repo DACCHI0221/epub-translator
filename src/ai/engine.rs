@@ -266,22 +266,28 @@ pub fn should_use_prefill(model_id: &str, thinking_level: Option<&str>) -> bool 
 
 pub fn build_translation_prompt(
     user_note: &str,
-    context_pairs: &[(String, String)], // up to g = 1 (orig, trans)
+    context_pairs: &[(String, String)],
     batch_lines: &[String],
+    lookahead_lines: &[String],
     use_prefill: bool,
 ) -> (Vec<PromptMessage>, usize) {
-    let g = context_pairs.len().min(1);
+    let g = context_pairs.len();
     let trimmed_note = user_note.trim();
     let note_block = if trimmed_note.is_empty() {
         String::new()
     } else {
         format!("\n[작품 고유명사 및 추가 지침]\n{trimmed_note}")
     };
+    let lookahead_note = if lookahead_lines.is_empty() {
+        ""
+    } else {
+        "\n후속원문 섹션이 함께 주어질 수 있으며, 문맥 참고 전용이므로 절대 번역하거나 출력하지 말 것."
+    };
 
     let system_content = format!(
         "[공리]\n\
 입력: 원문 섹션이 주어짐. 번역 섹션이 함께 주어질 수도 있으며, 기존 번역문이므로 그 다음 줄부터 마저 번역.\n\
-출력: 다른 어떠한 응답도 없이 한국어 번역 결과만을 즉시 제공. HTML 구조를 훼손하거나 삭제하지 않고 그대로 유지. 반드시 </main>으로 종료.\n\
+출력: 다른 어떠한 응답도 없이 한국어 번역 결과만을 즉시 제공. HTML 구조를 훼손하거나 삭제하지 않고 그대로 유지. 반드시 </main>으로 종료.{lookahead_note}\n\
 \n\
 섹션: <main id=\"섹션유형\">...</main> 형식.\n\
 원문 섹션: 각 줄은 <p id=\"ID\">원문</p> 형식. 번역 시 <p id=\"ID\"> 부분은 반드시 그대로 유지.\n\
@@ -296,7 +302,7 @@ pub fn build_translation_prompt(
 
     let mut orig_slot = String::new();
     let mut ctx_trans_block = String::new();
-    for (idx, (ctx_orig, ctx_trans)) in context_pairs.iter().take(g).enumerate() {
+    for (idx, (ctx_orig, ctx_trans)) in context_pairs.iter().enumerate() {
         let id = idx + 1;
         orig_slot.push_str(&format!("<p id=\"{id}\">{ctx_orig}</p>\n"));
         ctx_trans_block.push_str(&format!("<p id=\"{id}\">{ctx_trans}</p>\n"));
@@ -307,6 +313,16 @@ pub fn build_translation_prompt(
     }
     let orig_slot_trimmed = orig_slot.trim_end_matches('\n');
 
+    let lookahead_block = if lookahead_lines.is_empty() {
+        String::new()
+    } else {
+        let body: Vec<String> = lookahead_lines
+            .iter()
+            .map(|l| format!("<p>{l}</p>"))
+            .collect();
+        format!("\n<main id=\"후속원문\">\n{}\n</main>", body.join("\n"))
+    };
+
     let mut messages = vec![PromptMessage {
         role: "system".to_string(),
         content: system_content,
@@ -315,7 +331,7 @@ pub fn build_translation_prompt(
     if use_prefill {
         messages.push(PromptMessage {
             role: "user".to_string(),
-            content: format!("<main id=\"원문\">\n{orig_slot_trimmed}\n</main>"),
+            content: format!("<main id=\"원문\">\n{orig_slot_trimmed}\n</main>{lookahead_block}"),
         });
         messages.push(PromptMessage {
             role: "assistant".to_string(),
@@ -326,13 +342,13 @@ pub fn build_translation_prompt(
         messages.push(PromptMessage {
             role: "user".to_string(),
             content: format!(
-                "<main id=\"원문\">\n{orig_slot_trimmed}\n</main>\n<main id=\"번역\">\n{ctx_trimmed}\n</main>"
+                "<main id=\"원문\">\n{orig_slot_trimmed}\n</main>{lookahead_block}\n<main id=\"번역\">\n{ctx_trimmed}\n</main>"
             ),
         });
     } else {
         messages.push(PromptMessage {
             role: "user".to_string(),
-            content: format!("<main id=\"원문\">\n{orig_slot_trimmed}\n</main>"),
+            content: format!("<main id=\"원문\">\n{orig_slot_trimmed}\n</main>{lookahead_block}"),
         });
     }
 
@@ -532,8 +548,8 @@ impl XmlLineStreamParser {
             return self.extract_p_line(rest);
         }
 
-        // Ignore obvious echoed source section if model echoed `<main id="원문">`
-        if self.in_section.as_deref() == Some("원문") {
+        // Ignore echoed source or lookahead reference sections
+        if matches!(self.in_section.as_deref(), Some("원문") | Some("후속원문")) {
             return None;
         }
         self.extract_p_line(trimmed)
@@ -1115,5 +1131,36 @@ mod tests {
         assert!(bl.is_hourly_blocked("k1", "m1"));
         bl.clear_session_failures();
         assert!(bl.is_blocked("k1", "m1"));
+    }
+
+    #[test]
+    fn test_build_translation_prompt_multi_prev_and_lookahead() {
+        let prev: Vec<(String, String)> = (1..=5)
+            .map(|i| (format!("原{i}"), format!("번{i}")))
+            .collect();
+        let batch = vec!["本1".to_string(), "本2".to_string()];
+        let lookahead = vec!["後1".to_string(), "後2".to_string()];
+        let (msgs, ctx_cnt) = build_translation_prompt("", &prev, &batch, &lookahead, false);
+        assert_eq!(ctx_cnt, 5);
+        assert!(msgs[0].content.contains("후속원문"));
+        assert!(msgs[1].content.contains("<p id=\"6\">本1</p>"));
+        assert!(msgs[1].content.contains("<p id=\"7\">本2</p>"));
+        assert!(msgs[1].content.contains("<main id=\"후속원문\">"));
+        assert!(msgs[1].content.contains("<p>後1</p>"));
+    }
+
+    #[test]
+    fn test_stream_parser_ignores_lookahead_section() {
+        let mut parser = XmlLineStreamParser::new(5);
+        let evs = parser.feed_chunk(
+            "<main id=\"후속원문\">\n<p>참고1</p>\n</main>\n<main id=\"번역\">\n<p id=\"5\">이전</p>\n<p id=\"6\">첫번역</p>\n</main>\n",
+        );
+        assert_eq!(
+            evs,
+            vec![StreamLineEvent::Translated {
+                rel_idx: Some(0),
+                text: "첫번역".to_string()
+            }]
+        );
     }
 }

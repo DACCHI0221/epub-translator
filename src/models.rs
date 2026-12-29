@@ -99,6 +99,165 @@ impl LocalQuant {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct OpenAiModelPreset {
+    pub id: String,
+    pub label: String,
+    pub default: bool,
+    pub max_chunk_tokens: usize,
+    pub base_temp: f32,
+}
+
+impl Default for OpenAiModelPreset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            default: false,
+            max_chunk_tokens: 16384,
+            base_temp: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CliModelPreset {
+    pub id: String,
+    pub label: String,
+    pub default: bool,
+    pub default_effort: String,
+    pub supported_efforts: Vec<String>,
+    pub max_chunk_tokens: usize,
+}
+
+impl Default for CliModelPreset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            default: false,
+            default_effort: "low".to_string(),
+            supported_efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+            max_chunk_tokens: 16384,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CliModelCatalog {
+    pub claude_code: Vec<CliModelPreset>,
+    pub codex: Vec<CliModelPreset>,
+    pub agy: Vec<CliModelPreset>,
+}
+
+impl Default for CliModelCatalog {
+    fn default() -> Self {
+        default_cli_model_catalog()
+    }
+}
+
+impl CliModelCatalog {
+    pub fn list_for(&self, tool: CliTool) -> &[CliModelPreset] {
+        match tool {
+            CliTool::ClaudeCode => &self.claude_code,
+            CliTool::Codex => &self.codex,
+            CliTool::Agy => &self.agy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteModelsCatalog {
+    pub gemini_models: Vec<ModelProfile>,
+    pub openai_models: Vec<OpenAiModelPreset>,
+    pub cli_models: CliModelCatalog,
+}
+
+pub fn default_openai_models() -> Vec<OpenAiModelPreset> {
+    vec![
+        OpenAiModelPreset {
+            id: "gpt-6-luna".to_string(),
+            label: "GPT-6 Luna".to_string(),
+            default: true,
+            max_chunk_tokens: 16384,
+            base_temp: 1.0,
+        },
+        OpenAiModelPreset {
+            id: "gpt-6.1-terra".to_string(),
+            label: "GPT-6.1 Terra".to_string(),
+            default: false,
+            max_chunk_tokens: 16384,
+            base_temp: 1.0,
+        },
+        OpenAiModelPreset {
+            id: "gpt-6.2-sol".to_string(),
+            label: "GPT-6.2 Sol".to_string(),
+            default: false,
+            max_chunk_tokens: 24576,
+            base_temp: 1.0,
+        },
+        OpenAiModelPreset {
+            id: "gpt-6.3-astra".to_string(),
+            label: "GPT-6.3 Astra".to_string(),
+            default: false,
+            max_chunk_tokens: 24576,
+            base_temp: 1.0,
+        },
+        OpenAiModelPreset {
+            id: "gpt-5-mini".to_string(),
+            label: "GPT-5 Mini".to_string(),
+            default: false,
+            max_chunk_tokens: 16384,
+            base_temp: 1.0,
+        },
+        OpenAiModelPreset {
+            id: "gpt-5-nano".to_string(),
+            label: "GPT-5 Nano".to_string(),
+            default: false,
+            max_chunk_tokens: 12288,
+            base_temp: 1.0,
+        },
+    ]
+}
+
+fn cli_preset(id: &str, label: &str, default: bool, max_chunk_tokens: usize) -> CliModelPreset {
+    CliModelPreset {
+        id: id.to_string(),
+        label: label.to_string(),
+        default,
+        default_effort: "low".to_string(),
+        supported_efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+        max_chunk_tokens,
+    }
+}
+
+pub fn default_cli_model_catalog() -> CliModelCatalog {
+    CliModelCatalog {
+        claude_code: vec![
+            cli_preset("claude-haiku-5-5", "Claude Haiku 5.5", true, 16384),
+            cli_preset("claude-sonnet-5-6", "Claude Sonnet 5.6", false, 16384),
+            cli_preset("claude-opus-5-6", "Claude Opus 5.6", false, 16384),
+        ],
+        codex: vec![
+            cli_preset("gpt-6-luna", "GPT-6 Luna", true, 24576),
+            cli_preset("gpt-6.1-terra", "GPT-6.1 Terra", false, 24576),
+            cli_preset("gpt-6.2-sol", "GPT-6.2 Sol", false, 24576),
+            cli_preset("gpt-6.2-astra", "GPT-6.2 Astra", false, 24576),
+        ],
+        agy: vec![
+            cli_preset("gemini-helium", "Gemini Helium", true, 24576),
+            cli_preset("gemini-4-hydrogen", "Gemini 4 Hydrogen", false, 24576),
+            cli_preset("gemini-4-neon", "Gemini 4 Neon", false, 24576),
+            cli_preset("gemini-4-carbon", "Gemini 4 Carbon", false, 24576),
+            cli_preset("claude-sonnet-5-5", "Claude Sonnet 5.5", false, 16384),
+            cli_preset("claude-opus-5-5", "Claude Opus 5.5", false, 16384),
+        ],
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OpenAiConfig {
     pub api_keys: Vec<String>,
     pub verified_keys: HashMap<String, bool>,
@@ -106,6 +265,8 @@ pub struct OpenAiConfig {
     pub model: String,
     pub base_temp: f32,
     pub max_chunk_tokens: usize,
+    pub prev_context_lines: usize,
+    pub next_context_lines: usize,
     pub cooldown_secs: f32,
 }
 
@@ -115,9 +276,11 @@ impl Default for OpenAiConfig {
             api_keys: Vec::new(),
             verified_keys: HashMap::new(),
             base_url: "https://api.openai.com/v1".to_string(),
-            model: "gpt-5.4-mini".to_string(),
+            model: "gpt-6-luna".to_string(),
             base_temp: 1.0,
             max_chunk_tokens: 16384,
+            prev_context_lines: 4,
+            next_context_lines: 2,
             cooldown_secs: 1.0,
         }
     }
@@ -135,6 +298,8 @@ pub struct LocalLlmConfig {
     pub external_model_name: String,
     pub context_size: usize,
     pub max_chunk_tokens: usize,
+    pub prev_context_lines: usize,
+    pub next_context_lines: usize,
     pub temperature: f32,
     pub gpu_layers: i32,
     pub port: u16,
@@ -153,6 +318,8 @@ impl Default for LocalLlmConfig {
             external_model_name: String::new(),
             context_size: 8192,
             max_chunk_tokens: 2048,
+            prev_context_lines: 3,
+            next_context_lines: 2,
             temperature: 0.7,
             gpu_layers: -1,
             port: 18080,
@@ -171,7 +338,12 @@ pub struct CliConfig {
     pub codex_model: String,
     pub agy_path: String,
     pub agy_model: String,
-    pub max_chunk_tokens: usize,
+    pub model_efforts: HashMap<String, String>,
+    pub claude_chunk_tokens: usize,
+    pub codex_chunk_tokens: usize,
+    pub agy_chunk_tokens: usize,
+    pub prev_context_lines: usize,
+    pub next_context_lines: usize,
     pub timeout_secs: u64,
 }
 
@@ -180,12 +352,17 @@ impl Default for CliConfig {
         Self {
             tool: CliTool::ClaudeCode,
             claude_path: String::new(),
-            claude_model: String::new(),
+            claude_model: "claude-haiku-5-5".to_string(),
             codex_path: String::new(),
-            codex_model: String::new(),
+            codex_model: "gpt-6-luna".to_string(),
             agy_path: String::new(),
-            agy_model: String::new(),
-            max_chunk_tokens: 8192,
+            agy_model: "gemini-helium".to_string(),
+            model_efforts: HashMap::new(),
+            claude_chunk_tokens: 16384,
+            codex_chunk_tokens: 24576,
+            agy_chunk_tokens: 24576,
+            prev_context_lines: 6,
+            next_context_lines: 4,
             timeout_secs: 180,
         }
     }
@@ -223,6 +400,41 @@ impl CliConfig {
             CliTool::Agy => &mut self.agy_model,
         }
     }
+
+    pub fn chunk_tokens_for(&self, tool: CliTool) -> usize {
+        match tool {
+            CliTool::ClaudeCode => self.claude_chunk_tokens,
+            CliTool::Codex => self.codex_chunk_tokens,
+            CliTool::Agy => self.agy_chunk_tokens,
+        }
+    }
+
+    pub fn chunk_tokens_for_mut(&mut self, tool: CliTool) -> &mut usize {
+        match tool {
+            CliTool::ClaudeCode => &mut self.claude_chunk_tokens,
+            CliTool::Codex => &mut self.codex_chunk_tokens,
+            CliTool::Agy => &mut self.agy_chunk_tokens,
+        }
+    }
+
+    fn effort_key(tool: CliTool, model: &str) -> String {
+        format!("{}:{}", tool.bin_name(), model.trim())
+    }
+
+    pub fn effort_for(&self, tool: CliTool, model: &str) -> String {
+        let key = Self::effort_key(tool, model);
+        self.model_efforts
+            .get(&key)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "low" | "medium" | "high" | "xhigh" | "max"))
+            .unwrap_or_else(|| "low".to_string())
+    }
+
+    pub fn set_effort_for(&mut self, tool: CliTool, model: &str, effort: &str) {
+        let key = Self::effort_key(tool, model);
+        self.model_efforts
+            .insert(key, effort.trim().to_ascii_lowercase());
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -242,10 +454,18 @@ pub enum LocalServerStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScannedModelKind {
+    GgufFile,
+    OllamaBlob { repo_hint: String, tag: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannedGgufModel {
     pub path: PathBuf,
     pub file_name: String,
+    pub display_name: String,
     pub size_bytes: u64,
+    pub source_kind: ScannedModelKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -356,54 +576,6 @@ impl ModelProfile {
 pub fn default_model_profiles() -> Vec<ModelProfile> {
     vec![
         ModelProfile {
-            id: "gemini-3.7-flash".to_string(),
-            label: "Gemini 3.7 Flash".to_string(),
-            description: String::new(),
-            enabled: false,
-            base_temp: 1.0,
-            top_p: 0.8,
-            retry_temp: 0.15,
-            max_chunk_tokens: 49152,
-            chunk_size: 90,
-            max_chunk_chars: 9000,
-            thinking_level: "low".to_string(),
-            censor_resilient: true,
-            prefer_for_nouns: false,
-            is_custom: false,
-        },
-        ModelProfile {
-            id: "gemini-3-flash-preview".to_string(),
-            label: "Gemini 3 Flash Preview".to_string(),
-            description: String::new(),
-            enabled: false,
-            base_temp: 1.0,
-            top_p: 0.8,
-            retry_temp: 0.15,
-            max_chunk_tokens: 32768,
-            chunk_size: 80,
-            max_chunk_chars: 8000,
-            thinking_level: "default".to_string(),
-            censor_resilient: true,
-            prefer_for_nouns: false,
-            is_custom: false,
-        },
-        ModelProfile {
-            id: "gemini-3.6-flash".to_string(),
-            label: "Gemini 3.6 Flash".to_string(),
-            description: String::new(),
-            enabled: false,
-            base_temp: 1.0,
-            top_p: 0.8,
-            retry_temp: 0.15,
-            max_chunk_tokens: 32768,
-            chunk_size: 75,
-            max_chunk_chars: 7500,
-            thinking_level: "low".to_string(),
-            censor_resilient: true,
-            prefer_for_nouns: false,
-            is_custom: false,
-        },
-        ModelProfile {
             id: "gemini-3.5-flash-lite".to_string(),
             label: "Gemini 3.5 Flash-Lite".to_string(),
             description: String::new(),
@@ -435,6 +607,70 @@ pub fn default_model_profiles() -> Vec<ModelProfile> {
             prefer_for_nouns: true,
             is_custom: false,
         },
+        ModelProfile {
+            id: "gemini-3.8-flash".to_string(),
+            label: "Gemini 3.8 Flash".to_string(),
+            description: String::new(),
+            enabled: false,
+            base_temp: 1.0,
+            top_p: 0.8,
+            retry_temp: 0.15,
+            max_chunk_tokens: 49152,
+            chunk_size: 90,
+            max_chunk_chars: 9000,
+            thinking_level: "low".to_string(),
+            censor_resilient: true,
+            prefer_for_nouns: false,
+            is_custom: false,
+        },
+        ModelProfile {
+            id: "gemini-4-hydrogen".to_string(),
+            label: "Gemini 4 Hydrogen".to_string(),
+            description: String::new(),
+            enabled: false,
+            base_temp: 1.0,
+            top_p: 0.8,
+            retry_temp: 0.15,
+            max_chunk_tokens: 32768,
+            chunk_size: 80,
+            max_chunk_chars: 8000,
+            thinking_level: "low".to_string(),
+            censor_resilient: true,
+            prefer_for_nouns: false,
+            is_custom: false,
+        },
+        ModelProfile {
+            id: "gemini-4-neon".to_string(),
+            label: "Gemini 4 Neon".to_string(),
+            description: String::new(),
+            enabled: false,
+            base_temp: 1.0,
+            top_p: 0.8,
+            retry_temp: 0.15,
+            max_chunk_tokens: 32768,
+            chunk_size: 80,
+            max_chunk_chars: 8000,
+            thinking_level: "low".to_string(),
+            censor_resilient: true,
+            prefer_for_nouns: false,
+            is_custom: false,
+        },
+        ModelProfile {
+            id: "gemini-4-carbon".to_string(),
+            label: "Gemini 4 Carbon".to_string(),
+            description: String::new(),
+            enabled: false,
+            base_temp: 1.0,
+            top_p: 0.8,
+            retry_temp: 0.15,
+            max_chunk_tokens: 32768,
+            chunk_size: 80,
+            max_chunk_chars: 8000,
+            thinking_level: "low".to_string(),
+            censor_resilient: true,
+            prefer_for_nouns: false,
+            is_custom: false,
+        },
     ]
 }
 
@@ -446,6 +682,8 @@ pub struct AppConfig {
     pub base_temp: f32,
     pub retry_temp: f32,
     pub chunk_size: usize,
+    pub prev_context_lines: usize,
+    pub next_context_lines: usize,
     pub api_keys: Vec<String>,
     pub user_note: String,
     pub enable_manual_input: bool,
@@ -483,6 +721,8 @@ impl Default for AppConfig {
             base_temp: primary.base_temp,
             retry_temp: primary.retry_temp,
             chunk_size: primary.chunk_size,
+            prev_context_lines: 4,
+            next_context_lines: 2,
             model_profiles: profiles,
             api_keys: Vec::new(),
             user_note: String::new(),
@@ -838,9 +1078,13 @@ pub enum WorkerEvent {
         error: Option<String>,
     },
     RemoteModelsFetched {
-        models: Option<Vec<ModelProfile>>,
+        catalog: Option<RemoteModelsCatalog>,
         error: Option<String>,
         force_apply: bool,
+    },
+    AgyModelsRefreshed {
+        models: Option<Vec<CliModelPreset>>,
+        error: Option<String>,
     },
     OpenAiTestFinished(HashMap<String, bool>),
     CliCheckFinished {

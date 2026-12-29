@@ -1,5 +1,9 @@
 use crate::config::{resolve_app_exe_dir, resolve_portable_root};
-use crate::models::{ModelProfile, ReleaseInfo, APP_VERSION, GITHUB_REPO, UPDATE_EXIT_CODE};
+use crate::models::{
+    default_cli_model_catalog, default_openai_models, CliModelCatalog, CliModelPreset,
+    ModelProfile, OpenAiModelPreset, ReleaseInfo, RemoteModelsCatalog, APP_VERSION, GITHUB_REPO,
+    UPDATE_EXIT_CODE,
+};
 use futures_util::StreamExt;
 use semver::Version;
 use serde::Deserialize;
@@ -229,9 +233,13 @@ where
 }
 
 #[derive(Debug, Deserialize)]
-struct RemoteModelsV2Json {
+struct RemoteModelsCatalogJson {
     #[serde(default)]
     models: Vec<ModelProfile>,
+    #[serde(default)]
+    openai_models: Vec<OpenAiModelPreset>,
+    #[serde(default)]
+    cli_models: Option<CliModelCatalog>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -264,19 +272,93 @@ fn sanitize_profile(mut p: ModelProfile) -> Option<ModelProfile> {
     Some(p)
 }
 
-pub fn parse_remote_models_payload(text: &str) -> Result<Vec<ModelProfile>, String> {
+fn sanitize_openai_preset(mut p: OpenAiModelPreset) -> Option<OpenAiModelPreset> {
+    p.id = p.id.trim().to_string();
+    if p.id.is_empty() {
+        return None;
+    }
+    if p.label.trim().is_empty() {
+        p.label = p.id.clone();
+    }
+    p.max_chunk_tokens = p.max_chunk_tokens.clamp(512, 65535);
+    p.base_temp = p.base_temp.clamp(0.0, 2.0);
+    Some(p)
+}
+
+fn sanitize_cli_preset(mut p: CliModelPreset) -> Option<CliModelPreset> {
+    p.id = p.id.trim().to_string();
+    if p.id.is_empty() {
+        return None;
+    }
+    if p.label.trim().is_empty() {
+        p.label = p.id.clone();
+    }
+    p.supported_efforts
+        .retain(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "low" | "medium" | "high" | "xhigh" | "max"));
+    if p.supported_efforts.is_empty() {
+        p.supported_efforts = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
+    }
+    let def_eff = p.default_effort.trim().to_ascii_lowercase();
+    p.default_effort = if p.supported_efforts.iter().any(|e| e.eq_ignore_ascii_case(&def_eff)) {
+        def_eff
+    } else {
+        p.supported_efforts[0].clone()
+    };
+    p.max_chunk_tokens = p.max_chunk_tokens.clamp(1024, 65535);
+    Some(p)
+}
+
+fn sanitize_cli_catalog(cat: Option<CliModelCatalog>) -> CliModelCatalog {
+    let defaults = default_cli_model_catalog();
+    let Some(raw) = cat else {
+        return defaults;
+    };
+    let claude_code: Vec<CliModelPreset> = raw.claude_code.into_iter().filter_map(sanitize_cli_preset).collect();
+    let codex: Vec<CliModelPreset> = raw.codex.into_iter().filter_map(sanitize_cli_preset).collect();
+    let agy: Vec<CliModelPreset> = raw.agy.into_iter().filter_map(sanitize_cli_preset).collect();
+    CliModelCatalog {
+        claude_code: if claude_code.is_empty() { defaults.claude_code } else { claude_code },
+        codex: if codex.is_empty() { defaults.codex } else { codex },
+        agy: if agy.is_empty() { defaults.agy } else { agy },
+    }
+}
+
+pub fn parse_remote_models_catalog(text: &str) -> Result<RemoteModelsCatalog, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("원격 모델 목록이 비어 있습니다.".to_string());
     }
 
-    let clean: Vec<ModelProfile> = if let Ok(v2) = serde_json::from_str::<RemoteModelsV2Json>(trimmed) {
-        if !v2.models.is_empty() {
-            v2.models.into_iter().filter_map(sanitize_profile).collect()
-        } else {
-            Vec::new()
+    if let Ok(v4) = serde_json::from_str::<RemoteModelsCatalogJson>(trimmed) {
+        let gemini_models: Vec<ModelProfile> = v4.models.into_iter().filter_map(sanitize_profile).collect();
+        if !gemini_models.is_empty() {
+            let openai_models: Vec<OpenAiModelPreset> = v4
+                .openai_models
+                .into_iter()
+                .filter_map(sanitize_openai_preset)
+                .collect();
+            return Ok(RemoteModelsCatalog {
+                gemini_models,
+                openai_models: if openai_models.is_empty() {
+                    default_openai_models()
+                } else {
+                    openai_models
+                },
+                cli_models: sanitize_cli_catalog(v4.cli_models),
+            });
         }
-    } else if let Ok(v2_arr) = serde_json::from_str::<Vec<ModelProfile>>(trimmed) {
+    }
+
+    let gemini_models = parse_legacy_gemini_models(trimmed)?;
+    Ok(RemoteModelsCatalog {
+        gemini_models,
+        openai_models: default_openai_models(),
+        cli_models: default_cli_model_catalog(),
+    })
+}
+
+fn parse_legacy_gemini_models(trimmed: &str) -> Result<Vec<ModelProfile>, String> {
+    let clean: Vec<ModelProfile> = if let Ok(v2_arr) = serde_json::from_str::<Vec<ModelProfile>>(trimmed) {
         v2_arr.into_iter().filter_map(sanitize_profile).collect()
     } else if let Ok(obj) = serde_json::from_str::<RemoteModelsLegacyJson>(trimmed) {
         obj.models
@@ -318,6 +400,11 @@ pub fn parse_remote_models_payload(text: &str) -> Result<Vec<ModelProfile>, Stri
     Ok(clean)
 }
 
+#[allow(dead_code)]
+pub fn parse_remote_models_payload(text: &str) -> Result<Vec<ModelProfile>, String> {
+    parse_remote_models_catalog(text).map(|c| c.gemini_models)
+}
+
 pub fn merge_remote_profiles(
     current: &[ModelProfile],
     remote: Vec<ModelProfile>,
@@ -354,7 +441,7 @@ pub fn merge_remote_profiles(
     out
 }
 
-pub async fn fetch_remote_models() -> Result<Vec<ModelProfile>, String> {
+pub async fn fetch_remote_models_catalog() -> Result<RemoteModelsCatalog, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(8))
@@ -378,7 +465,7 @@ pub async fn fetch_remote_models() -> Result<Vec<ModelProfile>, String> {
         .text()
         .await
         .map_err(|e| format!("모델 목록 응답 읽기 실패: {e}"))?;
-    parse_remote_models_payload(&body)
+    parse_remote_models_catalog(&body)
 }
 
 pub fn parse_sha256_from_checksum_text(text: &str) -> Option<String> {
@@ -490,8 +577,8 @@ mod tests {
         edited.push(custom);
 
         let remote = vec![ModelProfile {
-            id: "gemini-3.7-flash".to_string(),
-            label: "Gemini 3.7 Flash".to_string(),
+            id: "gemini-3.5-flash-lite".to_string(),
+            label: "Gemini 3.5 Flash-Lite".to_string(),
             description: "updated desc".to_string(),
             base_temp: 0.55,
             ..Default::default()
@@ -506,5 +593,20 @@ mod tests {
         assert!((forced[0].base_temp - 0.55).abs() < 0.001);
         assert_eq!(forced.len(), 1);
         assert!(!forced.iter().any(|m| m.id == "gemini-custom-test"));
+    }
+
+    #[test]
+    fn test_bundled_models_json_parses_all_sections() {
+        let raw = include_str!("../models.json");
+        let cat = parse_remote_models_catalog(raw).expect("models.json must parse");
+        assert_eq!(cat.gemini_models.len(), 6);
+        assert_eq!(cat.openai_models.len(), 6);
+        assert_eq!(cat.cli_models.claude_code.len(), 3);
+        assert_eq!(cat.cli_models.codex.len(), 4);
+        assert_eq!(cat.cli_models.agy.len(), 6);
+        assert_eq!(cat.openai_models[0].id, "gpt-6-luna");
+        assert_eq!(cat.cli_models.claude_code[0].id, "claude-haiku-5-5");
+        assert_eq!(cat.cli_models.codex[0].id, "gpt-6-luna");
+        assert_eq!(cat.cli_models.agy[0].id, "gemini-helium");
     }
 }

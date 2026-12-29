@@ -1,48 +1,6 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "models": [
-    {
-      "id": "gemini-3.7-flash",
-      "label": "Gemini 3.7 Flash",
-      "enabled": false,
-      "base_temp": 1.0,
-      "top_p": 0.8,
-      "retry_temp": 0.15,
-      "max_chunk_tokens": 49152,
-      "chunk_size": 90,
-      "max_chunk_chars": 9000,
-      "thinking_level": "low",
-      "censor_resilient": true,
-      "prefer_for_nouns": false
-    },
-    {
-      "id": "gemini-3-flash-preview",
-      "label": "Gemini 3 Flash Preview",
-      "enabled": false,
-      "base_temp": 1.0,
-      "top_p": 0.8,
-      "retry_temp": 0.15,
-      "max_chunk_tokens": 32768,
-      "chunk_size": 80,
-      "max_chunk_chars": 8000,
-      "thinking_level": "default",
-      "censor_resilient": true,
-      "prefer_for_nouns": false
-    },
-    {
-      "id": "gemini-3.6-flash",
-      "label": "Gemini 3.6 Flash",
-      "enabled": false,
-      "base_temp": 1.0,
-      "top_p": 0.8,
-      "retry_temp": 0.15,
-      "max_chunk_tokens": 32768,
-      "chunk_size": 75,
-      "max_chunk_chars": 7500,
-      "thinking_level": "low",
-      "censor_resilient": true,
-      "prefer_for_nouns": false
-    },
     {
       "id": "gemini-3.5-flash-lite",
       "label": "Gemini 3.5 Flash-Lite",
@@ -70,6 +28,218 @@
       "thinking_level": "minimal",
       "censor_resilient": false,
       "prefer_for_nouns": true
+    },
+    {
+      "id": "gemini-3.8-flash",
+      "label": "Gemini 3.8 Flash",
+      "enabled": false,
+      "base_temp": 1.0,
+      "top_p": 0.8,
+      "retry_temp": 0.15,
+      "max_chunk_tokens": 49152,
+      "chunk_size": 90,
+      "max_chunk_chars": 9000,
+      "thinking_level": "low",
+      "censor_resilient": true,
+      "prefer_for_nouns": false
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "label": "Gemini 4 Hydrogen",
+      "enabled": false,
+      "base_temp": 1.0,
+      "top_p": 0.8,
+      "retry_temp": 0.15,
+      "max_chunk_tokens": 32768,
+      "chunk_size": 80,
+      "max_chunk_chars": 8000,
+      "thinking_level": "low",
+      "censor_resilient": true,
+      "prefer_for_nouns": false
+    },
+    {
+      "id": "gemini-4-neon",
+      "label": "Gemini 4 Neon",
+      "enabled": false,
+      "base_temp": 1.0,
+      "top_p": 0.8,
+      "retry_temp": 0.15,
+      "max_chunk_tokens": 32768,
+      "chunk_size": 80,
+      "max_chunk_chars": 8000,
+      "thinking_level": "low",
+      "censor_resilient": true,
+      "prefer_for_nouns": false
+    },
+    {
+      "id": "gemini-4-carbon",
+      "label": "Gemini 4 Carbon",
+      "enabled": false,
+      "base_temp": 1.0,
+      "top_p": 0.8,
+      "retry_temp": 0.15,
+      "max_chunk_tokens": 32768,
+      "chunk_size": 80,
+      "max_chunk_chars": 8000,
+      "thinking_level": "low",
+      "censor_resilient": true,
+      "prefer_for_nouns": false
     }
-  ]
+  ],
+  "openai_models": [
+    {
+      "id": "gpt-6-luna",
+      "label": "GPT-6 Luna",
+      "default": true,
+      "max_chunk_tokens": 16384,
+      "base_temp": 1.0
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "label": "GPT-6.1 Terra",
+      "default": false,
+      "max_chunk_tokens": 16384,
+      "base_temp": 1.0
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "label": "GPT-6.2 Sol",
+      "default": false,
+      "max_chunk_tokens": 24576,
+      "base_temp": 1.0
+    },
+    {
+      "id": "gpt-6.3-astra",
+      "label": "GPT-6.3 Astra",
+      "default": false,
+      "max_chunk_tokens": 24576,
+      "base_temp": 1.0
+    },
+    {
+      "id": "gpt-5-mini",
+      "label": "GPT-5 Mini",
+      "default": false,
+      "max_chunk_tokens": 16384,
+      "base_temp": 1.0
+    },
+    {
+      "id": "gpt-5-nano",
+      "label": "GPT-5 Nano",
+      "default": false,
+      "max_chunk_tokens": 12288,
+      "base_temp": 1.0
+    }
+  ],
+  "cli_models": {
+    "claude_code": [
+      {
+        "id": "claude-haiku-5-5",
+        "label": "Claude Haiku 5.5",
+        "default": true,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 16384
+      },
+      {
+        "id": "claude-sonnet-5-6",
+        "label": "Claude Sonnet 5.6",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 16384
+      },
+      {
+        "id": "claude-opus-5-6",
+        "label": "Claude Opus 5.6",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 16384
+      }
+    ],
+    "codex": [
+      {
+        "id": "gpt-6-luna",
+        "label": "GPT-6 Luna",
+        "default": true,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 24576
+      },
+      {
+        "id": "gpt-6.1-terra",
+        "label": "GPT-6.1 Terra",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 24576
+      },
+      {
+        "id": "gpt-6.2-sol",
+        "label": "GPT-6.2 Sol",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 24576
+      },
+      {
+        "id": "gpt-6.2-astra",
+        "label": "GPT-6.2 Astra",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 24576
+      }
+    ],
+    "agy": [
+      {
+        "id": "gemini-helium",
+        "label": "Gemini Helium",
+        "default": true,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 24576
+      },
+      {
+        "id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 24576
+      },
+      {
+        "id": "gemini-4-neon",
+        "label": "Gemini 4 Neon",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 24576
+      },
+      {
+        "id": "gemini-4-carbon",
+        "label": "Gemini 4 Carbon",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 24576
+      },
+      {
+        "id": "claude-sonnet-5-5",
+        "label": "Claude Sonnet 5.5",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 16384
+      },
+      {
+        "id": "claude-opus-5-5",
+        "label": "Claude Opus 5.5",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 16384
+      }
+    ]
+  }
 }

@@ -188,6 +188,7 @@ fn extract_delta_content(val: &Value) -> (String, Option<String>) {
     (delta, finish)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_chat_body(
     model: &str,
     messages: &[PromptMessage],
@@ -196,6 +197,7 @@ fn build_chat_body(
     max_tokens: usize,
     use_max_completion_tokens: bool,
     include_temperature: bool,
+    disable_thinking: bool,
 ) -> Value {
     let msg_vals: Vec<Value> = messages
         .iter()
@@ -217,6 +219,12 @@ fn build_chat_body(
             }
         }
     }
+    if disable_thinking {
+        obj.insert(
+            "chat_template_kwargs".to_string(),
+            json!({ "enable_thinking": false }),
+        );
+    }
     Value::Object(obj)
 }
 
@@ -230,6 +238,7 @@ pub async fn call_openai_compat_stream<F, L>(
     stream: bool,
     temperature: Option<f32>,
     max_tokens: usize,
+    disable_thinking: bool,
     ttft_timeout: Option<Duration>,
     cancel: &Arc<AtomicBool>,
     mut on_delta: F,
@@ -246,9 +255,10 @@ where
     let url = format!("{}/chat/completions", normalize_base_url(base_url));
     let mut use_completion_tokens = false;
     let mut include_temp = true;
+    let mut send_disable_thinking = disable_thinking;
     let mut resp_opt = None;
 
-    for attempt in 0..3 {
+    for attempt in 0..4 {
         let body = build_chat_body(
             model,
             messages,
@@ -257,6 +267,7 @@ where
             max_tokens,
             use_completion_tokens,
             include_temp,
+            send_disable_thinking,
         );
         let mut req = client
             .post(&url)
@@ -288,7 +299,7 @@ where
         }
         let status = resp.status();
         let err_text = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 400 && attempt < 2 {
+        if status.as_u16() == 400 && attempt < 3 {
             let low = err_text.to_ascii_lowercase();
             let mut adjusted = false;
             if low.contains("max_tokens") && !use_completion_tokens {
@@ -297,6 +308,12 @@ where
             }
             if low.contains("temperature") && include_temp {
                 include_temp = false;
+                adjusted = true;
+            }
+            if (low.contains("chat_template_kwargs") || low.contains("enable_thinking"))
+                && send_disable_thinking
+            {
+                send_disable_thinking = false;
                 adjusted = true;
             }
             if adjusted {
@@ -421,6 +438,7 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_openai_compat_text(
     client: &reqwest::Client,
     base_url: &str,
@@ -429,6 +447,7 @@ pub async fn generate_openai_compat_text(
     system_instruction: &str,
     prompt: &str,
     temperature: f32,
+    disable_thinking: bool,
 ) -> Result<String, String> {
     let msgs = vec![
         PromptMessage {
@@ -450,6 +469,7 @@ pub async fn generate_openai_compat_text(
         false,
         Some(temperature),
         8192,
+        disable_thinking,
         None,
         &cancel,
         |_| true,

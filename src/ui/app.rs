@@ -1,4 +1,4 @@
-﻿use crate::ai::cli_runner::{detect_cli_binary, verify_cli_tool};
+﻿use crate::ai::cli_runner::{detect_cli_binary, fetch_live_agy_models, verify_cli_tool};
 use crate::ai::gemini::{build_http_client, verify_api_key};
 use crate::ai::hardware::{detect_hardware, lookup_artifact, recommend_local_model, HardwareInfo};
 use crate::ai::local_llm::{
@@ -13,9 +13,10 @@ use crate::ai::translator::{
 use crate::config::{load_config, resolve_portable_root, save_config};
 use crate::epub::{load_epub, save_epub};
 use crate::models::{
-    default_model_profiles, ApiProvider, AppConfig, BilingualConfig, BilingualSaveMode, CliTool,
-    EpubDocument, LocalServerStatus, LogEntry, LogLevel, ModelProfile,
-    ReleaseInfo, ScannedGgufModel, TranslationProvider, WorkerEvent, APP_VERSION,
+    default_cli_model_catalog, default_model_profiles, default_openai_models, ApiProvider,
+    AppConfig, BilingualConfig, BilingualSaveMode, CliModelCatalog, CliTool, EpubDocument,
+    LocalServerStatus, LogEntry, LogLevel, ModelProfile, OpenAiModelPreset, ReleaseInfo,
+    ScannedGgufModel, TranslationProvider, WorkerEvent, APP_VERSION,
 };
 use crate::session::{delete_checkpoint, load_checkpoint, SessionCheckpoint};
 use crate::ui::direct_edit::{show_direct_edit_viewport, DirectEditSource, DirectEditState};
@@ -37,7 +38,7 @@ use crate::ui::views::translate::{
     render_translate_view, TranslateAction, TranslateViewState,
 };
 use crate::updater::{
-    apply_staged_update_and_exit, download_update, fetch_releases, fetch_remote_models,
+    apply_staged_update_and_exit, download_update, fetch_releases, fetch_remote_models_catalog,
     merge_remote_profiles,
 };
 use chrono::Local;
@@ -75,6 +76,9 @@ pub struct EpubTranslatorApp {
     dragging_model_idx: Option<usize>,
     new_custom_model_input: String,
     remote_model_defaults: Vec<ModelProfile>,
+    remote_openai_models: Vec<OpenAiModelPreset>,
+    remote_cli_models: CliModelCatalog,
+    is_refreshing_agy_models: bool,
     new_api_key_input: String,
     show_api_keys: bool,
     is_syncing_models: bool,
@@ -206,6 +210,9 @@ impl EpubTranslatorApp {
             dragging_model_idx: None,
             new_custom_model_input: String::new(),
             remote_model_defaults: default_model_profiles(),
+            remote_openai_models: default_openai_models(),
+            remote_cli_models: default_cli_model_catalog(),
+            is_refreshing_agy_models: false,
             new_api_key_input: String::new(),
             show_api_keys: false,
             is_syncing_models: false,
@@ -328,19 +335,46 @@ impl EpubTranslatorApp {
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         self.rt.spawn(async move {
-            match fetch_remote_models().await {
-                Ok(models) => {
+            match fetch_remote_models_catalog().await {
+                Ok(catalog) => {
                     let _ = tx.send(WorkerEvent::RemoteModelsFetched {
-                        models: Some(models),
+                        catalog: Some(catalog),
                         error: None,
                         force_apply,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::RemoteModelsFetched {
-                        models: None,
+                        catalog: None,
                         error: Some(e),
                         force_apply,
+                    });
+                }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_agy_models_refresh(&mut self, ctx: &egui::Context) {
+        if self.is_refreshing_agy_models {
+            return;
+        }
+        self.is_refreshing_agy_models = true;
+        let custom_path = self.config.cli.agy_path.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            match fetch_live_agy_models(&custom_path).await {
+                Ok(models) => {
+                    let _ = tx.send(WorkerEvent::AgyModelsRefreshed {
+                        models: Some(models),
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::AgyModelsRefreshed {
+                        models: None,
+                        error: Some(e),
                     });
                 }
             }
@@ -1265,12 +1299,15 @@ impl EpubTranslatorApp {
                     }
                 }
                 WorkerEvent::RemoteModelsFetched {
-                    models,
+                    catalog,
                     error,
                     force_apply,
                 } => {
                     self.is_syncing_models = false;
-                    if let Some(remote_models) = models {
+                    if let Some(cat) = catalog {
+                        let remote_models = cat.gemini_models;
+                        self.remote_openai_models = cat.openai_models;
+                        self.remote_cli_models = cat.cli_models;
                         let status_msg = format!("GitHub 동기화 ({}개)", remote_models.len());
                         self.models_sync_status = Some(Ok(status_msg));
                         self.remote_model_defaults = remote_models.clone();
@@ -1314,6 +1351,19 @@ impl EpubTranslatorApp {
                             );
                             self.notice_modal = Some(("동기화 실패".to_string(), err));
                         }
+                    }
+                }
+                WorkerEvent::AgyModelsRefreshed { models, error } => {
+                    self.is_refreshing_agy_models = false;
+                    if let Some(list) = models {
+                        let cnt = list.len();
+                        self.remote_cli_models.agy = list;
+                        self.cli_check_status = Some((
+                            CliTool::Agy,
+                            Ok(format!("모델 {cnt}개 갱신됨")),
+                        ));
+                    } else if let Some(err) = error {
+                        self.cli_check_status = Some((CliTool::Agy, Err(err)));
                     }
                 }
                 WorkerEvent::OpenAiTestFinished(results) => {
@@ -2401,6 +2451,9 @@ impl eframe::App for EpubTranslatorApp {
                                             dragging_model_idx: &mut self.dragging_model_idx,
                                             new_custom_model_input: &mut self.new_custom_model_input,
                                             remote_model_defaults: &self.remote_model_defaults,
+                                            remote_openai_models: &self.remote_openai_models,
+                                            remote_cli_models: &self.remote_cli_models,
+                                            is_refreshing_agy_models: self.is_refreshing_agy_models,
                                             new_api_key_input: &mut self.new_api_key_input,
                                             show_api_keys: &mut self.show_api_keys,
                                             is_testing_api: self.is_testing_api,
@@ -2497,6 +2550,9 @@ impl eframe::App for EpubTranslatorApp {
                                                         p.to_string_lossy().into_owned();
                                                     self.persist_config();
                                                 }
+                                            }
+                                            SettingsAction::RefreshAgyModels => {
+                                                self.start_agy_models_refresh(ctx);
                                             }
                                         }
                                     }

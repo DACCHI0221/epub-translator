@@ -393,6 +393,7 @@ async fn call_noun_backend(
                         sys,
                         prompt,
                         0.2,
+                        false,
                     )
                     .await
                     {
@@ -414,7 +415,7 @@ async fn call_noun_backend(
         },
         TranslationProvider::Local => {
             let (url, model) = local_endpoint?;
-            match generate_openai_compat_text(client, url, None, model, sys, prompt, 0.2).await {
+            match generate_openai_compat_text(client, url, None, model, sys, prompt, 0.2, true).await {
                 Ok(text) => Some(text),
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Log {
@@ -432,6 +433,7 @@ async fn call_noun_backend(
                 tool,
                 cfg.cli.path_for(tool),
                 cfg.cli.model_for(tool),
+                "low",
                 sys,
                 prompt,
                 cfg.cli.timeout_secs,

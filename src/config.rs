@@ -110,6 +110,8 @@ pub fn load_config_from(path: &Path) -> AppConfig {
             }
             cfg.sync_legacy_fields();
             cfg.chunk_size = cfg.chunk_size.clamp(5, 250);
+            cfg.prev_context_lines = cfg.prev_context_lines.clamp(0, 30);
+            cfg.next_context_lines = cfg.next_context_lines.clamp(0, 30);
             cfg.base_temp = cfg.base_temp.clamp(0.0, 2.0);
             cfg.retry_temp = cfg.retry_temp.clamp(0.0, 2.0);
             cfg.api_cooldown_secs = cfg.api_cooldown_secs.clamp(0.0, 60.0);
@@ -124,12 +126,14 @@ pub fn load_config_from(path: &Path) -> AppConfig {
                 cfg.openai.base_url = cfg.openai.base_url.trim().trim_end_matches('/').to_string();
             }
             if cfg.openai.model.trim().is_empty() {
-                cfg.openai.model = "gpt-5.4-mini".to_string();
+                cfg.openai.model = "gpt-6-luna".to_string();
             } else {
                 cfg.openai.model = cfg.openai.model.trim().to_string();
             }
             cfg.openai.base_temp = cfg.openai.base_temp.clamp(0.0, 2.0);
             cfg.openai.max_chunk_tokens = cfg.openai.max_chunk_tokens.clamp(512, 65535);
+            cfg.openai.prev_context_lines = cfg.openai.prev_context_lines.clamp(0, 30);
+            cfg.openai.next_context_lines = cfg.openai.next_context_lines.clamp(0, 30);
             cfg.openai.cooldown_secs = cfg.openai.cooldown_secs.clamp(0.0, 60.0);
 
             if cfg.local.external_server_url.trim().is_empty() {
@@ -144,12 +148,18 @@ pub fn load_config_from(path: &Path) -> AppConfig {
             }
             cfg.local.context_size = cfg.local.context_size.clamp(2048, 131072);
             cfg.local.max_chunk_tokens = cfg.local.max_chunk_tokens.clamp(512, 65535);
+            cfg.local.prev_context_lines = cfg.local.prev_context_lines.clamp(0, 30);
+            cfg.local.next_context_lines = cfg.local.next_context_lines.clamp(0, 30);
             cfg.local.temperature = cfg.local.temperature.clamp(0.0, 2.0);
             if cfg.local.port == 0 {
                 cfg.local.port = 18080;
             }
 
-            cfg.cli.max_chunk_tokens = cfg.cli.max_chunk_tokens.clamp(512, 65535);
+            cfg.cli.claude_chunk_tokens = cfg.cli.claude_chunk_tokens.clamp(1024, 65535);
+            cfg.cli.codex_chunk_tokens = cfg.cli.codex_chunk_tokens.clamp(1024, 65535);
+            cfg.cli.agy_chunk_tokens = cfg.cli.agy_chunk_tokens.clamp(1024, 65535);
+            cfg.cli.prev_context_lines = cfg.cli.prev_context_lines.clamp(0, 30);
+            cfg.cli.next_context_lines = cfg.cli.next_context_lines.clamp(0, 30);
             cfg.cli.timeout_secs = cfg.cli.timeout_secs.clamp(30, 900);
             return cfg;
         }
@@ -208,7 +218,12 @@ mod tests {
         assert_eq!(cfg.translation_provider, TranslationProvider::Api);
         assert_eq!(cfg.api_provider, ApiProvider::Gemini);
         assert_eq!(cfg.openai.base_url, "https://api.openai.com/v1");
-        assert_eq!(cfg.openai.model, "gpt-5.4-mini");
+        assert_eq!(cfg.openai.model, "gpt-6-luna");
+        assert_eq!(cfg.prev_context_lines, 4);
+        assert_eq!(cfg.next_context_lines, 2);
+        assert_eq!(cfg.cli.claude_chunk_tokens, 16384);
+        assert_eq!(cfg.cli.codex_chunk_tokens, 24576);
+        assert_eq!(cfg.cli.agy_chunk_tokens, 24576);
         assert_eq!(cfg.local.model_family, LocalModelFamily::Gemma4_12B);
         assert_eq!(cfg.local.quant, LocalQuant::UdQ4KXl);
         assert_eq!(cfg.local.context_size, 8192);

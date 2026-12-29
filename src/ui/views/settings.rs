@@ -6,8 +6,9 @@ use crate::ai::local_llm::{
     find_artifact_local_path, format_bytes_short, format_eta, resolve_models_dir,
 };
 use crate::models::{
-    default_model_profiles, ApiProvider, AppConfig, BilingualMode, CliTool, LocalModelFamily,
-    LocalQuant, LocalServerStatus, ModelProfile, ScannedGgufModel, TranslationProvider,
+    default_model_profiles, default_openai_models, ApiProvider, AppConfig, BilingualMode,
+    CliModelCatalog, CliTool, LocalModelFamily, LocalQuant, LocalServerStatus, ModelProfile,
+    OpenAiModelPreset, ScannedGgufModel, ScannedModelKind, TranslationProvider,
 };
 use crate::ui::theme::{
     action_button, action_button_icon, action_button_sized, font_jp, font_medium,
@@ -45,6 +46,9 @@ pub struct SettingsViewState<'a> {
     pub dragging_model_idx: &'a mut Option<usize>,
     pub new_custom_model_input: &'a mut String,
     pub remote_model_defaults: &'a [ModelProfile],
+    pub remote_openai_models: &'a [OpenAiModelPreset],
+    pub remote_cli_models: &'a CliModelCatalog,
+    pub is_refreshing_agy_models: bool,
     pub new_api_key_input: &'a mut String,
     pub show_api_keys: &'a mut bool,
     pub is_testing_api: bool,
@@ -83,33 +87,26 @@ pub enum SettingsAction {
     CheckExternalServer,
     CheckCli(CliTool),
     PickCliBinary(CliTool),
+    RefreshAgyModels,
 }
-
-const OPENAI_MODEL_PRESETS: [&str; 5] = [
-    "gpt-5.4",
-    "gpt-5.4-mini",
-    "gpt-5.4-nano",
-    "gpt-4.1",
-    "gpt-4.1-mini",
-];
 
 pub fn render_settings_view(ui: &mut Ui, mut state: SettingsViewState<'_>) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
     let locked = state.busy_translating;
     let mut changed = false;
 
-    ui.label(
-        RichText::new("설정")
-            .font(font_medium(20.0))
-            .color(TEXT_PRIMARY),
-    );
-    ui.add_space(12.0);
-
     let tab_idx = match *state.active_tab {
         SettingsTab::General => 0,
         SettingsTab::Backend => 1,
     };
-    if let Some(new_idx) = underline_tabs(ui, "set_main_tabs", true, tab_idx, &["일반 설정", "번역 방식"]) {
+    if let Some(new_idx) = header_with_right_tabs(
+        ui,
+        "set_main_tabs",
+        "설정",
+        true,
+        tab_idx,
+        &["일반 설정", "번역 방식"],
+    ) {
         *state.active_tab = if new_idx == 1 {
             SettingsTab::Backend
         } else {
@@ -226,7 +223,7 @@ fn render_general_tab(ui: &mut Ui, cfg: &mut AppConfig, locked: bool, changed: &
                         !locked,
                         &mut cfg.bilingual.orig_color_hex,
                         "#666666",
-                        80.0,
+                        96.0,
                     )
                     .changed()
                     {
@@ -365,6 +362,7 @@ fn render_backend_tab(
                     ui,
                     actions,
                     state.config,
+                    state.remote_openai_models,
                     state.new_openai_key_input,
                     state.show_openai_keys,
                     state.is_testing_openai,
@@ -391,6 +389,8 @@ fn render_backend_tab(
             ui,
             actions,
             state.config,
+            state.remote_cli_models,
+            state.is_refreshing_agy_models,
             state.is_checking_cli,
             state.cli_check_status,
             locked,
@@ -485,7 +485,7 @@ fn render_gemini_section(
                 .size(12.5)
                 .color(TEXT_SECONDARY),
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         if ui
             .add_enabled(
                 !locked,
@@ -494,6 +494,36 @@ fn render_gemini_section(
                     .speed(0.5)
                     .fixed_decimals(1)
                     .suffix("s"),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        ui.add_space(16.0);
+        ui.label(RichText::new("앞청크").size(12.5).color(TEXT_SECONDARY));
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.prev_context_lines)
+                    .range(0..=30)
+                    .speed(1)
+                    .suffix("줄"),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("뒤청크").size(12.5).color(TEXT_SECONDARY));
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.next_context_lines)
+                    .range(0..=30)
+                    .speed(1)
+                    .suffix("줄"),
             )
             .changed()
         {
@@ -592,6 +622,7 @@ fn render_openai_section(
     ui: &mut Ui,
     actions: &mut Vec<SettingsAction>,
     cfg: &mut AppConfig,
+    openai_presets: &[OpenAiModelPreset],
     new_key_input: &mut String,
     show_keys: &mut bool,
     is_testing: bool,
@@ -663,7 +694,65 @@ fn render_openai_section(
     hairline_divider(ui);
     ui.add_space(16.0);
 
-    section_header(ui, "연결 및 모델");
+    ui.horizontal(|ui| {
+        ui.set_height(CONTROL_HEIGHT);
+        ui.label(
+            RichText::new("모델")
+                .font(font_medium(13.5))
+                .color(TEXT_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(
+                ui,
+                "oai_sync_models",
+                !locked,
+                IconKind::Refresh,
+                Vec2::splat(CONTROL_HEIGHT),
+                "models.json 동기화",
+            )
+            .clicked()
+            {
+                actions.push(SettingsAction::SyncRemoteModels);
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    let defaults_fallback;
+    let presets = if openai_presets.is_empty() {
+        defaults_fallback = default_openai_models();
+        defaults_fallback.as_slice()
+    } else {
+        openai_presets
+    };
+    for (idx, preset) in presets.iter().enumerate() {
+        let selected = cfg.openai.model.trim() == preset.id;
+        if flat_check_row(
+            ui,
+            &format!("oai_mod_{idx}"),
+            &preset.label,
+            &preset.id,
+            selected,
+            !locked,
+        ) {
+            cfg.openai.model = preset.id.clone();
+            cfg.openai.max_chunk_tokens = preset.max_chunk_tokens;
+            cfg.openai.base_temp = preset.base_temp;
+            *changed = true;
+        }
+        if idx + 1 < presets.len() {
+            hairline_divider(ui);
+        }
+    }
+
+    ui.add_space(10.0);
+    inline_row(ui, "직접 입력", |ui| {
+        let w = ui.available_width().min(280.0);
+        if singleline_input(ui, !locked, &mut cfg.openai.model, "gpt-6-luna", w).changed() {
+            *changed = true;
+        }
+    });
+    ui.add_space(6.0);
     inline_row(ui, "Base URL", |ui| {
         let w = ui.available_width().min(360.0);
         if singleline_input(
@@ -678,49 +767,56 @@ fn render_openai_section(
             *changed = true;
         }
     });
-    ui.add_space(8.0);
-    inline_row(ui, "모델", |ui| {
-        let w = ui.available_width().min(280.0);
-        if singleline_input(ui, !locked, &mut cfg.openai.model, "gpt-5.4-mini", w).changed() {
+
+    ui.add_space(12.0);
+    hairline_divider(ui);
+    ui.add_space(12.0);
+
+    inline_row(ui, "본문 청크", |ui| {
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.openai.max_chunk_tokens)
+                    .range(512..=65535)
+                    .speed(512)
+                    .suffix("t"),
+            )
+            .changed()
+        {
             *changed = true;
         }
     });
     ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-        ui.add_space(120.0);
-        for preset in OPENAI_MODEL_PRESETS {
-            let active = cfg.openai.model.trim() == preset;
-            let resp = ui.add(
-                egui::Label::new(
-                    RichText::new(preset)
-                        .monospace()
-                        .size(11.5)
-                        .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
-                )
-                .sense(if locked { Sense::hover() } else { Sense::click() }),
-            );
-            if !locked && resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if !locked && resp.clicked() {
-                cfg.openai.model = preset.to_string();
-                *changed = true;
-            }
-            if active {
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(resp.rect.left(), resp.rect.bottom()),
-                        Pos2::new(resp.rect.right(), resp.rect.bottom()),
-                    ],
-                    Stroke::new(1.5_f32, ACCENT),
-                );
-            }
-            ui.add_space(8.0);
+    inline_row(ui, "앞청크 / 뒤청크", |ui| {
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.openai.prev_context_lines)
+                    .range(0..=30)
+                    .speed(1)
+                    .suffix("줄"),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("/").color(TEXT_MUTED));
+        ui.add_space(8.0);
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.openai.next_context_lines)
+                    .range(0..=30)
+                    .speed(1)
+                    .suffix("줄"),
+            )
+            .changed()
+        {
+            *changed = true;
         }
     });
-
-    ui.add_space(12.0);
+    ui.add_space(6.0);
     inline_row(ui, "기본 온도", |ui| {
         if ui
             .add_enabled(
@@ -729,21 +825,6 @@ fn render_openai_section(
                     .range(0.0..=2.0)
                     .speed(0.05)
                     .fixed_decimals(2),
-            )
-            .changed()
-        {
-            *changed = true;
-        }
-    });
-    ui.add_space(6.0);
-    inline_row(ui, "최대 청크", |ui| {
-        if ui
-            .add_enabled(
-                !locked,
-                egui::DragValue::new(&mut cfg.openai.max_chunk_tokens)
-                    .range(512..=65535)
-                    .speed(512)
-                    .suffix("t"),
             )
             .changed()
         {
@@ -893,51 +974,61 @@ fn render_local_section(
             }
         });
     } else {
-        // 2. Preset Gemma 4 + Translate Gemma 4 Sub E4B list
+        // 2. Preset Gemma 4 + Translate Gemma 4 Sub E4B list (inline quantization per row)
         section_header(ui, "모델");
         for (i, fam) in PRESET_FAMILIES.iter().enumerate() {
-            let selected = cfg.local.model_family == *fam;
-            let eff_q = if *fam == LocalModelFamily::TranslateGemma4SubE4B {
+            let selected_fam = cfg.local.model_family == *fam;
+            let row_quant = if *fam == LocalModelFamily::TranslateGemma4SubE4B {
                 LocalQuant::UdQ4KXl
-            } else {
+            } else if selected_fam {
                 cfg.local.quant
+            } else {
+                LocalQuant::UdQ4KXl
             };
-            let Some(art) = lookup_artifact(*fam, eff_q) else {
+            let Some(active_art) = lookup_artifact(*fam, row_quant) else {
                 continue;
             };
-            let local_path = find_artifact_local_path(&cfg.local, art, scanned);
-            let installed = local_path.is_some();
-            let fit = evaluate_model_fit(hw, *fam, eff_q);
+            let row_path = find_artifact_local_path(&cfg.local, active_art, scanned);
+            let q4_installed = lookup_artifact(*fam, LocalQuant::UdQ4KXl)
+                .and_then(|a| find_artifact_local_path(&cfg.local, a, scanned))
+                .is_some();
+            let q5_installed = fam.supports_q5()
+                && lookup_artifact(*fam, LocalQuant::UdQ5KXl)
+                    .and_then(|a| find_artifact_local_path(&cfg.local, a, scanned))
+                    .is_some();
+            let fit = evaluate_model_fit(hw, *fam, row_quant);
             let is_loaded = matches!(
-                (server_status, &local_path),
+                (server_status, &row_path),
                 (LocalServerStatus::Loaded { model_path, .. }, Some(lp)) if model_path == lp
             );
-            let state_txt = if is_loaded {
-                "로드됨"
-            } else if installed {
-                "설치됨"
-            } else {
-                ""
-            };
-            let right_meta = if state_txt.is_empty() {
-                format!("{:.2} GB · {}", art.approx_size_gb, fit.label())
-            } else {
-                format!("{:.2} GB · {} · {state_txt}", art.approx_size_gb, fit.label())
-            };
-            let is_rec = rec.family == *fam && rec.quant == eff_q;
-            if flat_selectable_row(
+            let is_rec = rec.family == *fam && rec.quant == row_quant;
+            let mut status_parts = vec![format!("{:.2} GB", active_art.approx_size_gb), fit.label().to_string()];
+            if is_loaded {
+                status_parts.push("로드됨".to_string());
+            } else if row_path.is_some() {
+                status_parts.push("설치됨".to_string());
+            }
+            let meta_txt = status_parts.join(" · ");
+
+            let clicked_q = render_local_preset_row(
                 ui,
-                &format!("loc_fam_{i}"),
-                art.display_name,
-                &right_meta,
-                selected,
+                *fam,
+                active_art.display_name,
+                &meta_txt,
+                selected_fam,
+                cfg.local.quant,
+                q4_installed,
+                q5_installed,
                 is_loaded || is_rec,
                 !locked,
-            ) {
+            );
+            if let Some(new_q) = clicked_q {
                 cfg.local.model_family = *fam;
-                if *fam == LocalModelFamily::TranslateGemma4SubE4B {
-                    cfg.local.quant = LocalQuant::UdQ4KXl;
-                }
+                cfg.local.quant = if *fam == LocalModelFamily::TranslateGemma4SubE4B {
+                    LocalQuant::UdQ4KXl
+                } else {
+                    new_q
+                };
                 *changed = true;
             }
             if i + 1 < PRESET_FAMILIES.len() {
@@ -945,28 +1036,20 @@ fn render_local_section(
             }
         }
 
-        // Extra GGUF files found in user models dir
-        let extra_ggufs: Vec<&ScannedGgufModel> = scanned
+        // Extra GGUF / Ollama manifest models found in user models dir
+        let extra_models: Vec<&ScannedGgufModel> = scanned
             .iter()
-            .filter(|m| {
-                let lower = m.file_name.to_ascii_lowercase();
-                !PRESET_FAMILIES.iter().any(|fam| {
-                    [LocalQuant::UdQ4KXl, LocalQuant::UdQ5KXl].iter().any(|q| {
-                        lookup_artifact(*fam, *q)
-                            .is_some_and(|a| a.file_name.to_ascii_lowercase() == lower)
-                    })
-                })
-            })
+            .filter(|m| !matches_any_preset_artifact(m))
             .collect();
-        if !extra_ggufs.is_empty() {
+        if !extra_models.is_empty() {
             ui.add_space(12.0);
             ui.label(
-                RichText::new("폴더에서 감지된 GGUF")
+                RichText::new("폴더에서 감지된 모델")
                     .size(11.5)
                     .color(TEXT_MUTED),
             );
             ui.add_space(4.0);
-            for (idx, file) in extra_ggufs.iter().enumerate() {
+            for (idx, file) in extra_models.iter().enumerate() {
                 let selected = cfg.local.model_family == LocalModelFamily::CustomGguf
                     && std::path::Path::new(&cfg.local.custom_gguf_path) == file.path;
                 let is_loaded = matches!(
@@ -981,7 +1064,7 @@ fn render_local_section(
                 if flat_selectable_row(
                     ui,
                     &format!("loc_custom_{idx}"),
-                    &file.file_name,
+                    &file.display_name,
                     &meta,
                     selected,
                     is_loaded,
@@ -991,32 +1074,9 @@ fn render_local_section(
                     cfg.local.custom_gguf_path = file.path.to_string_lossy().into_owned();
                     *changed = true;
                 }
-                if idx + 1 < extra_ggufs.len() {
+                if idx + 1 < extra_models.len() {
                     hairline_divider(ui);
                 }
-            }
-        }
-
-        // 3. Quantization selector (UD-Q4_K_XL / UD-Q5_K_XL)
-        if cfg.local.model_family.supports_q5() {
-            ui.add_space(14.0);
-            let q_idx = match cfg.local.quant {
-                LocalQuant::UdQ4KXl => 0,
-                LocalQuant::UdQ5KXl => 1,
-            };
-            if let Some(new_q) = underline_tabs(
-                ui,
-                "loc_quant_tabs",
-                !locked,
-                q_idx,
-                &["UD-Q4_K_XL", "UD-Q5_K_XL"],
-            ) {
-                cfg.local.quant = if new_q == 1 {
-                    LocalQuant::UdQ5KXl
-                } else {
-                    LocalQuant::UdQ4KXl
-                };
-                *changed = true;
             }
         }
 
@@ -1205,8 +1265,7 @@ fn render_local_section(
     }
 
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("컨텍스트").size(12.5).color(TEXT_SECONDARY));
+    inline_row(ui, "컨텍스트", |ui| {
         if ui
             .add_enabled(
                 !locked,
@@ -1218,8 +1277,39 @@ fn render_local_section(
         {
             *changed = true;
         }
-        ui.add_space(18.0);
-        ui.label(RichText::new("최대 청크").size(12.5).color(TEXT_SECONDARY));
+        ui.add_space(14.0);
+        for (lbl, val) in [("4K", 4096usize), ("8K", 8192), ("16K", 16384), ("32K", 32768)] {
+            let active = cfg.local.context_size == val;
+            let resp = ui.add(
+                egui::Label::new(
+                    RichText::new(lbl)
+                        .monospace()
+                        .size(11.5)
+                        .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .sense(if locked { Sense::hover() } else { Sense::click() }),
+            );
+            if !locked && resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if active {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(resp.rect.left(), resp.rect.bottom()),
+                        Pos2::new(resp.rect.right(), resp.rect.bottom()),
+                    ],
+                    Stroke::new(1.5_f32, ACCENT),
+                );
+            }
+            if !locked && resp.clicked() {
+                cfg.local.context_size = val;
+                *changed = true;
+            }
+            ui.add_space(10.0);
+        }
+    });
+    ui.add_space(6.0);
+    inline_row(ui, "본문 청크", |ui| {
         if ui
             .add_enabled(
                 !locked,
@@ -1234,6 +1324,7 @@ fn render_local_section(
         }
         ui.add_space(18.0);
         ui.label(RichText::new("온도").size(12.5).color(TEXT_SECONDARY));
+        ui.add_space(4.0);
         if ui
             .add_enabled(
                 !locked,
@@ -1247,12 +1338,65 @@ fn render_local_section(
             *changed = true;
         }
     });
+    ui.add_space(6.0);
+    inline_row(ui, "앞청크 / 뒤청크", |ui| {
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.local.prev_context_lines)
+                    .range(0..=30)
+                    .speed(1)
+                    .suffix("줄"),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("/").color(TEXT_MUTED));
+        ui.add_space(8.0);
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.local.next_context_lines)
+                    .range(0..=30)
+                    .speed(1)
+                    .suffix("줄"),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        ui.add_space(18.0);
+        ui.label(RichText::new("GPU 레이어").size(12.5).color(TEXT_SECONDARY));
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.local.gpu_layers)
+                    .range(-1..=128)
+                    .speed(1),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("-1 자동 · 0 CPU")
+                .size(11.0)
+                .color(TEXT_MUTED),
+        );
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_cli_section(
     ui: &mut Ui,
     actions: &mut Vec<SettingsAction>,
     cfg: &mut AppConfig,
+    cli_catalog: &CliModelCatalog,
+    is_refreshing_agy: bool,
     is_checking: bool,
     check_status: &Option<(CliTool, Result<String, String>)>,
     locked: bool,
@@ -1316,15 +1460,173 @@ fn render_cli_section(
 
     ui.add_space(14.0);
     hairline_divider(ui);
-    ui.add_space(14.0);
+    ui.add_space(12.0);
 
-    inline_row(ui, "모델 (선택)", |ui| {
+    ui.horizontal(|ui| {
+        ui.set_height(CONTROL_HEIGHT);
+        ui.label(
+            RichText::new("모델")
+                .font(font_medium(13.5))
+                .color(TEXT_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let busy_refresh = tool == CliTool::Agy && is_refreshing_agy;
+            if icon_button(
+                ui,
+                "cli_refresh_models",
+                !locked && !busy_refresh,
+                IconKind::Refresh,
+                Vec2::splat(CONTROL_HEIGHT),
+                if tool == CliTool::Agy {
+                    "agy models 목록 새로고침"
+                } else {
+                    "models.json 동기화"
+                },
+            )
+            .clicked()
+            {
+                if tool == CliTool::Agy {
+                    actions.push(SettingsAction::RefreshAgyModels);
+                } else {
+                    actions.push(SettingsAction::SyncRemoteModels);
+                }
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    let presets = cli_catalog.list_for(tool);
+    let current_model = cfg.cli.model_for(tool).trim().to_string();
+    for (idx, preset) in presets.iter().enumerate() {
+        let selected = current_model == preset.id;
+        let current_eff = cfg.cli.effort_for(tool, &preset.id);
+        let row_w = ui.available_width().max(160.0);
+        let row_h = 38.0_f32;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+
+        let check_w = 22.0_f32;
+        let eff_items: Vec<&str> = if preset.supported_efforts.is_empty() {
+            vec!["low", "medium", "high"]
+        } else {
+            preset.supported_efforts.iter().map(|s| s.as_str()).collect()
+        };
+        let eff_btn_w = 34.0_f32;
+        let eff_total_w = eff_items.len() as f32 * eff_btn_w;
+        let body_right = rect.right() - check_w - eff_total_w - 14.0;
+        let body_rect = Rect::from_min_max(rect.min, Pos2::new(body_right.max(rect.left() + 60.0), rect.bottom()));
+
+        let body_resp = ui.interact(
+            body_rect,
+            Id::new(("cli_mod_row", tool as u8, idx)),
+            if locked { Sense::hover() } else { Sense::click() },
+        );
+        if !locked && body_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if ui.is_rect_visible(rect) {
+            if body_resp.hovered() && !locked {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x10, 0x10, 0x10));
+            }
+            ui.painter().text(
+                Pos2::new(rect.left() + 4.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                &preset.label,
+                if selected {
+                    font_medium(13.0)
+                } else {
+                    egui::FontId::proportional(13.0)
+                },
+                if !locked {
+                    if selected {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    }
+                } else {
+                    TEXT_DISABLED
+                },
+            );
+        }
+        if !locked && body_resp.clicked() {
+            *cfg.cli.model_for_mut(tool) = preset.id.clone();
+            *changed = true;
+        }
+
+        // Inline effort selector per model row
+        let mut eff_x = rect.right() - check_w - eff_total_w - 6.0;
+        for eff in eff_items {
+            let eff_rect = Rect::from_min_size(Pos2::new(eff_x, rect.top() + 8.0), Vec2::new(eff_btn_w, 22.0));
+            let eff_resp = ui.interact(
+                eff_rect,
+                Id::new(("cli_eff", tool as u8, idx, eff)),
+                if locked { Sense::hover() } else { Sense::click() },
+            );
+            if !locked && eff_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let is_active_eff = current_eff.eq_ignore_ascii_case(eff);
+            let lbl = effort_korean_label(eff);
+            let eff_color = if !locked {
+                if is_active_eff {
+                    if selected { TEXT_PRIMARY } else { TEXT_SECONDARY }
+                } else {
+                    TEXT_MUTED
+                }
+            } else {
+                TEXT_DISABLED
+            };
+            if ui.is_rect_visible(eff_rect) {
+                ui.painter().text(
+                    eff_rect.center(),
+                    Align2::CENTER_CENTER,
+                    lbl,
+                    if is_active_eff {
+                        font_medium(11.5)
+                    } else {
+                        egui::FontId::proportional(11.5)
+                    },
+                    eff_color,
+                );
+                if is_active_eff && selected {
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(eff_rect.left() + 5.0, eff_rect.bottom() - 1.0),
+                            Pos2::new(eff_rect.right() - 5.0, eff_rect.bottom() - 1.0),
+                        ],
+                        Stroke::new(1.5_f32, ACCENT),
+                    );
+                }
+            }
+            if !locked && eff_resp.clicked() {
+                cfg.cli.set_effort_for(tool, &preset.id, eff);
+                *cfg.cli.model_for_mut(tool) = preset.id.clone();
+                *changed = true;
+            }
+            eff_x += eff_btn_w;
+        }
+
+        if selected && ui.is_rect_visible(rect) {
+            let ck_rect = Rect::from_center_size(
+                Pos2::new(rect.right() - 10.0, rect.center().y),
+                Vec2::splat(14.0),
+            );
+            paint_checkmark(ui, ck_rect, TEXT_PRIMARY);
+        }
+
+        if idx + 1 < presets.len() {
+            hairline_divider(ui);
+        }
+    }
+
+    ui.add_space(10.0);
+    inline_row(ui, "직접 입력", |ui| {
         let w = ui.available_width().min(300.0);
         if singleline_input(
             ui,
             !locked,
             cfg.cli.model_for_mut(tool),
-            "비우면 기본 모델 사용",
+            "사용자 모델 ID",
             w,
         )
         .changed()
@@ -1332,13 +1634,17 @@ fn render_cli_section(
             *changed = true;
         }
     });
-    ui.add_space(8.0);
-    inline_row(ui, "최대 청크", |ui| {
+
+    ui.add_space(12.0);
+    hairline_divider(ui);
+    ui.add_space(12.0);
+
+    inline_row(ui, "본문 청크", |ui| {
         if ui
             .add_enabled(
                 !locked,
-                egui::DragValue::new(&mut cfg.cli.max_chunk_tokens)
-                    .range(512..=65535)
+                egui::DragValue::new(cfg.cli.chunk_tokens_for_mut(tool))
+                    .range(1024..=65535)
                     .speed(512)
                     .suffix("t"),
             )
@@ -1347,7 +1653,52 @@ fn render_cli_section(
             *changed = true;
         }
     });
-    ui.add_space(8.0);
+    ui.add_space(6.0);
+    inline_row(ui, "앞청크 / 뒤청크", |ui| {
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.cli.prev_context_lines)
+                    .range(0..=30)
+                    .speed(1)
+                    .suffix("줄"),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("/").color(TEXT_MUTED));
+        ui.add_space(8.0);
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.cli.next_context_lines)
+                    .range(0..=30)
+                    .speed(1)
+                    .suffix("줄"),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+    });
+    ui.add_space(6.0);
+    inline_row(ui, "타임아웃 (초)", |ui| {
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.cli.timeout_secs)
+                    .range(30..=900)
+                    .speed(10)
+                    .suffix("s"),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+    });
+    ui.add_space(6.0);
     inline_row(ui, "실행 파일 (선택)", |ui| {
         let btn_w = 82.0_f32;
         let inp_w = (ui.available_width() - btn_w - 8.0).clamp(120.0, 320.0);
@@ -1504,6 +1855,388 @@ fn render_api_key_list(
             *verify_clicked = true;
         }
     });
+}
+
+fn header_with_right_tabs(
+    ui: &mut Ui,
+    id_salt: &str,
+    title: &str,
+    enabled: bool,
+    selected_idx: usize,
+    options: &[&str],
+) -> Option<usize> {
+    let total_w = ui.available_width().max(1.0);
+    let height = 38.0_f32;
+    let gap = 20.0_f32;
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
+
+    ui.painter().text(
+        Pos2::new(bar_rect.left(), bar_rect.center().y - 2.0),
+        Align2::LEFT_CENTER,
+        title,
+        font_medium(20.0),
+        TEXT_PRIMARY,
+    );
+
+    ui.painter().line_segment(
+        [
+            Pos2::new(bar_rect.left(), bar_rect.bottom() - 0.5),
+            Pos2::new(bar_rect.right(), bar_rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0_f32, HAIRLINE_SOLID),
+    );
+
+    if options.is_empty() {
+        return None;
+    }
+
+    let mut widths = Vec::with_capacity(options.len());
+    let mut total_tabs_w = 0.0_f32;
+    for (idx, opt) in options.iter().enumerate() {
+        let f = if idx == selected_idx {
+            font_medium(13.0)
+        } else {
+            egui::FontId::proportional(13.0)
+        };
+        let w = ui
+            .painter()
+            .layout_no_wrap((*opt).to_string(), f, TEXT_PRIMARY)
+            .size()
+            .x
+            .max(24.0);
+        widths.push(w);
+        total_tabs_w += w;
+        if idx + 1 < options.len() {
+            total_tabs_w += gap;
+        }
+    }
+
+    let mut xs = Vec::with_capacity(options.len());
+    let mut cur_x = bar_rect.right() - total_tabs_w;
+    for w in &widths {
+        xs.push(cur_x);
+        cur_x += *w + gap;
+    }
+
+    let sel_clamped = selected_idx.min(options.len() - 1);
+    let anim_x = ui.ctx().animate_value_with_time(
+        Id::new(("hrt_x", id_salt)),
+        xs[sel_clamped],
+        0.14,
+    );
+    let anim_w = ui.ctx().animate_value_with_time(
+        Id::new(("hrt_w", id_salt)),
+        widths[sel_clamped],
+        0.14,
+    );
+
+    let mut clicked = None;
+    for (idx, opt) in options.iter().enumerate() {
+        let rect = Rect::from_min_size(
+            Pos2::new(xs[idx], bar_rect.top()),
+            Vec2::new(widths[idx], height),
+        );
+        let resp = ui.interact(
+            rect,
+            Id::new(("hrt_opt", id_salt, idx)),
+            if enabled { Sense::click() } else { Sense::hover() },
+        );
+        if enabled && resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() && enabled {
+            clicked = Some(idx);
+        }
+        let color = if !enabled {
+            TEXT_DISABLED
+        } else if idx == selected_idx || resp.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        ui.painter().text(
+            Pos2::new(rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            *opt,
+            if idx == selected_idx {
+                font_medium(13.0)
+            } else {
+                egui::FontId::proportional(13.0)
+            },
+            color,
+        );
+    }
+
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(anim_x, bar_rect.bottom() - 2.0),
+            Vec2::new(anim_w, 2.0),
+        ),
+        CornerRadius::ZERO,
+        if enabled { ACCENT } else { BORDER_STRONG },
+    );
+    clicked
+}
+
+fn effort_korean_label(eff: &str) -> &'static str {
+    match eff {
+        "medium" => "보통",
+        "high" => "높음",
+        "xhigh" => "최상",
+        _ => "낮음",
+    }
+}
+
+fn paint_checkmark(ui: &mut Ui, rect: Rect, color: Color32) {
+    let p1 = Pos2::new(rect.left() + rect.width() * 0.18, rect.top() + rect.height() * 0.52);
+    let p2 = Pos2::new(rect.left() + rect.width() * 0.42, rect.top() + rect.height() * 0.76);
+    let p3 = Pos2::new(rect.left() + rect.width() * 0.84, rect.top() + rect.height() * 0.26);
+    let stroke = Stroke::new(1.6_f32, color);
+    ui.painter().line_segment([p1, p2], stroke);
+    ui.painter().line_segment([p2, p3], stroke);
+}
+
+fn flat_check_row(
+    ui: &mut Ui,
+    id_salt: &str,
+    left_title: &str,
+    right_id: &str,
+    selected: bool,
+    enabled: bool,
+) -> bool {
+    let w = ui.available_width().max(100.0);
+    let h = 36.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(w, h),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let _ = id_salt;
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() && enabled {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x10, 0x10, 0x10));
+        }
+        ui.painter().text(
+            Pos2::new(rect.left() + 4.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            left_title,
+            if selected {
+                font_medium(13.0)
+            } else {
+                egui::FontId::proportional(13.0)
+            },
+            if !enabled {
+                TEXT_DISABLED
+            } else if selected {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+        );
+        ui.painter().text(
+            Pos2::new(rect.right() - 26.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            right_id,
+            egui::FontId::monospace(11.5),
+            TEXT_MUTED,
+        );
+        if selected {
+            let ck_rect = Rect::from_center_size(
+                Pos2::new(rect.right() - 10.0, rect.center().y),
+                Vec2::splat(14.0),
+            );
+            paint_checkmark(ui, ck_rect, TEXT_PRIMARY);
+        }
+    }
+    enabled && resp.clicked()
+}
+
+fn matches_any_preset_artifact(m: &ScannedGgufModel) -> bool {
+    PRESET_FAMILIES.iter().any(|fam| {
+        [LocalQuant::UdQ4KXl, LocalQuant::UdQ5KXl].iter().any(|q| {
+            let Some(art) = lookup_artifact(*fam, *q) else {
+                return false;
+            };
+            match &m.source_kind {
+                ScannedModelKind::GgufFile => m.file_name.eq_ignore_ascii_case(art.file_name),
+                ScannedModelKind::OllamaBlob { repo_hint, tag } => {
+                    let hf_low = art.hf_repo.to_ascii_lowercase();
+                    let hf_suf = hf_low.rsplit('/').next().unwrap_or(&hf_low);
+                    let rh_low = repo_hint.to_ascii_lowercase();
+                    let rh_suf = rh_low.rsplit('/').next().unwrap_or(&rh_low);
+                    (rh_low == hf_low || rh_suf == hf_suf)
+                        && tag.eq_ignore_ascii_case(art.quant_label)
+                }
+            }
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_local_preset_row(
+    ui: &mut Ui,
+    fam: LocalModelFamily,
+    display_name: &str,
+    meta_txt: &str,
+    selected_fam: bool,
+    selected_quant: LocalQuant,
+    q4_installed: bool,
+    q5_installed: bool,
+    emphasize_meta: bool,
+    enabled: bool,
+) -> Option<LocalQuant> {
+    let w = ui.available_width().max(180.0);
+    let h = 40.0_f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+
+    let meta_galley = ui
+        .painter()
+        .layout_no_wrap(meta_txt.to_string(), egui::FontId::monospace(11.0), TEXT_MUTED);
+    let meta_w = meta_galley.size().x;
+    let q_zone_w = if fam.supports_q5() { 166.0_f32 } else { 70.0_f32 };
+    let body_right = (rect.right() - meta_w - q_zone_w - 22.0).max(rect.left() + 80.0);
+    let body_rect = Rect::from_min_max(rect.min, Pos2::new(body_right, rect.bottom()));
+
+    let body_resp = ui.interact(
+        body_rect,
+        Id::new(("loc_row_body", fam as u8)),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if enabled && body_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        if enabled && body_resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x10, 0x10, 0x10));
+        }
+        if selected_fam {
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
+                CornerRadius::ZERO,
+                ACCENT,
+            );
+        }
+        ui.painter().text(
+            Pos2::new(rect.left() + 12.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            display_name,
+            if selected_fam {
+                font_medium(13.0)
+            } else {
+                egui::FontId::proportional(13.0)
+            },
+            if !enabled {
+                TEXT_DISABLED
+            } else if selected_fam {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            },
+        );
+        ui.painter().text(
+            Pos2::new(rect.right() - 4.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            meta_txt,
+            egui::FontId::monospace(11.0),
+            if emphasize_meta {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            },
+        );
+    }
+
+    let mut chosen: Option<LocalQuant> = None;
+    if enabled && body_resp.clicked() {
+        chosen = Some(if fam.supports_q5() {
+            if selected_fam {
+                selected_quant
+            } else {
+                LocalQuant::UdQ4KXl
+            }
+        } else {
+            LocalQuant::UdQ4KXl
+        });
+    }
+
+    // Inline quantization toggles on each model row
+    let q_right = rect.right() - meta_w - 16.0;
+    let quant_opts: &[(LocalQuant, &str, bool)] = if fam.supports_q5() {
+        &[
+            (LocalQuant::UdQ4KXl, "UD-Q4_K_XL", q4_installed),
+            (LocalQuant::UdQ5KXl, "UD-Q5_K_XL", q5_installed),
+        ]
+    } else {
+        &[(LocalQuant::UdQ4KXl, "Q4_K_XL", q4_installed)]
+    };
+    let mut cur_right = q_right;
+    for &(q, lbl, installed) in quant_opts.iter().rev() {
+        let f_sz = 11.0_f32;
+        let active = selected_fam && (q == selected_quant || !fam.supports_q5());
+        let g = ui.painter().layout_no_wrap(
+            lbl.to_string(),
+            if active {
+                font_medium(f_sz)
+            } else {
+                egui::FontId::monospace(f_sz)
+            },
+            TEXT_PRIMARY,
+        );
+        let bw = g.size().x + 8.0;
+        let qr = Rect::from_min_size(Pos2::new(cur_right - bw, rect.top() + 9.0), Vec2::new(bw, 22.0));
+        let q_resp = ui.interact(
+            qr,
+            Id::new(("loc_row_q", fam as u8, q as u8)),
+            if enabled { Sense::click() } else { Sense::hover() },
+        );
+        if enabled && q_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let fg = if !enabled {
+            TEXT_DISABLED
+        } else if active {
+            TEXT_PRIMARY
+        } else if installed {
+            TEXT_SECONDARY
+        } else if q_resp.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        if ui.is_rect_visible(qr) {
+            ui.painter().text(
+                qr.center(),
+                Align2::CENTER_CENTER,
+                lbl,
+                if active {
+                    font_medium(f_sz)
+                } else {
+                    egui::FontId::monospace(f_sz)
+                },
+                fg,
+            );
+            if active {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(qr.left() + 4.0, qr.bottom() - 1.0),
+                        Pos2::new(qr.right() - 4.0, qr.bottom() - 1.0),
+                    ],
+                    Stroke::new(1.5_f32, ACCENT),
+                );
+            }
+        }
+        if enabled && q_resp.clicked() {
+            chosen = Some(q);
+        }
+        cur_right -= bw + 8.0;
+    }
+
+    chosen
 }
 
 fn flat_selectable_row(
@@ -2047,38 +2780,6 @@ fn render_model_detail_column(
             *changed = true;
         }
     });
-
-    ui.add_space(10.0);
-    ui.label(RichText::new("Thinking").size(12.0).color(TEXT_SECONDARY));
-    ui.add_space(4.0);
-
-    let is_no_minimal_tier = model_id.contains("hydrogen")
-        || model_id.contains("3.8-flash")
-        || model_id.contains("3.7-flash")
-        || model_id.contains("3.6-flash");
-    let (options_vals, options_labels): (&[&str], &[&str]) = if is_no_minimal_tier {
-        (&["default", "low", "medium", "high"], &["기본", "low", "medium", "high"])
-    } else {
-        (
-            &["default", "minimal", "low", "medium", "high"],
-            &["기본", "minimal", "low", "medium", "high"],
-        )
-    };
-    let cur_t_idx = options_vals
-        .iter()
-        .position(|v| v.eq_ignore_ascii_case(&profile.thinking_level))
-        .unwrap_or(0);
-    if let Some(new_idx) = underline_tabs(
-        ui,
-        &format!("set_model_think_{model_id}"),
-        !locked,
-        cur_t_idx,
-        options_labels,
-    ) {
-        profile.thinking_level = options_vals[new_idx].to_string();
-        cfg.models_custom_override = true;
-        *changed = true;
-    }
 
     ui.add_space(12.0);
     if toggle_switch(
