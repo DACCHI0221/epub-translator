@@ -1,9 +1,9 @@
 ﻿use crate::models::AppConfig;
 use crate::session::SessionCheckpoint;
 use crate::ui::theme::{
-    action_button, font_medium, progress_track, section_surface, status_dot_label, ButtonVariant,
-    ACCENT, BG_CARD, BG_DISABLED, BG_INPUT, HAIRLINE_SOLID, RADIUS_CARD, RADIUS_CONTROL, SUCCESS,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    action_button, font_medium, hairline_divider, progress_track, status_dot_label, ButtonVariant,
+    ACCENT, BG_DISABLED, BG_INPUT, HAIRLINE_SOLID, RADIUS_CONTROL, SUCCESS, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
 use std::path::PathBuf;
@@ -15,7 +15,9 @@ pub struct TranslateViewState<'a> {
     pub progress: f32,
     pub is_translating: bool,
     pub is_extracting_nouns: bool,
-    pub all_keys_verified: bool,
+    pub backend_ready: bool,
+    pub backend_ready_hint: &'a str,
+    pub backend_summary: &'a str,
     pub has_active_doc: bool,
     pub is_dragging_file: bool,
 }
@@ -39,312 +41,283 @@ pub fn render_translate_view(
     let mut actions = Vec::new();
     let busy = state.is_translating || state.is_extracting_nouns;
 
-    // 1. Always pin Bottom Progress & Control Dock first so Translation Note can NEVER clip it
     egui::TopBottomPanel::bottom("tr_bottom_dock_panel")
         .frame(Frame::NONE)
         .show_separator_line(false)
         .show_inside(ui, |ui| {
-            ui.add_space(10.0);
-            section_surface(ui, "", |ui| {
-                let pct = (state.progress * 100.0).clamp(0.0, 100.0);
-                let status_label = if state.is_translating {
-                    "번역 중"
-                } else if state.is_extracting_nouns {
-                    "고유명사 추출 중"
-                } else if pct >= 99.9 {
-                    "완료"
-                } else if state.checkpoint.is_some() {
-                    "이어서 시작 대기"
+            hairline_divider(ui);
+            ui.add_space(12.0);
+            let pct = (state.progress * 100.0).clamp(0.0, 100.0);
+            let status_label = if state.is_translating {
+                "번역 중"
+            } else if state.is_extracting_nouns {
+                "고유명사 추출 중"
+            } else if pct >= 99.9 {
+                "완료"
+            } else if state.checkpoint.is_some() {
+                "이어서 시작 대기"
+            } else {
+                "대기 중"
+            };
+            progress_track(
+                ui,
+                "tr_main_prog",
+                state.progress,
+                status_label,
+                &format!("{pct:.0}%"),
+            );
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let can_start = !busy && state.selected_file.is_some() && state.backend_ready;
+                let start_label = if state.checkpoint.is_some() {
+                    "이어서 번역"
                 } else {
-                    "대기 중"
+                    "번역 시작"
                 };
-                progress_track(
+                if action_button(
                     ui,
-                    "tr_main_prog",
-                    state.progress,
-                    status_label,
-                    &format!("{pct:.0}%"),
-                );
+                    "tr_start",
+                    can_start,
+                    ButtonVariant::Primary,
+                    start_label,
+                )
+                .clicked()
+                {
+                    actions.push(TranslateAction::StartTranslation);
+                }
 
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let can_start =
-                        !busy && state.selected_file.is_some() && state.all_keys_verified;
-                    let start_label = if state.checkpoint.is_some() {
-                        "이어서 번역"
+                let can_retry = (state.is_translating || state.has_active_doc)
+                    && state.selected_file.is_some()
+                    && state.backend_ready
+                    && !state.is_extracting_nouns;
+                if action_button(
+                    ui,
+                    "tr_retry",
+                    can_retry,
+                    ButtonVariant::Secondary,
+                    "다시 시도",
+                )
+                .clicked()
+                {
+                    actions.push(TranslateAction::ResumeOrRetry);
+                }
+
+                if action_button(
+                    ui,
+                    "tr_stop",
+                    state.is_translating || state.is_extracting_nouns,
+                    ButtonVariant::Danger,
+                    "중지",
+                )
+                .clicked()
+                {
+                    if state.is_extracting_nouns {
+                        actions.push(TranslateAction::StopNounExtraction);
                     } else {
-                        "번역 시작"
-                    };
-                    if action_button(
-                        ui,
-                        "tr_start",
-                        can_start,
-                        ButtonVariant::Primary,
-                        start_label,
-                    )
-                    .clicked()
-                    {
-                        actions.push(TranslateAction::StartTranslation);
+                        actions.push(TranslateAction::StopTranslation);
                     }
+                }
 
-                    let can_retry = (state.is_translating || state.has_active_doc)
-                        && state.selected_file.is_some()
-                        && state.all_keys_verified
-                        && !state.is_extracting_nouns;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action_button(
                         ui,
-                        "tr_retry",
-                        can_retry,
+                        "tr_direct_edit",
+                        state.has_active_doc,
                         ButtonVariant::Secondary,
-                        "다시 시도",
+                        "직접 편집",
                     )
                     .clicked()
                     {
-                        actions.push(TranslateAction::ResumeOrRetry);
+                        actions.push(TranslateAction::OpenDirectEdit);
                     }
 
-                    if action_button(
-                        ui,
-                        "tr_stop",
-                        state.is_translating || state.is_extracting_nouns,
-                        ButtonVariant::Danger,
-                        "중지",
-                    )
-                    .clicked()
-                    {
-                        if state.is_extracting_nouns {
-                            actions.push(TranslateAction::StopNounExtraction);
-                        } else {
-                            actions.push(TranslateAction::StopTranslation);
-                        }
+                    if !state.backend_ready {
+                        status_dot_label(ui, state.backend_ready_hint, WARNING, TEXT_SECONDARY);
+                    } else if state.is_translating {
+                        status_dot_label(ui, "읽기 탭에서 확인 가능", SUCCESS, TEXT_SECONDARY);
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if action_button(
-                            ui,
-                            "tr_direct_edit",
-                            state.has_active_doc,
-                            ButtonVariant::Secondary,
-                            "직접 편집",
-                        )
-                        .clicked()
-                        {
-                            actions.push(TranslateAction::OpenDirectEdit);
-                        }
-
-                        if !state.all_keys_verified {
-                            status_dot_label(ui, "설정에서 API 키 확인 필요", WARNING, TEXT_SECONDARY);
-                        } else if state.is_translating {
-                            status_dot_label(
-                                ui,
-                                "읽기 탭에서 실시간 감상 가능",
-                                SUCCESS,
-                                TEXT_SECONDARY,
-                            );
-                        }
-                    });
                 });
             });
         });
 
-    // 2. Remaining Central Area: Header + Target File + Bounded Scrollable Translation Note
     egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show_inside(ui, |ui| {
-            ui.label(
-                RichText::new("번역")
-                    .font(font_medium(20.0))
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("번역")
+                        .font(font_medium(20.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(state.backend_summary)
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+            });
+            ui.add_space(16.0);
 
-            let drop_border = if state.is_dragging_file {
-                Stroke::new(1.5_f32, ACCENT)
-            } else {
-                Stroke::new(1.0_f32, HAIRLINE_SOLID)
-            };
-            Frame::new()
-                .fill(BG_CARD)
-                .stroke(drop_border)
-                .corner_radius(CornerRadius::same(RADIUS_CARD))
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            let file_title = state
-                                .selected_file
-                                .as_ref()
-                                .and_then(|p| p.file_name())
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| {
-                                    "EPUB 파일을 선택하거나 끌어다 놓으세요".to_string()
-                                });
-                            let sub_info = state
-                                .selected_file
-                                .as_ref()
-                                .and_then(|p| std::fs::metadata(p).ok())
-                                .map(|m| format_file_size(m.len()))
-                                .unwrap_or_else(|| ".epub".to_string());
+            if state.is_dragging_file {
+                let drop_rect = ui.available_rect_before_wrap();
+                ui.painter().rect_stroke(
+                    drop_rect,
+                    CornerRadius::same(RADIUS_CONTROL),
+                    Stroke::new(1.0_f32, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            }
 
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(file_title)
-                                        .font(font_medium(13.5))
-                                        .color(if state.selected_file.is_some() {
-                                            TEXT_PRIMARY
-                                        } else {
-                                            TEXT_SECONDARY
-                                        }),
-                                )
-                                .truncate(),
-                            );
-                            ui.label(RichText::new(sub_info).size(11.5).color(TEXT_MUTED));
-                        });
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    let file_title = state
+                        .selected_file
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "EPUB 파일을 선택하거나 끌어다 놓으세요".to_string());
+                    let sub_info = state
+                        .selected_file
+                        .as_ref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .map(|m| format_file_size(m.len()))
+                        .unwrap_or_else(|| ".epub".to_string());
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let btn_lbl = if state.selected_file.is_some() {
-                                "파일 변경"
-                            } else {
-                                "파일 선택"
-                            };
-                            if action_button(
-                                ui,
-                                "tr_pick",
-                                !busy,
-                                ButtonVariant::Secondary,
-                                btn_lbl,
-                            )
-                            .clicked()
-                            {
-                                actions.push(TranslateAction::PickFile);
-                            }
-                        });
-                    });
-
-                    if let Some(cp) = state.checkpoint {
-                        ui.add_space(10.0);
-                        Frame::new()
-                            .fill(BG_INPUT)
-                            .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
-                            .corner_radius(CornerRadius::same(RADIUS_CONTROL))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let pct = (cp.progress_ratio() * 100.0).round();
-                                    status_dot_label(
-                                        ui,
-                                        &format!(
-                                            "이전 기록 {pct:.0}% ({}/{}) · {}",
-                                            cp.completed.len(),
-                                            cp.total_sentences,
-                                            cp.updated_at
-                                        ),
-                                        WARNING,
-                                        TEXT_SECONDARY,
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if action_button(
-                                                ui,
-                                                "tr_cp_clear",
-                                                !busy,
-                                                ButtonVariant::Ghost,
-                                                "초기화",
-                                            )
-                                            .clicked()
-                                            {
-                                                actions.push(TranslateAction::ClearCheckpoint);
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(file_title)
+                                .font(font_medium(13.5))
+                                .color(if state.selected_file.is_some() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
+                        )
+                        .truncate(),
+                    );
+                    ui.label(
+                        RichText::new(sub_info)
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
                 });
 
-            ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_lbl = if state.selected_file.is_some() {
+                        "파일 변경"
+                    } else {
+                        "파일 선택"
+                    };
+                    if action_button(ui, "tr_pick", !busy, ButtonVariant::Secondary, btn_lbl)
+                        .clicked()
+                    {
+                        actions.push(TranslateAction::PickFile);
+                    }
+                });
+            });
 
-            // Note surface dynamically fills exact remaining vertical space without overflowing
+            if let Some(cp) = state.checkpoint {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let pct = (cp.progress_ratio() * 100.0).round();
+                    status_dot_label(
+                        ui,
+                        &format!(
+                            "이전 기록 {pct:.0}% ({}/{}) · {}",
+                            cp.completed.len(),
+                            cp.total_sentences,
+                            cp.updated_at
+                        ),
+                        WARNING,
+                        TEXT_SECONDARY,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_button(ui, "tr_cp_clear", !busy, ButtonVariant::Ghost, "초기화")
+                            .clicked()
+                        {
+                            actions.push(TranslateAction::ClearCheckpoint);
+                        }
+                    });
+                });
+            }
+
+            ui.add_space(14.0);
+            hairline_divider(ui);
+            ui.add_space(14.0);
+
             let rem_h = ui.available_height();
-            let editor_h = (rem_h - 104.0).max(76.0);
+            let editor_h = (rem_h - 68.0).max(80.0);
+
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("번역 노트")
+                            .font(font_medium(13.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("고유명사, 말투 규칙")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.is_extracting_nouns {
+                        if action_button(
+                            ui,
+                            "tr_extract_stop",
+                            true,
+                            ButtonVariant::Danger,
+                            "추출 중지",
+                        )
+                        .clicked()
+                        {
+                            actions.push(TranslateAction::StopNounExtraction);
+                        }
+                    } else if action_button(
+                        ui,
+                        "tr_extract",
+                        !busy && state.selected_file.is_some() && state.backend_ready,
+                        ButtonVariant::Secondary,
+                        "고유명사 추출",
+                    )
+                    .clicked()
+                    {
+                        actions.push(TranslateAction::ExtractNouns);
+                    }
+                });
+            });
+            ui.add_space(8.0);
 
             Frame::new()
-                .fill(BG_CARD)
+                .fill(if !busy { BG_INPUT } else { BG_DISABLED })
                 .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
-                .corner_radius(CornerRadius::same(RADIUS_CARD))
-                .inner_margin(Margin::same(14))
+                .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("번역 노트")
-                                    .font(font_medium(13.5))
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                RichText::new("인물 이름, 고유명사, 말투 규칙")
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if state.is_extracting_nouns {
-                                if action_button(
-                                    ui,
-                                    "tr_extract_stop",
-                                    true,
-                                    ButtonVariant::Danger,
-                                    "추출 중지",
-                                )
-                                .clicked()
-                                {
-                                    actions.push(TranslateAction::StopNounExtraction);
-                                }
-                            } else if action_button(
-                                ui,
-                                "tr_extract",
-                                !busy && state.selected_file.is_some() && state.all_keys_verified,
-                                ButtonVariant::Secondary,
-                                "고유명사 추출",
-                            )
-                            .clicked()
-                            {
-                                actions.push(TranslateAction::ExtractNouns);
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-
-                    Frame::new()
-                        .fill(if !busy { BG_INPUT } else { BG_DISABLED })
-                        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
-                        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
-                        .inner_margin(Margin::same(8))
+                    ScrollArea::vertical()
+                        .id_salt("tr_note_scroll")
+                        .max_height(editor_h)
+                        .min_scrolled_height(editor_h)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ScrollArea::vertical()
-                                .id_salt("tr_note_scroll")
-                                .max_height(editor_h)
-                                .min_scrolled_height(editor_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    let inner_w = ui.available_width();
-                                    let resp = ui.add_enabled(
-                                        !busy,
-                                        TextEdit::multiline(&mut state.config.user_note)
-                                            .frame(false)
-                                            .hint_text("예) かぐや -> 가구야")
-                                            .desired_width(f32::INFINITY)
-                                            .min_size(Vec2::new(inner_w, editor_h)),
-                                    );
-                                    if resp.changed() {
-                                        actions.push(TranslateAction::ConfigChanged);
-                                    }
-                                });
+                            let inner_w = ui.available_width();
+                            let resp = ui.add_enabled(
+                                !busy,
+                                TextEdit::multiline(&mut state.config.user_note)
+                                    .frame(false)
+                                    .hint_text("예) かぐや -> 가구야")
+                                    .desired_width(f32::INFINITY)
+                                    .min_size(Vec2::new(inner_w, editor_h)),
+                            );
+                            if resp.changed() {
+                                actions.push(TranslateAction::ConfigChanged);
+                            }
                         });
                 });
         });

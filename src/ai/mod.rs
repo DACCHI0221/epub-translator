@@ -1,5 +1,9 @@
+pub mod cli_runner;
 pub mod engine;
 pub mod gemini;
+pub mod hardware;
+pub mod local_llm;
 pub mod noun_extractor;
+pub mod openai_compat;
 pub mod rate_limit;
 pub mod translator;

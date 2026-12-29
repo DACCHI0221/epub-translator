@@ -1,8 +1,14 @@
+use crate::ai::cli_runner::generate_cli_text;
 use crate::ai::gemini::{build_http_client, generate_content_text};
+use crate::ai::hardware::HardwareInfo;
+use crate::ai::local_llm::{resolve_active_model_path, resolve_models_dir, scan_gguf_files, LocalServerManager};
+use crate::ai::openai_compat::generate_openai_compat_text;
 use crate::ai::rate_limit::KeyPool;
 use crate::epub::parser::{parse_html_document, ruby_flattened_plain_text, unwrap_kobospans};
 use crate::epub::reader::read_epub_archive;
-use crate::models::{AppConfig, LogLevel, ModelProfile, WorkerEvent};
+use crate::models::{
+    ApiProvider, AppConfig, LogLevel, ModelProfile, TranslationProvider, WorkerEvent,
+};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -19,6 +25,8 @@ fn normalize_paren_re() -> &'static Regex {
 pub async fn run_noun_extraction(
     cfg: AppConfig,
     epub_path: PathBuf,
+    local_server: LocalServerManager,
+    hw: HardwareInfo,
     cancel: Arc<AtomicBool>,
     tx: UnboundedSender<WorkerEvent>,
     repaint: egui::Context,
@@ -114,35 +122,58 @@ pub async fn run_noun_extraction(
             return;
         }
     };
-    let mut key_pool = KeyPool::new(cfg.api_keys.clone(), cfg.api_cooldown_secs);
-    let models = cfg.noun_extraction_models();
-    if models.is_empty() {
-        emit(
-            LogLevel::Error,
-            "고유명사 추출에 사용할 활성 모델이 없습니다.".to_string(),
-        );
-        let _ = tx.send(WorkerEvent::NounsExtracted {
-            result: None,
-            error: Some("사용 가능한 모델 없음".to_string()),
-        });
-        repaint.request_repaint();
-        return;
-    }
+    let mut gemini_key_pool = KeyPool::new(cfg.api_keys.clone(), cfg.api_cooldown_secs);
+    let mut openai_key_pool = KeyPool::new(cfg.openai.api_keys.clone(), cfg.openai.cooldown_secs);
+    let gemini_models = cfg.noun_extraction_models();
+    let local_endpoint: Option<(String, String)> = if cfg.translation_provider == TranslationProvider::Local {
+        if cfg.local.use_external_server {
+            Some((
+                cfg.local.external_server_url.clone(),
+                cfg.local.external_model_name.clone(),
+            ))
+        } else {
+            let scanned = scan_gguf_files(&resolve_models_dir(&cfg.local));
+            let Some((path, label, is_moe, size_gb)) = resolve_active_model_path(&cfg.local, &scanned) else {
+                emit(LogLevel::Error, "로컬 모델 파일이 없습니다.".to_string());
+                let _ = tx.send(WorkerEvent::NounsExtracted {
+                    result: None,
+                    error: Some("로컬 모델 없음".to_string()),
+                });
+                repaint.request_repaint();
+                return;
+            };
+            let port = if let Some(p) = local_server.loaded_port_for(&path).await {
+                p
+            } else {
+                match local_server
+                    .load_model(&cfg.local, &hw, path, label, is_moe, size_gb, cancel.clone(), tx.clone(), repaint.clone())
+                    .await
+                {
+                    Ok((p, _)) => p,
+                    Err(e) => {
+                        emit(LogLevel::Error, format!("로컬 모델 로드 실패: {e}"));
+                        let _ = tx.send(WorkerEvent::NounsExtracted {
+                            result: None,
+                            error: Some(e),
+                        });
+                        repaint.request_repaint();
+                        return;
+                    }
+                }
+            };
+            Some((format!("http://127.0.0.1:{port}/v1"), "local".to_string()))
+        }
+    } else {
+        None
+    };
 
-    let model_names: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     emit(
         LogLevel::Info,
-        format!(
-            "[고유명사 추출 · Lite 우선] 사용 모델: {}",
-            model_names.join(" → ")
-        ),
+        format!("[고유명사 추출] 방식: {}", cfg.active_backend_summary()),
     );
     emit(
         LogLevel::Info,
-        format!(
-            "총 {}개의 챕터 묶음을 분석합니다. 이 작업은 다소 시간이 소요될 수 있습니다.",
-            chunks.len()
-        ),
+        format!("총 {}개 구간 분석", chunks.len()),
     );
 
     let mut all_extracted: BTreeSet<String> = BTreeSet::new();
@@ -171,10 +202,13 @@ pub async fn run_noun_extraction(
             4. Output: Comma-separated list ONLY. NO other text."
         );
 
-        if let Some(extracted) = call_noun_api(
+        if let Some(extracted) = call_noun_backend(
             &client,
-            &mut key_pool,
-            &models,
+            &cfg,
+            &mut gemini_key_pool,
+            &gemini_models,
+            &mut openai_key_pool,
+            local_endpoint.as_ref(),
             &prompt,
             &cancel,
             &tx,
@@ -274,10 +308,13 @@ pub async fn run_noun_extraction(
         filtered.join(", ")
     );
 
-    match call_noun_api(
+    match call_noun_backend(
         &client,
-        &mut key_pool,
-        &models,
+        &cfg,
+        &mut gemini_key_pool,
+        &gemini_models,
+        &mut openai_key_pool,
+        local_endpoint.as_ref(),
         &final_prompt,
         &cancel,
         &tx,
@@ -313,6 +350,107 @@ pub async fn run_noun_extraction(
         }
     }
     repaint.request_repaint();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_noun_backend(
+    client: &reqwest::Client,
+    cfg: &AppConfig,
+    gemini_key_pool: &mut KeyPool,
+    gemini_models: &[ModelProfile],
+    openai_key_pool: &mut KeyPool,
+    local_endpoint: Option<&(String, String)>,
+    prompt: &str,
+    cancel: &Arc<AtomicBool>,
+    tx: &UnboundedSender<WorkerEvent>,
+    repaint: &egui::Context,
+) -> Option<String> {
+    let sys = "Role: JP Novel Noun Extractor & Translator.\n\
+               Context: 100% FICTIONAL. Follow instructions exactly.";
+    match cfg.translation_provider {
+        TranslationProvider::Api => match cfg.api_provider {
+            ApiProvider::Gemini => {
+                if gemini_models.is_empty() {
+                    return None;
+                }
+                call_noun_api(client, gemini_key_pool, gemini_models, prompt, cancel, tx, repaint)
+                    .await
+            }
+            ApiProvider::ChatGpt => {
+                for attempt in 0..2 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let (_, key, wait) = openai_key_pool.reserve_next_key_at(Instant::now())?;
+                    if !wait.is_zero() && sleep_cancelable(wait, cancel).await {
+                        return None;
+                    }
+                    match generate_openai_compat_text(
+                        client,
+                        &cfg.openai.base_url,
+                        Some(&key),
+                        &cfg.openai.model,
+                        sys,
+                        prompt,
+                        0.2,
+                    )
+                    .await
+                    {
+                        Ok(text) => return Some(text),
+                        Err(e) => {
+                            let _ = tx.send(WorkerEvent::Log {
+                                level: LogLevel::Warning,
+                                text: format!(" └─ [ChatGPT 오류] {e}"),
+                            });
+                            repaint.request_repaint();
+                        }
+                    }
+                    if attempt == 0 && sleep_cancelable(Duration::from_secs(2), cancel).await {
+                        return None;
+                    }
+                }
+                None
+            }
+        },
+        TranslationProvider::Local => {
+            let (url, model) = local_endpoint?;
+            match generate_openai_compat_text(client, url, None, model, sys, prompt, 0.2).await {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::Log {
+                        level: LogLevel::Warning,
+                        text: format!(" └─ [로컬 오류] {e}"),
+                    });
+                    repaint.request_repaint();
+                    None
+                }
+            }
+        }
+        TranslationProvider::Cli => {
+            let tool = cfg.cli.tool;
+            match generate_cli_text(
+                tool,
+                cfg.cli.path_for(tool),
+                cfg.cli.model_for(tool),
+                sys,
+                prompt,
+                cfg.cli.timeout_secs,
+                cancel,
+            )
+            .await
+            {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::Log {
+                        level: LogLevel::Warning,
+                        text: format!(" └─ [CLI 오류] {e}"),
+                    });
+                    repaint.request_repaint();
+                    None
+                }
+            }
+        }
+    }
 }
 
 async fn call_noun_api(

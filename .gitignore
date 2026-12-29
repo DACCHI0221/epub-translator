@@ -3,8 +3,10 @@ AGENTS.md
 epub_translation_config.json
 sessions/
 logs/
+local_llm/
 target/
 *.epub
+*.gguf
 dist/app/*.exe
 dist/app/*.new.exe
 dist/app/*.bak

@@ -1,14 +1,20 @@
+use crate::ai::cli_runner::{call_cli_stream, detect_cli_binary};
 use crate::ai::engine::{
     build_translation_prompt, clean_ruby_and_parens, compress_repetition,
     is_obviously_untranslated, line_tokens, should_use_prefill, ModelKeyBlacklist, SkipArray,
     StreamLineEvent, XmlLineStreamParser, BYPASS_STAGES,
 };
 use crate::ai::gemini::{build_http_client, call_gemini_stream, FinishCategory, GeminiCallError};
+use crate::ai::hardware::HardwareInfo;
+use crate::ai::local_llm::{
+    resolve_active_model_path, resolve_models_dir, scan_gguf_files, LocalServerManager,
+};
+use crate::ai::openai_compat::call_openai_compat_stream;
 use crate::ai::rate_limit::KeyPool;
 use crate::epub::save_epub;
 use crate::models::{
-    AppConfig, BilingualSaveMode, ChapterElement, EpubDocument, LogLevel, ModelProfile,
-    SentenceStatus, WorkerEvent,
+    ApiProvider, AppConfig, BilingualSaveMode, ChapterElement, EpubDocument, LogLevel,
+    ModelProfile, SentenceStatus, TranslationProvider, WorkerEvent,
 };
 use crate::session::{delete_checkpoint, save_checkpoint};
 use rand::Rng;
@@ -156,14 +162,34 @@ fn select_next_model_and_key(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_translation_pipeline(
     cfg: AppConfig,
     doc_lock: Arc<RwLock<EpubDocument>>,
+    local_server: LocalServerManager,
+    hw: HardwareInfo,
     cancel: Arc<AtomicBool>,
     manual_rx: &mut UnboundedReceiver<ManualAction>,
     tx: UnboundedSender<WorkerEvent>,
     repaint: egui::Context,
 ) {
+    if cfg.translation_provider != TranslationProvider::Api
+        || cfg.api_provider != ApiProvider::Gemini
+    {
+        run_generic_backend_pipeline(
+            cfg,
+            doc_lock,
+            local_server,
+            hw,
+            cancel,
+            manual_rx,
+            tx,
+            repaint,
+        )
+        .await;
+        return;
+    }
+
     let emit = |level: LogLevel, text: String| {
         let _ = tx.send(WorkerEvent::Log { level, text });
         repaint.request_repaint();
@@ -907,6 +933,717 @@ pub async fn run_translation_pipeline(
         }
         Err(e) => {
             emit(LogLevel::Error, format!("EPUB 생성 중 치명적 오류 발생: {e}"));
+            let _ = tx.send(WorkerEvent::TranslationFinished {
+                output_path: None,
+                cancelled: was_cancelled,
+                error: Some(e),
+            });
+        }
+    }
+    repaint.request_repaint();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_generic_backend_pipeline(
+    cfg: AppConfig,
+    doc_lock: Arc<RwLock<EpubDocument>>,
+    local_server: LocalServerManager,
+    hw: HardwareInfo,
+    cancel: Arc<AtomicBool>,
+    manual_rx: &mut UnboundedReceiver<ManualAction>,
+    tx: UnboundedSender<WorkerEvent>,
+    repaint: egui::Context,
+) {
+    let emit = |level: LogLevel, text: String| {
+        let _ = tx.send(WorkerEvent::Log { level, text });
+        repaint.request_repaint();
+    };
+
+    let fail_finish = |msg: String| {
+        emit(LogLevel::Error, msg.clone());
+        let _ = tx.send(WorkerEvent::TranslationFinished {
+            output_path: None,
+            cancelled: false,
+            error: Some(msg),
+        });
+        repaint.request_repaint();
+    };
+
+    let client = match build_http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            fail_finish(format!("클라이언트 초기화 실패: {e}"));
+            return;
+        }
+    };
+
+    let mut openai_keys = KeyPool::new(cfg.openai.api_keys.clone(), cfg.openai.cooldown_secs);
+    let mut local_endpoint: Option<(String, String)> = None;
+    let max_chunk_tokens: usize;
+
+    match cfg.translation_provider {
+        TranslationProvider::Api => {
+            if cfg.openai.api_keys.is_empty() {
+                fail_finish("등록된 OpenAI API 키가 없습니다.".to_string());
+                return;
+            }
+            max_chunk_tokens = cfg.openai.max_chunk_tokens;
+        }
+        TranslationProvider::Local => {
+            if cfg.local.use_external_server {
+                let url = cfg.local.external_server_url.trim().to_string();
+                let model = cfg.local.external_model_name.trim().to_string();
+                if url.is_empty() || model.is_empty() {
+                    fail_finish("외부 로컬 서버 URL과 모델명을 입력하세요.".to_string());
+                    return;
+                }
+                local_endpoint = Some((url, model));
+            } else {
+                let scanned = scan_gguf_files(&resolve_models_dir(&cfg.local));
+                let Some((path, label, is_moe, size_gb)) =
+                    resolve_active_model_path(&cfg.local, &scanned)
+                else {
+                    fail_finish("선택된 로컬 GGUF 모델 파일이 없습니다.".to_string());
+                    return;
+                };
+                let port = if let Some(p) = local_server.loaded_port_for(&path).await {
+                    p
+                } else {
+                    match local_server
+                        .load_model(
+                            &cfg.local,
+                            &hw,
+                            path,
+                            label,
+                            is_moe,
+                            size_gb,
+                            cancel.clone(),
+                            tx.clone(),
+                            repaint.clone(),
+                        )
+                        .await
+                    {
+                        Ok((p, _)) => p,
+                        Err(e) => {
+                            fail_finish(format!("로컬 모델 로드 실패: {e}"));
+                            return;
+                        }
+                    }
+                };
+                local_endpoint = Some((format!("http://127.0.0.1:{port}/v1"), "local".to_string()));
+            }
+            max_chunk_tokens = cfg.local.max_chunk_tokens;
+        }
+        TranslationProvider::Cli => {
+            let tool = cfg.cli.tool;
+            if detect_cli_binary(tool, cfg.cli.path_for(tool)).is_none() {
+                fail_finish(format!("{} 실행 파일을 찾지 못했습니다.", tool.label()));
+                return;
+            }
+            max_chunk_tokens = cfg.cli.max_chunk_tokens;
+        }
+    }
+
+    let (source_path, all_items) = {
+        let doc = doc_lock.read().unwrap();
+        let mut items = Vec::new();
+        for ch in &doc.chapters {
+            let raw_items: Vec<(String, String)> = ch
+                .elements
+                .iter()
+                .filter_map(|el| match el {
+                    ChapterElement::Text(p) => Some(p.sentences.iter()),
+                    ChapterElement::Image { .. } => None,
+                })
+                .flatten()
+                .map(|s| (s.sent_id.clone(), s.orig_ai_html.clone()))
+                .collect();
+            let ch_total = raw_items.len();
+            for (i, (sent_id, original)) in raw_items.into_iter().enumerate() {
+                items.push(SentenceWorkItem {
+                    filename: ch.filename.clone(),
+                    sent_id,
+                    original,
+                    idx_in_chapter: i + 1,
+                    total_in_chapter: ch_total,
+                });
+            }
+        }
+        (doc.source_path.clone(), items)
+    };
+
+    let output_path = derive_translated_path(&source_path);
+    let total_lines = all_items.len();
+    let preprocessed_originals: Vec<String> = all_items
+        .iter()
+        .map(|it| compress_repetition(&it.original))
+        .collect();
+    let line_weights: Vec<f64> = all_items
+        .iter()
+        .map(|it| line_tokens(&it.original))
+        .collect();
+    let total_weight: f64 = line_weights.iter().sum();
+
+    let mut skip = SkipArray::new(total_lines);
+    let mut done_lines = 0usize;
+    let mut done_weight = 0.0_f64;
+
+    {
+        let mut doc = doc_lock.write().unwrap();
+        for (idx, item) in all_items.iter().enumerate() {
+            if find_completed_sentence(&doc, &item.filename, &item.sent_id).is_some() {
+                skip.mark_done(idx);
+                done_lines += 1;
+                done_weight += line_weights[idx];
+            } else if !item.original.chars().any(|c| c.is_alphanumeric()) {
+                let replaced = item.original.replace(['「', '」'], "\"");
+                doc.update_sentence(&item.filename, &item.sent_id, replaced, false);
+                skip.mark_done(idx);
+                done_lines += 1;
+                done_weight += line_weights[idx];
+            }
+        }
+    }
+
+    emit(
+        LogLevel::Info,
+        format!(
+            "\n[1단계] 번역 시작 (총 {total_lines}줄 · 완료 {done_lines}줄 · 방식: {})",
+            cfg.active_backend_summary()
+        ),
+    );
+
+    let mut deferred_retry: Vec<DeferredRetryItem> = Vec::new();
+    let mut deferred_manual: Vec<DeferredRetryItem> = Vec::new();
+    let mut line_attempts = vec![0u8; total_lines];
+    let mut batch_num = 0usize;
+    let mut consecutive_errors = 0usize;
+
+    while !skip.is_all_done() && !cancel.load(Ordering::Relaxed) {
+        let next_is_retry = skip
+            .first_pending()
+            .map(|idx| line_attempts[idx] > 0)
+            .unwrap_or(false);
+        let stage_cap = if next_is_retry {
+            max_chunk_tokens.min(2048)
+        } else {
+            max_chunk_tokens
+        };
+        let chunk = if next_is_retry {
+            skip.build_chunk_filtered(&preprocessed_originals, stage_cap, |idx| {
+                line_attempts[idx] > 0
+            })
+        } else {
+            skip.build_chunk(&preprocessed_originals, stage_cap)
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        batch_num += 1;
+
+        let first_idx = chunk[0].0;
+        let mut context_pairs: Vec<(String, String)> = Vec::new();
+        {
+            let doc = doc_lock.read().unwrap();
+            for prev_i in (0..first_idx).rev() {
+                if preprocessed_originals[prev_i].trim().is_empty() {
+                    continue;
+                }
+                let prev_it = &all_items[prev_i];
+                if let Some(prev_trans) =
+                    find_completed_sentence(&doc, &prev_it.filename, &prev_it.sent_id)
+                {
+                    context_pairs.push((preprocessed_originals[prev_i].clone(), prev_trans));
+                    break;
+                }
+            }
+        }
+
+        let batch_lines: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
+        let (messages, ctx_cnt) =
+            build_translation_prompt(&cfg.user_note, &context_pairs, &batch_lines, false);
+        let approx_tokens: f64 = chunk.iter().map(|&(idx, _)| line_weights[idx]).sum();
+        emit(
+            LogLevel::Info,
+            format!(
+                "\n[배치 {batch_num}] {} · {}줄 (약 {:.0}토큰)",
+                cfg.active_backend_summary(),
+                chunk.len(),
+                approx_tokens
+            ),
+        );
+        emit(LogLevel::Info, "-".repeat(40));
+
+        let mut parser = XmlLineStreamParser::new(ctx_cnt);
+        let mut completed_in_call = 0usize;
+        let mut seq_cursor = 0usize;
+        let mut completed_indices: HashSet<usize> = HashSet::new();
+        let mut touched_files: HashSet<String> = HashSet::new();
+
+        let mut apply_events = |events: Vec<StreamLineEvent>| -> bool {
+            for ev in events {
+                match ev {
+                    StreamLineEvent::ChapterSeparator => return false,
+                    StreamLineEvent::Translated { rel_idx, text } => {
+                        let slot = match rel_idx {
+                            Some(r) => {
+                                seq_cursor = r.saturating_add(1);
+                                r
+                            }
+                            None => {
+                                while seq_cursor < chunk.len()
+                                    && completed_indices.contains(&chunk[seq_cursor].0)
+                                {
+                                    seq_cursor += 1;
+                                }
+                                let r = seq_cursor;
+                                seq_cursor += 1;
+                                r
+                            }
+                        };
+                        let Some(&(global_idx, _)) = chunk.get(slot) else {
+                            continue;
+                        };
+                        if completed_indices.contains(&global_idx) {
+                            continue;
+                        }
+                        let item = &all_items[global_idx];
+                        let cleaned = clean_ruby_and_parens(&text).replace(['「', '」'], "\"");
+                        if is_obviously_untranslated(&item.original, &cleaned) {
+                            continue;
+                        }
+                        skip.mark_done(global_idx);
+                        completed_indices.insert(global_idx);
+                        completed_in_call += 1;
+                        done_lines += 1;
+                        done_weight += line_weights[global_idx];
+                        touched_files.insert(item.filename.clone());
+                        {
+                            let mut doc = doc_lock.write().unwrap();
+                            doc.update_sentence(
+                                &item.filename,
+                                &item.sent_id,
+                                cleaned.clone(),
+                                false,
+                            );
+                        }
+                        let idx_str = format!("[{}/{}]", item.idx_in_chapter, item.total_in_chapter);
+                        let pad = " ".repeat(idx_str.len());
+                        let _ = tx.send(WorkerEvent::Log {
+                            level: LogLevel::Info,
+                            text: format!("{idx_str} [원문] {}", item.original),
+                        });
+                        let _ = tx.send(WorkerEvent::Log {
+                            level: LogLevel::Success,
+                            text: format!("{pad} [번역] {cleaned}"),
+                        });
+                        let _ = tx.send(WorkerEvent::SentenceRealtime {
+                            filename: item.filename.clone(),
+                            sent_id: item.sent_id.clone(),
+                        });
+                        if completed_in_call.is_multiple_of(25) {
+                            save_doc_checkpoint(&doc_lock, &source_path);
+                            let pct = if total_weight > 0.0 {
+                                (done_weight / total_weight) as f32 * 0.80
+                            } else {
+                                0.0
+                            };
+                            let _ = tx.send(WorkerEvent::TranslationProgress(pct.clamp(0.0, 0.80)));
+                        }
+                        repaint.request_repaint();
+                    }
+                }
+            }
+            true
+        };
+
+        let call_res: Result<FinishCategory, GeminiCallError> = match cfg.translation_provider {
+            TranslationProvider::Api => {
+                let Some((_, api_key, wait)) = openai_keys.reserve_next_key_at(Instant::now()) else {
+                    break;
+                };
+                if !wait.is_zero() && sleep_cancelable(wait, &cancel).await {
+                    break;
+                }
+                let temp = if (cfg.openai.base_temp - 1.0).abs() < 0.005 {
+                    None
+                } else {
+                    Some(cfg.openai.base_temp)
+                };
+                call_openai_compat_stream(
+                    &client,
+                    &cfg.openai.base_url,
+                    Some(&api_key),
+                    &cfg.openai.model,
+                    &messages,
+                    true,
+                    temp,
+                    16384,
+                    Some(Duration::from_secs(30)),
+                    &cancel,
+                    |delta| apply_events(parser.feed_chunk(delta)),
+                    |msg| emit(LogLevel::Debug, msg),
+                )
+                .await
+                .map(|r| r.category)
+            }
+            TranslationProvider::Local => {
+                let (url, model) = local_endpoint
+                    .as_ref()
+                    .map(|(u, m)| (u.as_str(), m.as_str()))
+                    .unwrap_or(("http://127.0.0.1:18080/v1", "local"));
+                call_openai_compat_stream(
+                    &client,
+                    url,
+                    None,
+                    model,
+                    &messages,
+                    true,
+                    Some(cfg.local.temperature),
+                    cfg.local.context_size.min(8192),
+                    None,
+                    &cancel,
+                    |delta| apply_events(parser.feed_chunk(delta)),
+                    |msg| emit(LogLevel::Debug, msg),
+                )
+                .await
+                .map(|r| r.category)
+            }
+            TranslationProvider::Cli => {
+                let tool = cfg.cli.tool;
+                call_cli_stream(
+                    tool,
+                    cfg.cli.path_for(tool),
+                    cfg.cli.model_for(tool),
+                    &messages,
+                    cfg.cli.timeout_secs,
+                    &cancel,
+                    |delta| apply_events(parser.feed_chunk(delta)),
+                )
+                .await
+                .map(|_| FinishCategory::Ok)
+            }
+        };
+
+        if matches!(call_res, Ok(FinishCategory::Ok)) {
+            let tail = parser.finish();
+            if !tail.is_empty() {
+                apply_events(tail);
+            }
+        }
+
+        if completed_in_call > 0 {
+            save_doc_checkpoint(&doc_lock, &source_path);
+            for fname in &touched_files {
+                let _ = tx.send(WorkerEvent::ChapterUpdated(fname.clone()));
+            }
+            let pct = if total_weight > 0.0 {
+                (done_weight / total_weight) as f32 * 0.80
+            } else {
+                0.80
+            };
+            let _ = tx.send(WorkerEvent::TranslationProgress(pct.clamp(0.0, 0.80)));
+            repaint.request_repaint();
+        }
+
+        match call_res {
+            Ok(FinishCategory::Ok) => {
+                consecutive_errors = 0;
+                for &(global_idx, _) in &chunk {
+                    if !completed_indices.contains(&global_idx) {
+                        line_attempts[global_idx] = line_attempts[global_idx].saturating_add(1);
+                        if line_attempts[global_idx] >= 3 {
+                            let it = &all_items[global_idx];
+                            deferred_retry.push(DeferredRetryItem {
+                                filename: it.filename.clone(),
+                                sent_id: it.sent_id.clone(),
+                                original: it.original.clone(),
+                            });
+                            skip.mark_done(global_idx);
+                        }
+                    }
+                }
+            }
+            Ok(FinishCategory::Censored) => {
+                for &(global_idx, _) in &chunk {
+                    if !completed_indices.contains(&global_idx) {
+                        let it = &all_items[global_idx];
+                        deferred_retry.push(DeferredRetryItem {
+                            filename: it.filename.clone(),
+                            sent_id: it.sent_id.clone(),
+                            original: it.original.clone(),
+                        });
+                        skip.mark_done(global_idx);
+                    }
+                }
+            }
+            Ok(_) | Err(GeminiCallError::Transient(_)) | Err(GeminiCallError::TtftTimeout) => {
+                consecutive_errors += 1;
+                emit(
+                    LogLevel::Warning,
+                    format!("[일시 오류] 재시도 ({consecutive_errors}/4)"),
+                );
+                if consecutive_errors >= 4 {
+                    emit(LogLevel::Error, "[중단] 연속 오류 한도 초과".to_string());
+                    break;
+                }
+                if sleep_cancelable(Duration::from_secs(3), &cancel).await {
+                    break;
+                }
+            }
+            Err(GeminiCallError::RateLimited(msg)) => {
+                consecutive_errors += 1;
+                emit(LogLevel::Warning, format!("[요청 제한] 6초 대기: {msg}"));
+                if consecutive_errors >= 5 || sleep_cancelable(Duration::from_secs(6), &cancel).await
+                {
+                    break;
+                }
+            }
+            Err(GeminiCallError::Cancelled) => {
+                emit(LogLevel::Warning, "[알림] 사용자 요청으로 중단됨".to_string());
+                break;
+            }
+            Err(GeminiCallError::DailyQuota(msg)) | Err(GeminiCallError::Fatal(msg)) => {
+                emit(LogLevel::Error, format!("[오류] 번역 중단: {msg}"));
+                break;
+            }
+        }
+    }
+
+    if !cancel.load(Ordering::Relaxed) {
+        while let Some(idx) = skip.first_pending() {
+            let it = &all_items[idx];
+            deferred_retry.push(DeferredRetryItem {
+                filename: it.filename.clone(),
+                sent_id: it.sent_id.clone(),
+                original: it.original.clone(),
+            });
+            skip.mark_done(idx);
+        }
+    }
+
+    if !cancel.load(Ordering::Relaxed) && !deferred_retry.is_empty() {
+        emit(
+            LogLevel::Info,
+            format!("\n[2단계] 미완료 {}문장 단독 복구 시도", deferred_retry.len()),
+        );
+        for item in &deferred_retry {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let (messages, ctx_cnt) =
+                build_translation_prompt(&cfg.user_note, &[], &[compress_repetition(&item.original)], false);
+            let mut parser = XmlLineStreamParser::new(ctx_cnt);
+            let mut parsed: Option<String> = None;
+            let res: Result<(), GeminiCallError> = match cfg.translation_provider {
+                TranslationProvider::Api => {
+                    if let Some((_, key, wait)) = openai_keys.reserve_next_key_at(Instant::now()) {
+                        if !wait.is_zero() && sleep_cancelable(wait, &cancel).await {
+                            break;
+                        }
+                        call_openai_compat_stream(
+                            &client,
+                            &cfg.openai.base_url,
+                            Some(&key),
+                            &cfg.openai.model,
+                            &messages,
+                            false,
+                            Some(0.2),
+                            2048,
+                            None,
+                            &cancel,
+                            |delta| {
+                                for ev in parser.feed_chunk(delta) {
+                                    if let StreamLineEvent::Translated { text, .. } = ev {
+                                        parsed = Some(text);
+                                    }
+                                }
+                                true
+                            },
+                            |_| {},
+                        )
+                        .await
+                        .map(|_| ())
+                    } else {
+                        Err(GeminiCallError::Fatal("API 키 없음".to_string()))
+                    }
+                }
+                TranslationProvider::Local => {
+                    let (url, model) = local_endpoint
+                        .as_ref()
+                        .map(|(u, m)| (u.as_str(), m.as_str()))
+                        .unwrap_or(("http://127.0.0.1:18080/v1", "local"));
+                    call_openai_compat_stream(
+                        &client,
+                        url,
+                        None,
+                        model,
+                        &messages,
+                        false,
+                        Some(0.2),
+                        2048,
+                        None,
+                        &cancel,
+                        |delta| {
+                            for ev in parser.feed_chunk(delta) {
+                                if let StreamLineEvent::Translated { text, .. } = ev {
+                                    parsed = Some(text);
+                                }
+                            }
+                            true
+                        },
+                        |_| {},
+                    )
+                    .await
+                    .map(|_| ())
+                }
+                TranslationProvider::Cli => {
+                    let tool = cfg.cli.tool;
+                    call_cli_stream(
+                        tool,
+                        cfg.cli.path_for(tool),
+                        cfg.cli.model_for(tool),
+                        &messages,
+                        cfg.cli.timeout_secs,
+                        &cancel,
+                        |delta| {
+                            for ev in parser.feed_chunk(delta) {
+                                if let StreamLineEvent::Translated { text, .. } = ev {
+                                    parsed = Some(text);
+                                }
+                            }
+                            true
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            if res.is_ok() && parsed.is_none() {
+                for ev in parser.finish() {
+                    if let StreamLineEvent::Translated { text, .. } = ev {
+                        parsed = Some(text);
+                    }
+                }
+            }
+            if let Some(raw) = parsed {
+                let cleaned = clean_ruby_and_parens(&raw).replace(['「', '」'], "\"");
+                if !is_obviously_untranslated(&item.original, &cleaned) {
+                    doc_lock.write().unwrap().update_sentence(
+                        &item.filename,
+                        &item.sent_id,
+                        cleaned.clone(),
+                        false,
+                    );
+                    let _ = tx.send(WorkerEvent::SentenceRealtime {
+                        filename: item.filename.clone(),
+                        sent_id: item.sent_id.clone(),
+                    });
+                    emit(LogLevel::Success, format!(" └─ [복구] {cleaned}"));
+                    continue;
+                }
+            }
+            if cfg.enable_manual_input {
+                deferred_manual.push(item.clone());
+                doc_lock
+                    .write()
+                    .unwrap()
+                    .mark_sentence_failed(&item.filename, &item.sent_id);
+            } else {
+                doc_lock.write().unwrap().update_sentence(
+                    &item.filename,
+                    &item.sent_id,
+                    item.original.clone(),
+                    false,
+                );
+            }
+        }
+        save_doc_checkpoint(&doc_lock, &source_path);
+    }
+
+    if !cancel.load(Ordering::Relaxed) && !deferred_manual.is_empty() {
+        let total_manual = deferred_manual.len();
+        emit(LogLevel::Info, "\n[3단계] 수동 번역 대기".to_string());
+        for (idx, req) in deferred_manual.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            {
+                let doc = doc_lock.read().unwrap();
+                if find_completed_sentence(&doc, &req.filename, &req.sent_id).is_some() {
+                    continue;
+                }
+            }
+            let _ = tx.send(WorkerEvent::RequestManualInput {
+                sent_id: req.sent_id.clone(),
+                filename: req.filename.clone(),
+                original: req.original.clone(),
+            });
+            repaint.request_repaint();
+
+            let resolved_text = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break None;
+                }
+                {
+                    let doc = doc_lock.read().unwrap();
+                    if let Some(edited) = find_completed_sentence(&doc, &req.filename, &req.sent_id)
+                    {
+                        break Some(edited);
+                    }
+                }
+                match tokio::time::timeout(Duration::from_millis(200), manual_rx.recv()).await {
+                    Ok(Some(ManualAction::Input { sent_id, text })) if sent_id == req.sent_id => {
+                        break Some(text);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break None,
+                    Err(_) => {}
+                }
+            };
+            if let Some(final_text) = resolved_text {
+                doc_lock.write().unwrap().update_sentence(
+                    &req.filename,
+                    &req.sent_id,
+                    final_text,
+                    true,
+                );
+                save_doc_checkpoint(&doc_lock, &source_path);
+                let _ = tx.send(WorkerEvent::SentenceRealtime {
+                    filename: req.filename.clone(),
+                    sent_id: req.sent_id.clone(),
+                });
+                let pct = 0.80 + (((idx + 1) as f32 / total_manual as f32) * 0.15);
+                let _ = tx.send(WorkerEvent::TranslationProgress(pct));
+                repaint.request_repaint();
+            }
+        }
+    }
+
+    emit(LogLevel::Info, "\n[4단계] EPUB 생성 중".to_string());
+    let was_cancelled = cancel.load(Ordering::Relaxed);
+    let save_mode = BilingualSaveMode::ApplyConfig(cfg.bilingual.clone());
+    let doc_snapshot = doc_lock.read().unwrap().clone();
+    match save_epub(&doc_snapshot, &output_path, &save_mode, &[]) {
+        Ok(()) => {
+            let _ = tx.send(WorkerEvent::TranslationProgress(1.0));
+            if !was_cancelled {
+                delete_checkpoint(&source_path);
+                emit(
+                    LogLevel::Success,
+                    format!("완료: {}", output_path.display()),
+                );
+            } else {
+                emit(LogLevel::Warning, "중단됨 (현재 결과 저장 완료)".to_string());
+            }
+            let _ = tx.send(WorkerEvent::TranslationFinished {
+                output_path: Some(output_path),
+                cancelled: was_cancelled,
+                error: None,
+            });
+        }
+        Err(e) => {
+            emit(LogLevel::Error, format!("EPUB 저장 오류: {e}"));
             let _ = tx.send(WorkerEvent::TranslationFinished {
                 output_path: None,
                 cancelled: was_cancelled,

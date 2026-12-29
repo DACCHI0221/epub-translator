@@ -6,44 +6,44 @@ use egui::{
 };
 use std::path::PathBuf;
 
-// Warm Charcoal Bookish Ramp (unslop Dark Warm + toss-tech-design-v2 contrast rules)
-pub const BG_CHROME: Color32 = Color32::from_rgb(0x12, 0x11, 0x0F);
-pub const BG_BASE: Color32 = Color32::from_rgb(0x16, 0x15, 0x13);
-pub const BG_CARD: Color32 = Color32::from_rgb(0x1C, 0x1A, 0x18);
-pub const BG_RAISED: Color32 = Color32::from_rgb(0x26, 0x24, 0x21);
-pub const BG_HOVER: Color32 = Color32::from_rgb(0x2E, 0x2B, 0x27);
-pub const BG_INPUT: Color32 = Color32::from_rgb(0x11, 0x10, 0x0E);
-pub const BG_DISABLED: Color32 = Color32::from_rgb(0x19, 0x18, 0x16);
+// Pure OLED Dark Monochrome Ramp (unslop + toss-tech-design-v2 high-contrast dark)
+pub const BG_CHROME: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+pub const BG_BASE: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+pub const BG_CARD: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0A);
+pub const BG_RAISED: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
+pub const BG_HOVER: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1D);
+pub const BG_INPUT: Color32 = Color32::from_rgb(0x08, 0x08, 0x08);
+pub const BG_DISABLED: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0A);
 
-// Warm hairlines
-pub const HAIRLINE_SOLID: Color32 = Color32::from_rgb(0x2B, 0x28, 0x24);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x3D, 0x39, 0x33);
+// Neutral hairlines
+pub const HAIRLINE_SOLID: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
 
 // Three text roles + disabled
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEF, 0xE9, 0xDE);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xAA, 0xA3, 0x98);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x7E, 0x78, 0x6F);
-pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x5E, 0x59, 0x52);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9E, 0x9E, 0x9E);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
+pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
 
-// Off-white Primary CTA on Dark + Single Warm Amber Accent
-pub const BTN_PRIMARY_BG: Color32 = Color32::from_rgb(0xEF, 0xE9, 0xDE);
-pub const BTN_PRIMARY_HOVER: Color32 = Color32::from_rgb(0xFF, 0xFC, 0xF7);
-pub const BTN_PRIMARY_FG: Color32 = Color32::from_rgb(0x16, 0x15, 0x13);
+// Pure White Primary CTA & Accent on OLED Black
+pub const BTN_PRIMARY_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const BTN_PRIMARY_HOVER: Color32 = Color32::from_rgb(0xE5, 0xE5, 0xE5);
+pub const BTN_PRIMARY_FG: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
 
-pub const ACCENT: Color32 = Color32::from_rgb(0xD4, 0x9B, 0x54);
-pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(0xE6, 0xB5, 0x74);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0x28, 0x21, 0x18);
+pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
 
 // Toned semantic colors
-pub const SUCCESS: Color32 = Color32::from_rgb(0x52, 0xB7, 0x88);
-pub const WARNING: Color32 = Color32::from_rgb(0xD9, 0x9B, 0x43);
-pub const ERROR: Color32 = Color32::from_rgb(0xDC, 0x5C, 0x5C);
-pub const ERROR_TINT: Color32 = Color32::from_rgb(0x2C, 0x19, 0x19);
+pub const SUCCESS: Color32 = Color32::from_rgb(0x4C, 0xC3, 0x8A);
+pub const WARNING: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3B);
+pub const ERROR: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
+pub const ERROR_TINT: Color32 = Color32::from_rgb(0x1E, 0x0D, 0x0E);
 
-// Unified Geometry & Radius Tokens (unslop 4-tier hierarchy)
-pub const RADIUS_CARD: u8 = 12;
-pub const RADIUS_CONTROL: u8 = 8;
-pub const RADIUS_PILL: u8 = 6;
+// Unified 4px Geometry
+pub const RADIUS_CARD: u8 = 4;
+pub const RADIUS_CONTROL: u8 = 4;
+pub const RADIUS_PILL: u8 = 4;
 pub const RADIUS_KEYCAP: u8 = 4;
 pub const CONTROL_HEIGHT: f32 = 32.0;
 pub const ICON_BTN_SIZE: f32 = 32.0;
@@ -86,7 +86,7 @@ pub enum IconKind {
     Plus,
 }
 
-const SVG_BOOK_MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v14" stroke="#D49B54"/><path d="M3 5a2 2 0 0 1 2-2h5a3 3 0 0 1 2 1v16a3 3 0 0 0-2-1H5a2 2 0 0 1-2-2V5Z" stroke="#EFE9DE"/><path d="M21 5a2 2 0 0 0-2-2h-5a3 3 0 0 0-2 1v16a3 3 0 0 1 2-1h5a2 2 0 0 0 2-2V5Z" stroke="#EFE9DE"/></svg>"##;
+const SVG_BOOK_MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v14" stroke="#9E9E9E"/><path d="M3 5a2 2 0 0 1 2-2h5a3 3 0 0 1 2 1v16a3 3 0 0 0-2-1H5a2 2 0 0 1-2-2V5Z" stroke="#FFFFFF"/><path d="M21 5a2 2 0 0 0-2-2h-5a3 3 0 0 0-2 1v16a3 3 0 0 1 2-1h5a2 2 0 0 0 2-2V5Z" stroke="#FFFFFF"/></svg>"##;
 
 const SVG_TERMINAL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>"##;
 
@@ -420,24 +420,22 @@ pub fn singleline_input_password(
     inner_resp.expect("singleline_input rendered")
 }
 
-pub fn section_surface(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
-        .corner_radius(CornerRadius::same(RADIUS_CARD))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if !title.is_empty() {
-                ui.label(
-                    RichText::new(title)
-                        .font(font_medium(13.5))
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(8.0);
-            }
-            add_contents(ui);
-        });
+pub fn section_header(ui: &mut Ui, title: &str) {
+    if !title.is_empty() {
+        ui.label(
+            RichText::new(title)
+                .font(font_medium(13.5))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(8.0);
+    }
+}
+
+pub fn hairline_divider(ui: &mut Ui) {
+    let w = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+    ui.painter()
+        .line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0_f32, HAIRLINE_SOLID));
 }
 
 pub fn column_pair_widths(total_w: f32, gap: f32, left_ratio: f32) -> (f32, f32) {
@@ -445,45 +443,6 @@ pub fn column_pair_widths(total_w: f32, gap: f32, left_ratio: f32) -> (f32, f32)
     let left_w = (usable_w * left_ratio).floor().max(120.0);
     let right_w = (usable_w - left_w).max(120.0);
     (left_w, right_w)
-}
-
-pub fn begin_equal_height_row(ui: &Ui, id_salt: &str) -> (f32, f32) {
-    let mem_id = Id::new(("eq_col2_h", id_salt));
-    let prev_h = ui.ctx().data(|d| d.get_temp::<f32>(mem_id)).unwrap_or(0.0);
-    (prev_h, 0.0)
-}
-
-pub fn equal_height_card(
-    ui: &mut Ui,
-    prev_h: f32,
-    max_nat_h: &mut f32,
-    add_contents: impl FnOnce(&mut Ui),
-) {
-    Frame::new()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
-        .corner_radius(CornerRadius::same(RADIUS_CARD))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if prev_h > 0.0 {
-                ui.set_min_height(prev_h);
-            }
-            let inner = ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
-                add_contents(ui);
-            });
-            let nat_h = inner.response.rect.height();
-            *max_nat_h = (*max_nat_h).max(nat_h);
-        });
-}
-
-pub fn end_equal_height_row(ui: &Ui, id_salt: &str, prev_h: f32, target_h: f32) {
-    if (target_h - prev_h).abs() > 0.5 {
-        let mem_id = Id::new(("eq_col2_h", id_salt));
-        ui.ctx().data_mut(|d| d.insert_temp(mem_id, target_h));
-        ui.ctx().request_repaint();
-    }
 }
 
 pub fn action_button_icon(
@@ -714,7 +673,7 @@ pub fn status_dot_label(ui: &mut Ui, text: &str, dot_color: Color32, text_color:
     });
 }
 
-pub fn segmented_control(
+pub fn underline_tabs(
     ui: &mut Ui,
     id_salt: &str,
     enabled: bool,
@@ -724,49 +683,59 @@ pub fn segmented_control(
     if options.is_empty() {
         return None;
     }
-    let count = options.len();
-    let total_w = ui.available_width();
-    let height = CONTROL_HEIGHT;
-    let (rail_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
+    let total_w = ui.available_width().max(1.0);
+    let height = 32.0_f32;
+    let gap = 20.0_f32;
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
 
-    ui.painter().rect(
-        rail_rect,
-        CornerRadius::same(RADIUS_CONTROL),
-        BG_INPUT,
+    // Bottom 1px hairline across entire tab bar
+    ui.painter().line_segment(
+        [
+            Pos2::new(bar_rect.left(), bar_rect.bottom() - 0.5),
+            Pos2::new(bar_rect.right(), bar_rect.bottom() - 0.5),
+        ],
         Stroke::new(1.0_f32, HAIRLINE_SOLID),
-        StrokeKind::Inside,
     );
 
-    let inner = rail_rect.shrink(3.0);
-    let seg_w = inner.width() / (count as f32);
+    let mut widths = Vec::with_capacity(options.len());
+    let mut xs = Vec::with_capacity(options.len());
+    let mut cur_x = bar_rect.left();
+    for (idx, opt) in options.iter().enumerate() {
+        let font_id = if idx == selected_idx {
+            font_medium(13.0)
+        } else {
+            FontId::proportional(13.0)
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap((*opt).to_string(), font_id, TEXT_PRIMARY);
+        let w = galley.size().x.max(24.0);
+        xs.push(cur_x);
+        widths.push(w);
+        cur_x += w + gap;
+    }
 
-    let anim_idx = ui.ctx().animate_value_with_time(
-        Id::new(("w_seg_slide", id_salt)),
-        selected_idx as f32,
-        0.15,
+    let sel_clamped = selected_idx.min(options.len() - 1);
+    let anim_x = ui.ctx().animate_value_with_time(
+        Id::new(("utab_x", id_salt)),
+        xs[sel_clamped],
+        0.14,
     );
-
-    let pill_rect = Rect::from_min_size(
-        Pos2::new(inner.left() + anim_idx * seg_w, inner.top()),
-        Vec2::new(seg_w, inner.height()),
-    );
-    ui.painter().rect(
-        pill_rect,
-        CornerRadius::same(RADIUS_PILL),
-        if enabled { BG_RAISED } else { BG_DISABLED },
-        Stroke::new(1.0_f32, BORDER_STRONG),
-        StrokeKind::Inside,
+    let anim_w = ui.ctx().animate_value_with_time(
+        Id::new(("utab_w", id_salt)),
+        widths[sel_clamped],
+        0.14,
     );
 
     let mut clicked = None;
     for (idx, opt) in options.iter().enumerate() {
-        let seg_rect = Rect::from_min_size(
-            Pos2::new(inner.left() + (idx as f32) * seg_w, inner.top()),
-            Vec2::new(seg_w, inner.height()),
+        let rect = Rect::from_min_size(
+            Pos2::new(xs[idx], bar_rect.top()),
+            Vec2::new(widths[idx], height),
         );
         let resp = ui.interact(
-            seg_rect,
-            Id::new(("w_seg_opt", id_salt, idx)),
+            rect,
+            Id::new(("utab_opt", id_salt, idx)),
             if enabled { Sense::click() } else { Sense::hover() },
         );
         if enabled && resp.hovered() {
@@ -775,22 +744,49 @@ pub fn segmented_control(
         if resp.clicked() && enabled {
             clicked = Some(idx);
         }
-        let text_color = if !enabled {
+        let color = if !enabled {
             TEXT_DISABLED
-        } else if idx == selected_idx || resp.hovered() {
+        } else if idx == selected_idx {
+            TEXT_PRIMARY
+        } else if resp.hovered() {
             TEXT_PRIMARY
         } else {
             TEXT_SECONDARY
         };
+        let font_id = if idx == selected_idx {
+            font_medium(13.0)
+        } else {
+            FontId::proportional(13.0)
+        };
         ui.painter().text(
-            seg_rect.center(),
-            Align2::CENTER_CENTER,
+            Pos2::new(rect.left(), rect.center().y - 1.0),
+            Align2::LEFT_CENTER,
             *opt,
-            FontId::proportional(12.5),
-            text_color,
+            font_id,
+            color,
         );
     }
+
+    let line_color = if enabled { ACCENT } else { BORDER_STRONG };
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(anim_x, bar_rect.bottom() - 2.0),
+            Vec2::new(anim_w, 2.0),
+        ),
+        CornerRadius::ZERO,
+        line_color,
+    );
     clicked
+}
+
+pub fn segmented_control(
+    ui: &mut Ui,
+    id_salt: &str,
+    enabled: bool,
+    selected_idx: usize,
+    options: &[&str],
+) -> Option<usize> {
+    underline_tabs(ui, id_salt, enabled, selected_idx, options)
 }
 
 pub fn icon_segmented_control(
@@ -804,44 +800,29 @@ pub fn icon_segmented_control(
     }
     let count = options.len();
     let seg_item_w = 32.0_f32;
-    let total_w = seg_item_w * (count as f32) + 6.0;
+    let total_w = seg_item_w * (count as f32);
     let height = CONTROL_HEIGHT;
     let (rail_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
 
-    ui.painter().rect(
-        rail_rect,
-        CornerRadius::same(RADIUS_CONTROL),
-        BG_INPUT,
+    ui.painter().line_segment(
+        [
+            Pos2::new(rail_rect.left(), rail_rect.bottom() - 0.5),
+            Pos2::new(rail_rect.right(), rail_rect.bottom() - 0.5),
+        ],
         Stroke::new(1.0_f32, HAIRLINE_SOLID),
-        StrokeKind::Inside,
     );
-
-    let inner = rail_rect.shrink(3.0);
-    let seg_w = inner.width() / (count as f32);
 
     let anim_idx = ui.ctx().animate_value_with_time(
         Id::new(("w_iseg_slide", id_salt)),
         selected_idx as f32,
-        0.15,
-    );
-
-    let pill_rect = Rect::from_min_size(
-        Pos2::new(inner.left() + anim_idx * seg_w, inner.top()),
-        Vec2::new(seg_w, inner.height()),
-    );
-    ui.painter().rect(
-        pill_rect,
-        CornerRadius::same(RADIUS_PILL),
-        BG_RAISED,
-        Stroke::new(1.0_f32, BORDER_STRONG),
-        StrokeKind::Inside,
+        0.14,
     );
 
     let mut clicked = None;
     for (idx, (kind, tooltip)) in options.iter().enumerate() {
         let seg_rect = Rect::from_min_size(
-            Pos2::new(inner.left() + (idx as f32) * seg_w, inner.top()),
-            Vec2::new(seg_w, inner.height()),
+            Pos2::new(rail_rect.left() + (idx as f32) * seg_item_w, rail_rect.top()),
+            Vec2::new(seg_item_w, rail_rect.height()),
         );
         let resp = ui.interact(seg_rect, Id::new(("w_iseg_opt", id_salt, idx)), Sense::click());
         if resp.hovered() {
@@ -858,6 +839,16 @@ pub fn icon_segmented_control(
         };
         paint_svg_in_rect(ui, seg_rect, *kind, 15.0, fg);
     }
+
+    let line_x = rail_rect.left() + anim_idx * seg_item_w + 4.0;
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(line_x, rail_rect.bottom() - 2.0),
+            Vec2::new(seg_item_w - 8.0, 2.0),
+        ),
+        CornerRadius::ZERO,
+        ACCENT,
+    );
     clicked
 }
 
@@ -891,10 +882,14 @@ pub fn toggle_switch(
             0.14,
         );
 
-        let track_off = if enabled { BG_RAISED } else { BG_DISABLED };
-        let track_on = if enabled { ACCENT } else { ACCENT_SOFT };
+        let track_off = if enabled {
+            Color32::from_rgb(0x1F, 0x1F, 0x1F)
+        } else {
+            BG_DISABLED
+        };
+        let track_on = if enabled { ACCENT } else { BORDER_STRONG };
         let track_fill = lerp_color(track_off, track_on, anim_t);
-        let track_stroke = if *value { ACCENT } else { BORDER_STRONG };
+        let track_stroke = if *value { track_on } else { BORDER_STRONG };
 
         ui.painter().rect(
             rect,
@@ -905,9 +900,15 @@ pub fn toggle_switch(
         );
 
         let knob_x = rect.left() + 9.0 + anim_t * (rect.width() - 18.0);
-        let knob_color = if enabled { TEXT_PRIMARY } else { TEXT_DISABLED };
+        let knob_off = if enabled {
+            Color32::from_rgb(0x88, 0x88, 0x88)
+        } else {
+            TEXT_DISABLED
+        };
+        let knob_on = if enabled { BG_BASE } else { TEXT_MUTED };
+        let knob_color = lerp_color(knob_off, knob_on, anim_t);
         ui.painter()
-            .circle_filled(Pos2::new(knob_x, rect.center().y), 6.5, knob_color);
+            .circle_filled(Pos2::new(knob_x, rect.center().y), 6.0, knob_color);
 
         if !label.is_empty() {
             let lbl_resp = ui.add(
@@ -955,17 +956,17 @@ pub fn progress_track(
     ui.add_space(4.0);
 
     let track_w = ui.available_width();
-    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 4.0), Sense::hover());
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 3.0), Sense::hover());
 
     ui.painter()
-        .rect_filled(track_rect, CornerRadius::same(2), BG_RAISED);
+        .rect_filled(track_rect, CornerRadius::ZERO, ACCENT_SOFT);
 
     if anim_p > 0.002 {
-        let fill_w = (track_rect.width() * anim_p).max(4.0).min(track_rect.width());
+        let fill_w = (track_rect.width() * anim_p).max(2.0).min(track_rect.width());
         let fill_rect = Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_rect.height()));
         let fill_color = if clamped >= 0.999 { SUCCESS } else { ACCENT };
         ui.painter()
-            .rect_filled(fill_rect, CornerRadius::same(2), fill_color);
+            .rect_filled(fill_rect, CornerRadius::ZERO, fill_color);
     }
 }
 
@@ -994,12 +995,12 @@ pub fn nav_item(
         .animate_bool_with_time(Id::new(("w_nav_s", id_salt)), selected, 0.14);
 
     if ui.is_rect_visible(rect) {
-        let bg = if sel_t > 0.01 {
-            lerp_color(Color32::TRANSPARENT, BG_RAISED, sel_t)
+        let bg = if selected {
+            Color32::TRANSPARENT
         } else {
-            lerp_color(Color32::TRANSPARENT, BG_CARD, hover_t)
+            lerp_color(Color32::TRANSPARENT, Color32::from_rgb(0x11, 0x11, 0x11), hover_t)
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(RADIUS_PILL), bg);
+        ui.painter().rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), bg);
 
         let fg = if !enabled {
             TEXT_DISABLED
@@ -1012,7 +1013,7 @@ pub fn nav_item(
             FontId::proportional(13.5)
         };
         ui.painter().text(
-            Pos2::new(rect.left() + 16.0, rect.center().y),
+            Pos2::new(rect.left() + 14.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             font,
@@ -1021,7 +1022,7 @@ pub fn nav_item(
 
         if show_dot {
             ui.painter()
-                .circle_filled(Pos2::new(rect.right() - 12.0, rect.center().y), 3.0, ACCENT);
+                .circle_filled(Pos2::new(rect.right() - 10.0, rect.center().y), 2.5, ACCENT);
         }
     }
 
@@ -1047,23 +1048,16 @@ pub fn render_markdown_changelog(ui: &mut Ui, markdown: &str) {
             first_section = false;
             ui.horizontal(|ui| {
                 if let Some((ver, rest)) = heading.split_once(' ') {
-                    Frame::new()
-                        .fill(BG_RAISED)
-                        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
-                        .corner_radius(CornerRadius::same(RADIUS_PILL))
-                        .inner_margin(Margin::symmetric(7, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(ver)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(ACCENT_LIGHT),
-                            );
-                        });
+                    ui.label(
+                        RichText::new(ver)
+                            .monospace()
+                            .size(13.0)
+                            .color(TEXT_PRIMARY),
+                    );
                     ui.label(
                         RichText::new(rest.trim_matches(|c| c == '(' || c == ')'))
-                            .font(font_medium(13.5))
-                            .color(TEXT_PRIMARY),
+                            .font(font_medium(13.0))
+                            .color(TEXT_SECONDARY),
                     );
                 } else {
                     ui.label(

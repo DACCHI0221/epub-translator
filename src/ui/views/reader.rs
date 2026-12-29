@@ -1013,7 +1013,7 @@ fn render_image_lightbox(
         let color_img = bytes_opt
             .as_deref()
             .map(decode_image_or_placeholder)
-            .unwrap_or_else(|| ColorImage::new([64, 64], Color32::from_rgb(38, 36, 33)));
+            .unwrap_or_else(|| ColorImage::new([64, 64], Color32::from_rgb(20, 20, 20)));
         let tex = ctx.load_texture(lb.cache_key.clone(), color_img, TextureOptions::LINEAR);
         state.image_textures.insert(lb.cache_key.clone(), tex);
     }
@@ -1038,7 +1038,7 @@ fn render_image_lightbox(
             ui.painter().rect_filled(
                 screen,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(10, 10, 9, 234),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 242),
             );
 
             // Mouse wheel zoom
@@ -1885,7 +1885,7 @@ fn render_flat_item_column(
                 let color_img = bytes_opt
                     .as_deref()
                     .map(decode_image_or_placeholder)
-                    .unwrap_or_else(|| ColorImage::new([64, 64], Color32::from_rgb(38, 36, 33)));
+                    .unwrap_or_else(|| ColorImage::new([64, 64], Color32::from_rgb(20, 20, 20)));
                 let tex =
                     ui.ctx()
                         .load_texture(cache_key.clone(), color_img, TextureOptions::LINEAR);
@@ -2407,7 +2407,7 @@ fn build_paragraph_job_with_ranges(
     };
     let pending_fmt = TextFormat {
         font_id: font_jp(font_size * 0.94),
-        color: Color32::from_rgb(0x6D, 0x67, 0x5E),
+        color: Color32::from_rgb(0x66, 0x66, 0x66),
         line_height,
         ..Default::default()
     };
@@ -2487,7 +2487,7 @@ fn decode_image_or_placeholder(bytes: &[u8]) -> ColorImage {
         let size = [rgba.width() as usize, rgba.height() as usize];
         ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
     } else {
-        ColorImage::new([64, 64], Color32::from_rgb(38, 36, 33))
+        ColorImage::new([64, 64], Color32::from_rgb(20, 20, 20))
     }
 }
 

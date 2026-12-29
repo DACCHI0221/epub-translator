@@ -848,7 +848,7 @@ fn render_row_item(
                 let color_img = bytes_opt
                     .as_deref()
                     .map(decode_image_or_placeholder)
-                    .unwrap_or_else(|| ColorImage::new([64, 64], Color32::from_rgb(38, 36, 33)));
+                    .unwrap_or_else(|| ColorImage::new([64, 64], Color32::from_rgb(20, 20, 20)));
                 let tex = ctx.load_texture(cache_key.clone(), color_img, TextureOptions::LINEAR);
                 state.image_textures.insert(cache_key.clone(), tex);
             }
@@ -1175,6 +1175,6 @@ fn decode_image_or_placeholder(bytes: &[u8]) -> ColorImage {
         let size = [rgba.width() as usize, rgba.height() as usize];
         ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
     } else {
-        ColorImage::new([64, 64], Color32::from_rgb(38, 36, 33))
+        ColorImage::new([64, 64], Color32::from_rgb(20, 20, 20))
     }
 }

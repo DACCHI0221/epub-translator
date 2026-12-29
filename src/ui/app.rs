@@ -1,13 +1,21 @@
-﻿use crate::ai::gemini::{build_http_client, verify_api_key};
+﻿use crate::ai::cli_runner::{detect_cli_binary, verify_cli_tool};
+use crate::ai::gemini::{build_http_client, verify_api_key};
+use crate::ai::hardware::{detect_hardware, lookup_artifact, recommend_local_model, HardwareInfo};
+use crate::ai::local_llm::{
+    download_runtime_and_model, find_artifact_local_path, resolve_active_model_path,
+    resolve_models_dir, scan_gguf_files, LocalServerManager,
+};
 use crate::ai::noun_extractor::run_noun_extraction;
+use crate::ai::openai_compat::verify_openai_compatible;
 use crate::ai::translator::{
     derive_edited_path, run_translation_pipeline, save_doc_checkpoint, ManualAction,
 };
 use crate::config::{load_config, resolve_portable_root, save_config};
 use crate::epub::{load_epub, save_epub};
 use crate::models::{
-    default_model_profiles, AppConfig, BilingualConfig, BilingualSaveMode, EpubDocument, LogEntry,
-    LogLevel, ModelProfile, ReleaseInfo, WorkerEvent, APP_VERSION,
+    default_model_profiles, ApiProvider, AppConfig, BilingualConfig, BilingualSaveMode, CliTool,
+    EpubDocument, LocalServerStatus, LogEntry, LogLevel, ModelProfile,
+    ReleaseInfo, ScannedGgufModel, TranslationProvider, WorkerEvent, APP_VERSION,
 };
 use crate::session::{delete_checkpoint, load_checkpoint, SessionCheckpoint};
 use crate::ui::direct_edit::{show_direct_edit_viewport, DirectEditSource, DirectEditState};
@@ -22,7 +30,9 @@ use crate::ui::views::changelog::{render_changelog_view, ChangelogAction, Change
 use crate::ui::views::edit::{render_edit_view, EditAction, EditOutputChoice, EditViewState};
 use crate::ui::views::guide::render_guide_view;
 use crate::ui::views::reader::{render_reader_view, ReaderAction, ReaderState};
-use crate::ui::views::settings::{render_settings_view, SettingsAction, SettingsViewState};
+use crate::ui::views::settings::{
+    render_settings_view, LocalDownloadState, SettingsAction, SettingsTab, SettingsViewState,
+};
 use crate::ui::views::translate::{
     render_translate_view, TranslateAction, TranslateViewState,
 };
@@ -60,6 +70,7 @@ pub struct EpubTranslatorApp {
     rx: UnboundedReceiver<WorkerEvent>,
 
     config: AppConfig,
+    settings_tab: SettingsTab,
     selected_model_idx: usize,
     dragging_model_idx: Option<usize>,
     new_custom_model_input: String,
@@ -68,6 +79,21 @@ pub struct EpubTranslatorApp {
     show_api_keys: bool,
     is_syncing_models: bool,
     models_sync_status: Option<Result<String, String>>,
+    new_openai_key_input: String,
+    show_openai_keys: bool,
+    is_testing_openai: bool,
+    hardware_info: HardwareInfo,
+    scanned_gguf_files: Vec<ScannedGgufModel>,
+    local_server: LocalServerManager,
+    local_server_status: LocalServerStatus,
+    local_download: Option<LocalDownloadState>,
+    local_download_cancel: Option<Arc<AtomicBool>>,
+    local_load_cancel: Option<Arc<AtomicBool>>,
+    local_last_message: Option<Result<String, String>>,
+    is_checking_external: bool,
+    external_server_status: Option<Result<String, String>>,
+    is_checking_cli: bool,
+    cli_check_status: Option<(CliTool, Result<String, String>)>,
     active_tab: MainView,
     tab_changed_at: Option<Instant>,
     log_open_on_translate: bool,
@@ -143,7 +169,17 @@ impl EpubTranslatorApp {
             .expect("tokio runtime");
         let (tx, rx) = unbounded_channel();
 
-        let config = load_config();
+        let mut config = load_config();
+        let hardware_info = detect_hardware();
+        if !config.local.auto_recommended_applied {
+            let rec = recommend_local_model(&hardware_info);
+            config.local.model_family = rec.family;
+            config.local.quant = rec.quant;
+            config.local.auto_recommended_applied = true;
+            let _ = save_config(&config);
+        }
+        let scanned_gguf_files = scan_gguf_files(&resolve_models_dir(&config.local));
+        let local_server = LocalServerManager::new();
         let edit_bilingual_cfg = config.bilingual.clone();
         let log_open_on_translate = config.show_log_panel;
         let mut reader_state = ReaderState::default();
@@ -165,6 +201,7 @@ impl EpubTranslatorApp {
             tx,
             rx,
             config,
+            settings_tab: SettingsTab::General,
             selected_model_idx: 0,
             dragging_model_idx: None,
             new_custom_model_input: String::new(),
@@ -173,6 +210,21 @@ impl EpubTranslatorApp {
             show_api_keys: false,
             is_syncing_models: false,
             models_sync_status: None,
+            new_openai_key_input: String::new(),
+            show_openai_keys: false,
+            is_testing_openai: false,
+            hardware_info,
+            scanned_gguf_files,
+            local_server,
+            local_server_status: LocalServerStatus::Stopped,
+            local_download: None,
+            local_download_cancel: None,
+            local_load_cancel: None,
+            local_last_message: None,
+            is_checking_external: false,
+            external_server_status: None,
+            is_checking_cli: false,
+            cli_check_status: None,
             active_tab: MainView::Translate,
             tab_changed_at: None,
             log_open_on_translate,
@@ -303,6 +355,254 @@ impl EpubTranslatorApp {
                 .api_keys
                 .iter()
                 .all(|k| *self.config.verified_keys.get(k).unwrap_or(&false))
+    }
+
+    fn is_active_backend_ready(&self) -> (bool, String) {
+        match self.config.translation_provider {
+            TranslationProvider::Api => match self.config.api_provider {
+                ApiProvider::Gemini => {
+                    if self.all_keys_verified() {
+                        (true, String::new())
+                    } else {
+                        (false, "설정에서 Gemini API 키 확인 필요".to_string())
+                    }
+                }
+                ApiProvider::ChatGpt => {
+                    let ok = !self.config.openai.api_keys.is_empty()
+                        && self
+                            .config
+                            .openai
+                            .api_keys
+                            .iter()
+                            .all(|k| *self.config.openai.verified_keys.get(k).unwrap_or(&false));
+                    if ok {
+                        (true, String::new())
+                    } else {
+                        (false, "설정에서 OpenAI API 키 확인 필요".to_string())
+                    }
+                }
+            },
+            TranslationProvider::Local => {
+                if self.config.local.use_external_server {
+                    let ok = !self.config.local.external_server_url.trim().is_empty()
+                        && !self.config.local.external_model_name.trim().is_empty();
+                    if ok {
+                        (true, String::new())
+                    } else {
+                        (false, "설정에서 외부 서버 URL·모델명 입력 필요".to_string())
+                    }
+                } else if resolve_active_model_path(&self.config.local, &self.scanned_gguf_files)
+                    .is_some()
+                {
+                    (true, String::new())
+                } else {
+                    (false, "설정에서 로컬 모델 다운로드 필요".to_string())
+                }
+            }
+            TranslationProvider::Cli => {
+                let tool = self.config.cli.tool;
+                if detect_cli_binary(tool, self.config.cli.path_for(tool)).is_some() {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!("{} CLI 설치 확인 필요", tool.label()),
+                    )
+                }
+            }
+        }
+    }
+
+    fn rescan_local_models(&mut self) {
+        let dir = resolve_models_dir(&self.config.local);
+        self.scanned_gguf_files = scan_gguf_files(&dir);
+    }
+
+    fn start_openai_verification(&mut self, ctx: &egui::Context) {
+        self.persist_config();
+        let keys = self.config.openai.api_keys.clone();
+        if keys.is_empty() {
+            self.notice_modal = Some(("안내".to_string(), "OpenAI API 키를 입력하세요.".to_string()));
+            return;
+        }
+        let base_url = self.config.openai.base_url.clone();
+        self.is_testing_openai = true;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let mut results = HashMap::new();
+            match build_http_client() {
+                Ok(client) => {
+                    for (i, key) in keys.iter().enumerate() {
+                        match verify_openai_compatible(&client, &base_url, Some(key)).await {
+                            Ok(detail) => {
+                                let _ = tx.send(WorkerEvent::Log {
+                                    level: LogLevel::Success,
+                                    text: format!("OpenAI Key {}: {detail}", i + 1),
+                                });
+                                results.insert(key.clone(), true);
+                            }
+                            Err(e) => {
+                                let _ = tx.send(WorkerEvent::Log {
+                                    level: LogLevel::Error,
+                                    text: format!("OpenAI Key {} 오류: {e}", i + 1),
+                                });
+                                results.insert(key.clone(), false);
+                            }
+                        }
+                        repaint.request_repaint();
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::Log {
+                        level: LogLevel::Error,
+                        text: format!("HTTP 클라이언트 오류: {e}"),
+                    });
+                }
+            }
+            let _ = tx.send(WorkerEvent::OpenAiTestFinished(results));
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_cli_check(&mut self, ctx: &egui::Context, tool: CliTool) {
+        self.persist_config();
+        self.is_checking_cli = true;
+        let custom_path = self.config.cli.path_for(tool).to_string();
+        let model = self.config.cli.model_for(tool).to_string();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            match verify_cli_tool(tool, &custom_path, &model).await {
+                Ok(detail) => {
+                    let _ = tx.send(WorkerEvent::CliCheckFinished {
+                        tool,
+                        ok: true,
+                        detail,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerEvent::CliCheckFinished {
+                        tool,
+                        ok: false,
+                        detail: err,
+                    });
+                }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_external_server_check(&mut self, ctx: &egui::Context) {
+        self.persist_config();
+        self.is_checking_external = true;
+        self.external_server_status = None;
+        let url = self.config.local.external_server_url.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let res = match build_http_client() {
+                Ok(client) => verify_openai_compatible(&client, &url, None).await,
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(detail) => {
+                    let _ = tx.send(WorkerEvent::ExternalServerCheckFinished { ok: true, detail });
+                }
+                Err(detail) => {
+                    let _ = tx.send(WorkerEvent::ExternalServerCheckFinished { ok: false, detail });
+                }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_local_download(&mut self, ctx: &egui::Context) {
+        if self.local_download.is_some() {
+            return;
+        }
+        let Some(artifact) = lookup_artifact(self.config.local.model_family, self.config.local.quant)
+        else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.local_download_cancel = Some(cancel.clone());
+        self.local_last_message = None;
+        self.local_download = Some(LocalDownloadState {
+            target_label: artifact.full_label(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0.0,
+            eta_secs: None,
+        });
+        let local_cfg = self.config.local.clone();
+        let art = *artifact;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            download_runtime_and_model(local_cfg, art, cancel, tx, repaint).await;
+        });
+    }
+
+    fn start_local_load(&mut self, ctx: &egui::Context) {
+        self.rescan_local_models();
+        let Some((path, label, is_moe, size_gb)) =
+            resolve_active_model_path(&self.config.local, &self.scanned_gguf_files)
+        else {
+            self.local_last_message = Some(Err("선택된 모델 파일이 없습니다.".to_string()));
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.local_load_cancel = Some(cancel.clone());
+        self.local_last_message = None;
+        let manager = self.local_server.clone();
+        let local_cfg = self.config.local.clone();
+        let hw = self.hardware_info.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let _ = manager
+                .load_model(&local_cfg, &hw, path, label, is_moe, size_gb, cancel, tx, repaint)
+                .await;
+        });
+    }
+
+    fn start_local_unload(&mut self, ctx: &egui::Context) {
+        if let Some(c) = self.local_load_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        let manager = self.local_server.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            manager.unload_model(&tx, &repaint).await;
+        });
+    }
+
+    fn delete_selected_local_model(&mut self) {
+        let Some(art) = lookup_artifact(self.config.local.model_family, self.config.local.quant)
+        else {
+            return;
+        };
+        let Some(path) = find_artifact_local_path(&self.config.local, art, &self.scanned_gguf_files)
+        else {
+            return;
+        };
+        if let LocalServerStatus::Loaded { model_path, .. } = &self.local_server_status {
+            if model_path == &path {
+                self.local_last_message = Some(Err("로드 중인 모델은 먼저 언로드하세요.".to_string()));
+                return;
+            }
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                self.local_last_message = Some(Ok(format!("삭제됨: {}", art.file_name)));
+                self.rescan_local_models();
+            }
+            Err(e) => {
+                self.local_last_message = Some(Err(format!("삭제 실패: {e}")));
+            }
+        }
     }
 
     fn push_log(&mut self, level: LogLevel, text: String) {
@@ -559,11 +859,13 @@ impl EpubTranslatorApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.noun_extract_cancel = Some(cancel.clone());
         let cfg = self.config.clone();
+        let local_server = self.local_server.clone();
+        let hw = self.hardware_info.clone();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
 
         let handle = self.rt.spawn(async move {
-            run_noun_extraction(cfg, path, cancel, tx, repaint).await;
+            run_noun_extraction(cfg, path, local_server, hw, cancel, tx, repaint).await;
         });
         self.noun_extract_handle = Some(handle);
     }
@@ -592,7 +894,10 @@ impl EpubTranslatorApp {
             self.notice_modal = Some(("안내".to_string(), "EPUB 파일을 선택해주세요.".to_string()));
             return;
         };
-        if self.config.active_model_profiles().is_empty() {
+        if self.config.translation_provider == TranslationProvider::Api
+            && self.config.api_provider == ApiProvider::Gemini
+            && self.config.active_model_profiles().is_empty()
+        {
             self.notice_modal = Some((
                 "안내".to_string(),
                 "설정 탭에서 사용할 모델을 하나 이상 활성화해주세요.".to_string(),
@@ -659,11 +964,23 @@ impl EpubTranslatorApp {
         self.manual_tx = Some(manual_tx);
 
         let cfg = self.config.clone();
+        let local_server = self.local_server.clone();
+        let hw = self.hardware_info.clone();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
 
         self.rt.spawn(async move {
-            run_translation_pipeline(cfg, doc_lock, cancel, &mut manual_rx, tx, repaint).await;
+            run_translation_pipeline(
+                cfg,
+                doc_lock,
+                local_server,
+                hw,
+                cancel,
+                &mut manual_rx,
+                tx,
+                repaint,
+            )
+            .await;
         });
     }
 
@@ -998,6 +1315,61 @@ impl EpubTranslatorApp {
                             self.notice_modal = Some(("동기화 실패".to_string(), err));
                         }
                     }
+                }
+                WorkerEvent::OpenAiTestFinished(results) => {
+                    self.is_testing_openai = false;
+                    for (k, v) in results {
+                        self.config.openai.verified_keys.insert(k, v);
+                    }
+                    self.persist_config();
+                }
+                WorkerEvent::CliCheckFinished { tool, ok, detail } => {
+                    self.is_checking_cli = false;
+                    self.cli_check_status = Some((
+                        tool,
+                        if ok { Ok(detail) } else { Err(detail) },
+                    ));
+                }
+                WorkerEvent::LocalDownloadProgress {
+                    target_label,
+                    downloaded_bytes,
+                    total_bytes,
+                    speed_bps,
+                    eta_secs,
+                } => {
+                    self.local_download = Some(LocalDownloadState {
+                        target_label,
+                        downloaded_bytes,
+                        total_bytes,
+                        speed_bps,
+                        eta_secs,
+                    });
+                }
+                WorkerEvent::LocalDownloadFinished {
+                    ok,
+                    cancelled,
+                    message,
+                } => {
+                    self.local_download = None;
+                    self.local_download_cancel = None;
+                    self.rescan_local_models();
+                    if ok {
+                        self.local_last_message = Some(Ok(message));
+                    } else if cancelled {
+                        self.local_last_message = Some(Ok(message));
+                    } else {
+                        self.local_last_message = Some(Err(message));
+                    }
+                }
+                WorkerEvent::LocalServerStateChanged(status) => {
+                    if !matches!(status, LocalServerStatus::Starting { .. }) {
+                        self.local_load_cancel = None;
+                    }
+                    self.local_server_status = status;
+                }
+                WorkerEvent::ExternalServerCheckFinished { ok, detail } => {
+                    self.is_checking_external = false;
+                    self.external_server_status = Some(if ok { Ok(detail) } else { Err(detail) });
                 }
             }
         }
@@ -1631,7 +2003,7 @@ impl eframe::App for EpubTranslatorApp {
                                         _ => None,
                                     };
                                     let sel_fill =
-                                        Color32::from_rgba_unmultiplied(0xD9, 0x77, 0x57, 78);
+                                        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 56);
 
                                     for (idx, rect, g_opt) in vis_galleys {
                                         if let Some((galley, color)) = g_opt {
@@ -1831,7 +2203,8 @@ impl eframe::App for EpubTranslatorApp {
 
                 match self.active_tab {
                     MainView::Translate => {
-                        let all_verified = self.all_keys_verified();
+                        let (backend_ready, backend_ready_hint) = self.is_active_backend_ready();
+                        let backend_summary = self.config.active_backend_summary();
                         let actions = render_translate_view(
                             ui,
                             TranslateViewState {
@@ -1841,7 +2214,9 @@ impl eframe::App for EpubTranslatorApp {
                                 progress: self.progress,
                                 is_translating: self.is_translating,
                                 is_extracting_nouns: self.is_extracting_nouns,
-                                all_keys_verified: all_verified,
+                                backend_ready,
+                                backend_ready_hint: &backend_ready_hint,
+                                backend_summary: &backend_summary,
                                 has_active_doc: self.translate_doc.is_some(),
                                 is_dragging_file,
                             },
@@ -2020,6 +2395,7 @@ impl eframe::App for EpubTranslatorApp {
                                     let actions = render_settings_view(
                                         ui,
                                         SettingsViewState {
+                                            active_tab: &mut self.settings_tab,
                                             config: &mut self.config,
                                             selected_model_idx: &mut self.selected_model_idx,
                                             dragging_model_idx: &mut self.dragging_model_idx,
@@ -2030,6 +2406,18 @@ impl eframe::App for EpubTranslatorApp {
                                             is_testing_api: self.is_testing_api,
                                             is_syncing_models: self.is_syncing_models,
                                             models_sync_status: &self.models_sync_status,
+                                            new_openai_key_input: &mut self.new_openai_key_input,
+                                            show_openai_keys: &mut self.show_openai_keys,
+                                            is_testing_openai: self.is_testing_openai,
+                                            hardware_info: &self.hardware_info,
+                                            scanned_gguf_files: &self.scanned_gguf_files,
+                                            local_server_status: &self.local_server_status,
+                                            local_download: &self.local_download,
+                                            local_last_message: &self.local_last_message,
+                                            is_checking_external: self.is_checking_external,
+                                            external_server_status: &self.external_server_status,
+                                            is_checking_cli: self.is_checking_cli,
+                                            cli_check_status: &self.cli_check_status,
                                             busy_translating: self.is_translating,
                                         },
                                     );
@@ -2043,6 +2431,72 @@ impl eframe::App for EpubTranslatorApp {
                                             }
                                             SettingsAction::SyncRemoteModels => {
                                                 self.start_remote_models_sync(ctx, true)
+                                            }
+                                            SettingsAction::VerifyOpenAiKeys => {
+                                                self.start_openai_verification(ctx)
+                                            }
+                                            SettingsAction::RefreshHardware => {
+                                                self.hardware_info = detect_hardware();
+                                            }
+                                            SettingsAction::ApplyHardwareRecommendation => {
+                                                let rec = recommend_local_model(&self.hardware_info);
+                                                self.config.local.model_family = rec.family;
+                                                self.config.local.quant = rec.quant;
+                                                self.config.local.auto_recommended_applied = true;
+                                                self.persist_config();
+                                            }
+                                            SettingsAction::DownloadLocalModel => {
+                                                self.start_local_download(ctx);
+                                            }
+                                            SettingsAction::CancelLocalDownload => {
+                                                if let Some(c) = &self.local_download_cancel {
+                                                    c.store(true, Ordering::Relaxed);
+                                                }
+                                            }
+                                            SettingsAction::LoadLocalModel => {
+                                                self.start_local_load(ctx);
+                                            }
+                                            SettingsAction::CancelLocalLoad => {
+                                                if let Some(c) = &self.local_load_cancel {
+                                                    c.store(true, Ordering::Relaxed);
+                                                }
+                                            }
+                                            SettingsAction::UnloadLocalModel => {
+                                                self.start_local_unload(ctx);
+                                            }
+                                            SettingsAction::DeleteLocalModel => {
+                                                self.delete_selected_local_model();
+                                            }
+                                            SettingsAction::PickModelsDir => {
+                                                let cur = resolve_models_dir(&self.config.local);
+                                                if let Some(dir) = rfd::FileDialog::new()
+                                                    .set_directory(cur)
+                                                    .pick_folder()
+                                                {
+                                                    self.config.local.models_dir =
+                                                        dir.to_string_lossy().into_owned();
+                                                    self.persist_config();
+                                                    self.rescan_local_models();
+                                                }
+                                            }
+                                            SettingsAction::RescanModelsDir => {
+                                                self.rescan_local_models();
+                                            }
+                                            SettingsAction::CheckExternalServer => {
+                                                self.start_external_server_check(ctx);
+                                            }
+                                            SettingsAction::CheckCli(tool) => {
+                                                self.start_cli_check(ctx, tool);
+                                            }
+                                            SettingsAction::PickCliBinary(tool) => {
+                                                if let Some(p) = rfd::FileDialog::new()
+                                                    .add_filter("Executable", &["exe", "cmd", "bat"])
+                                                    .pick_file()
+                                                {
+                                                    *self.config.cli.path_for_mut(tool) =
+                                                        p.to_string_lossy().into_owned();
+                                                    self.persist_config();
+                                                }
                                             }
                                         }
                                     }
@@ -2209,6 +2663,13 @@ impl eframe::App for EpubTranslatorApp {
                                 self.is_translating = false;
                                 self.is_extracting_nouns = false;
                                 self.close_confirm_open = false;
+                                if let Some(c) = self.local_download_cancel.take() {
+                                    c.store(true, Ordering::Relaxed);
+                                }
+                                if let Some(c) = self.local_load_cancel.take() {
+                                    c.store(true, Ordering::Relaxed);
+                                }
+                                self.local_server.shutdown_blocking(&self.rt);
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
                             }
                             if action_button(
@@ -2226,6 +2687,18 @@ impl eframe::App for EpubTranslatorApp {
                     });
                 });
         }
+    }
+}
+
+impl Drop for EpubTranslatorApp {
+    fn drop(&mut self) {
+        if let Some(c) = self.local_download_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.local_load_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.local_server.shutdown_blocking(&self.rt);
     }
 }
 

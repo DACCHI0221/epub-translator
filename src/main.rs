@@ -25,8 +25,8 @@ pub fn build_app_icon() -> Arc<egui::IconData> {
         }
     };
 
-    // Rounded square background (#1C1A18) with subtle warm hairline (#46413A)
-    let r_outer = 7.0_f32;
+    // Rounded square OLED black background with subtle neutral hairline
+    let r_outer = 6.0_f32;
     let half = (size as f32 - 1.0) * 0.5;
     for y in 0..size {
         for x in 0..size {
@@ -36,42 +36,42 @@ pub fn build_app_icon() -> Arc<egui::IconData> {
             if dist <= 0.5 {
                 let alpha = ((-dist + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
                 if dist > -1.3 {
-                    set_px(&mut rgba, x, y, 0x46, 0x41, 0x3A, alpha);
+                    set_px(&mut rgba, x, y, 0x2E, 0x2E, 0x2E, alpha);
                 } else {
-                    set_px(&mut rgba, x, y, 0x1C, 0x1A, 0x18, alpha);
+                    set_px(&mut rgba, x, y, 0x00, 0x00, 0x00, alpha);
                 }
             }
         }
     }
 
-    // Crisp stylized open book glyph (warm off-white pages + #D49B54 amber spine)
+    // Crisp monochrome open book glyph (#FFFFFF pages & spine, #888888 lines)
     for y in 9..=22 {
-        set_px(&mut rgba, 8, y, 0xEF, 0xE9, 0xDE, 255);
-        set_px(&mut rgba, 9, y, 0xEF, 0xE9, 0xDE, 255);
-        set_px(&mut rgba, 15, y, 0xD4, 0x9B, 0x54, 255);
-        set_px(&mut rgba, 16, y, 0xD4, 0x9B, 0x54, 255);
-        set_px(&mut rgba, 22, y, 0xEF, 0xE9, 0xDE, 255);
-        set_px(&mut rgba, 23, y, 0xEF, 0xE9, 0xDE, 255);
+        set_px(&mut rgba, 8, y, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, 9, y, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, 15, y, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, 16, y, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, 22, y, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, 23, y, 0xFF, 0xFF, 0xFF, 255);
     }
     for x in 8..=15 {
-        set_px(&mut rgba, x, 9, 0xEF, 0xE9, 0xDE, 255);
-        set_px(&mut rgba, x, 10, 0xEF, 0xE9, 0xDE, 255);
-        set_px(&mut rgba, x, 21, 0xEF, 0xE9, 0xDE, 255);
-        set_px(&mut rgba, x, 22, 0xEF, 0xE9, 0xDE, 255);
+        set_px(&mut rgba, x, 9, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, x, 10, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, x, 21, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, x, 22, 0xFF, 0xFF, 0xFF, 255);
     }
     for x in 16..=23 {
-        set_px(&mut rgba, x, 9, 0xEF, 0xE9, 0xDE, 255);
-        set_px(&mut rgba, x, 10, 0xEF, 0xE9, 0xDE, 255);
-        set_px(&mut rgba, x, 21, 0xEF, 0xE9, 0xDE, 255);
-        set_px(&mut rgba, x, 22, 0xEF, 0xE9, 0xDE, 255);
+        set_px(&mut rgba, x, 9, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, x, 10, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, x, 21, 0xFF, 0xFF, 0xFF, 255);
+        set_px(&mut rgba, x, 22, 0xFF, 0xFF, 0xFF, 255);
     }
     for x in 11..=13 {
-        set_px(&mut rgba, x, 13, 0xAA, 0xA3, 0x98, 255);
-        set_px(&mut rgba, x, 16, 0xAA, 0xA3, 0x98, 255);
+        set_px(&mut rgba, x, 13, 0x88, 0x88, 0x88, 255);
+        set_px(&mut rgba, x, 16, 0x88, 0x88, 0x88, 255);
     }
     for x in 18..=20 {
-        set_px(&mut rgba, x, 13, 0xD4, 0x9B, 0x54, 255);
-        set_px(&mut rgba, x, 16, 0xD4, 0x9B, 0x54, 255);
+        set_px(&mut rgba, x, 13, 0x88, 0x88, 0x88, 255);
+        set_px(&mut rgba, x, 16, 0x88, 0x88, 0x88, 255);
     }
 
     Arc::new(egui::IconData {

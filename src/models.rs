@@ -7,6 +7,248 @@ pub const GITHUB_REPO: &str = "DACCHI0221/epub-translator";
 pub const UPDATE_EXIT_CODE: i32 = 42;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TranslationProvider {
+    #[default]
+    Api,
+    Local,
+    Cli,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ApiProvider {
+    #[default]
+    Gemini,
+    ChatGpt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CliTool {
+    #[default]
+    ClaudeCode,
+    Codex,
+    Agy,
+}
+
+impl CliTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            CliTool::ClaudeCode => "Claude Code",
+            CliTool::Codex => "Codex",
+            CliTool::Agy => "AGY",
+        }
+    }
+
+    pub fn bin_name(self) -> &'static str {
+        match self {
+            CliTool::ClaudeCode => "claude",
+            CliTool::Codex => "codex",
+            CliTool::Agy => "agy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LocalModelFamily {
+    Gemma4E4B,
+    #[default]
+    Gemma4_12B,
+    Gemma4_26B,
+    Gemma4_31B,
+    TranslateGemma4SubE4B,
+    CustomGguf,
+}
+
+impl LocalModelFamily {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            LocalModelFamily::Gemma4E4B => "Gemma 4 E4B",
+            LocalModelFamily::Gemma4_12B => "Gemma 4 12B",
+            LocalModelFamily::Gemma4_26B => "Gemma 4 26B-A4B",
+            LocalModelFamily::Gemma4_31B => "Gemma 4 31B",
+            LocalModelFamily::TranslateGemma4SubE4B => "Translate Gemma 4 Sub E4B",
+            LocalModelFamily::CustomGguf => "사용자 GGUF",
+        }
+    }
+
+    pub fn supports_q5(self) -> bool {
+        matches!(
+            self,
+            LocalModelFamily::Gemma4E4B
+                | LocalModelFamily::Gemma4_12B
+                | LocalModelFamily::Gemma4_26B
+                | LocalModelFamily::Gemma4_31B
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LocalQuant {
+    #[default]
+    UdQ4KXl,
+    UdQ5KXl,
+}
+
+impl LocalQuant {
+    pub fn label(self) -> &'static str {
+        match self {
+            LocalQuant::UdQ4KXl => "UD-Q4_K_XL",
+            LocalQuant::UdQ5KXl => "UD-Q5_K_XL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenAiConfig {
+    pub api_keys: Vec<String>,
+    pub verified_keys: HashMap<String, bool>,
+    pub base_url: String,
+    pub model: String,
+    pub base_temp: f32,
+    pub max_chunk_tokens: usize,
+    pub cooldown_secs: f32,
+}
+
+impl Default for OpenAiConfig {
+    fn default() -> Self {
+        Self {
+            api_keys: Vec::new(),
+            verified_keys: HashMap::new(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-5.4-mini".to_string(),
+            base_temp: 1.0,
+            max_chunk_tokens: 16384,
+            cooldown_secs: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalLlmConfig {
+    pub model_family: LocalModelFamily,
+    pub quant: LocalQuant,
+    pub models_dir: String,
+    pub custom_gguf_path: String,
+    pub use_external_server: bool,
+    pub external_server_url: String,
+    pub external_model_name: String,
+    pub context_size: usize,
+    pub max_chunk_tokens: usize,
+    pub temperature: f32,
+    pub gpu_layers: i32,
+    pub port: u16,
+    pub auto_recommended_applied: bool,
+}
+
+impl Default for LocalLlmConfig {
+    fn default() -> Self {
+        Self {
+            model_family: LocalModelFamily::Gemma4_12B,
+            quant: LocalQuant::UdQ4KXl,
+            models_dir: String::new(),
+            custom_gguf_path: String::new(),
+            use_external_server: false,
+            external_server_url: "http://127.0.0.1:11434/v1".to_string(),
+            external_model_name: String::new(),
+            context_size: 8192,
+            max_chunk_tokens: 2048,
+            temperature: 0.7,
+            gpu_layers: -1,
+            port: 18080,
+            auto_recommended_applied: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CliConfig {
+    pub tool: CliTool,
+    pub claude_path: String,
+    pub claude_model: String,
+    pub codex_path: String,
+    pub codex_model: String,
+    pub agy_path: String,
+    pub agy_model: String,
+    pub max_chunk_tokens: usize,
+    pub timeout_secs: u64,
+}
+
+impl Default for CliConfig {
+    fn default() -> Self {
+        Self {
+            tool: CliTool::ClaudeCode,
+            claude_path: String::new(),
+            claude_model: String::new(),
+            codex_path: String::new(),
+            codex_model: String::new(),
+            agy_path: String::new(),
+            agy_model: String::new(),
+            max_chunk_tokens: 8192,
+            timeout_secs: 180,
+        }
+    }
+}
+
+impl CliConfig {
+    pub fn path_for(&self, tool: CliTool) -> &str {
+        match tool {
+            CliTool::ClaudeCode => &self.claude_path,
+            CliTool::Codex => &self.codex_path,
+            CliTool::Agy => &self.agy_path,
+        }
+    }
+
+    pub fn path_for_mut(&mut self, tool: CliTool) -> &mut String {
+        match tool {
+            CliTool::ClaudeCode => &mut self.claude_path,
+            CliTool::Codex => &mut self.codex_path,
+            CliTool::Agy => &mut self.agy_path,
+        }
+    }
+
+    pub fn model_for(&self, tool: CliTool) -> &str {
+        match tool {
+            CliTool::ClaudeCode => &self.claude_model,
+            CliTool::Codex => &self.codex_model,
+            CliTool::Agy => &self.agy_model,
+        }
+    }
+
+    pub fn model_for_mut(&mut self, tool: CliTool) -> &mut String {
+        match tool {
+            CliTool::ClaudeCode => &mut self.claude_model,
+            CliTool::Codex => &mut self.codex_model,
+            CliTool::Agy => &mut self.agy_model,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LocalServerStatus {
+    #[default]
+    Stopped,
+    Starting {
+        model_label: String,
+    },
+    Loaded {
+        model_path: PathBuf,
+        model_label: String,
+        port: u16,
+        gpu_mode: String,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedGgufModel {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum BilingualMode {
     #[default]
     Off,
@@ -217,6 +459,11 @@ pub struct AppConfig {
     pub reader_paragraph_spacing: f32,
     pub reader_spread_zero_one: bool,
     pub reader_spread_rtl: bool,
+    pub translation_provider: TranslationProvider,
+    pub api_provider: ApiProvider,
+    pub openai: OpenAiConfig,
+    pub local: LocalLlmConfig,
+    pub cli: CliConfig,
 }
 
 impl Default for AppConfig {
@@ -250,6 +497,11 @@ impl Default for AppConfig {
             reader_paragraph_spacing: 16.0,
             reader_spread_zero_one: false,
             reader_spread_rtl: false,
+            translation_provider: TranslationProvider::default(),
+            api_provider: ApiProvider::default(),
+            openai: OpenAiConfig::default(),
+            local: LocalLlmConfig::default(),
+            cli: CliConfig::default(),
         }
     }
 }
@@ -294,6 +546,54 @@ impl AppConfig {
             self.base_temp = first.base_temp;
             self.retry_temp = first.retry_temp;
             self.chunk_size = first.chunk_size;
+        }
+    }
+
+    pub fn active_backend_summary(&self) -> String {
+        match self.translation_provider {
+            TranslationProvider::Api => match self.api_provider {
+                ApiProvider::Gemini => "Gemini API".to_string(),
+                ApiProvider::ChatGpt => {
+                    let model = self.openai.model.trim();
+                    if model.is_empty() {
+                        "ChatGPT".to_string()
+                    } else {
+                        format!("ChatGPT · {model}")
+                    }
+                }
+            },
+            TranslationProvider::Local => {
+                if self.local.use_external_server {
+                    let m = self.local.external_model_name.trim();
+                    if m.is_empty() {
+                        "로컬 · 외부 서버".to_string()
+                    } else {
+                        format!("로컬 · 외부 서버 ({m})")
+                    }
+                } else {
+                    match self.local.model_family {
+                        LocalModelFamily::CustomGguf => {
+                            let name = std::path::Path::new(&self.local.custom_gguf_path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("사용자 GGUF");
+                            format!("로컬 · {name}")
+                        }
+                        LocalModelFamily::TranslateGemma4SubE4B => {
+                            "로컬 · Translate Gemma 4 Sub E4B Q4_K_XL".to_string()
+                        }
+                        fam => format!("로컬 · {} {}", fam.display_name(), self.local.quant.label()),
+                    }
+                }
+            }
+            TranslationProvider::Cli => {
+                let model = self.cli.model_for(self.cli.tool).trim();
+                if model.is_empty() {
+                    format!("CLI · {}", self.cli.tool.label())
+                } else {
+                    format!("CLI · {} ({model})", self.cli.tool.label())
+                }
+            }
         }
     }
 }
@@ -541,6 +841,29 @@ pub enum WorkerEvent {
         models: Option<Vec<ModelProfile>>,
         error: Option<String>,
         force_apply: bool,
+    },
+    OpenAiTestFinished(HashMap<String, bool>),
+    CliCheckFinished {
+        tool: CliTool,
+        ok: bool,
+        detail: String,
+    },
+    LocalDownloadProgress {
+        target_label: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: f64,
+        eta_secs: Option<u64>,
+    },
+    LocalDownloadFinished {
+        ok: bool,
+        cancelled: bool,
+        message: String,
+    },
+    LocalServerStateChanged(LocalServerStatus),
+    ExternalServerCheckFinished {
+        ok: bool,
+        detail: String,
     },
 }
 

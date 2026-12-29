@@ -117,6 +117,40 @@ pub fn load_config_from(path: &Path) -> AppConfig {
             cfg.reader_font_size = cfg.reader_font_size.clamp(13.0, 24.0);
             cfg.reader_line_height = cfg.reader_line_height.clamp(1.25, 2.30);
             cfg.reader_paragraph_spacing = cfg.reader_paragraph_spacing.clamp(6.0, 40.0);
+
+            if cfg.openai.base_url.trim().is_empty() {
+                cfg.openai.base_url = "https://api.openai.com/v1".to_string();
+            } else {
+                cfg.openai.base_url = cfg.openai.base_url.trim().trim_end_matches('/').to_string();
+            }
+            if cfg.openai.model.trim().is_empty() {
+                cfg.openai.model = "gpt-5.4-mini".to_string();
+            } else {
+                cfg.openai.model = cfg.openai.model.trim().to_string();
+            }
+            cfg.openai.base_temp = cfg.openai.base_temp.clamp(0.0, 2.0);
+            cfg.openai.max_chunk_tokens = cfg.openai.max_chunk_tokens.clamp(512, 65535);
+            cfg.openai.cooldown_secs = cfg.openai.cooldown_secs.clamp(0.0, 60.0);
+
+            if cfg.local.external_server_url.trim().is_empty() {
+                cfg.local.external_server_url = "http://127.0.0.1:11434/v1".to_string();
+            } else {
+                cfg.local.external_server_url = cfg
+                    .local
+                    .external_server_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string();
+            }
+            cfg.local.context_size = cfg.local.context_size.clamp(2048, 131072);
+            cfg.local.max_chunk_tokens = cfg.local.max_chunk_tokens.clamp(512, 65535);
+            cfg.local.temperature = cfg.local.temperature.clamp(0.0, 2.0);
+            if cfg.local.port == 0 {
+                cfg.local.port = 18080;
+            }
+
+            cfg.cli.max_chunk_tokens = cfg.cli.max_chunk_tokens.clamp(512, 65535);
+            cfg.cli.timeout_secs = cfg.cli.timeout_secs.clamp(30, 900);
             return cfg;
         }
     }
@@ -149,4 +183,36 @@ pub fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     let _ = fs::remove_file(&tmp);
     write_res.map_err(|e| format!("설정 파일 저장 실패: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ApiProvider, CliTool, LocalModelFamily, LocalQuant, TranslationProvider};
+
+    #[test]
+    fn test_load_legacy_config_populates_new_defaults() {
+        let legacy = r#"{
+            "models": ["gemini-3.5-flash-lite"],
+            "api_keys": ["k1"],
+            "api_cooldown_secs": 5.0
+        }"#;
+        let tmp_path = std::env::temp_dir().join(format!(
+            "epub_tr_legacy_cfg_{}.json",
+            std::process::id()
+        ));
+        fs::write(&tmp_path, legacy).unwrap();
+        let cfg = load_config_from(&tmp_path);
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(cfg.translation_provider, TranslationProvider::Api);
+        assert_eq!(cfg.api_provider, ApiProvider::Gemini);
+        assert_eq!(cfg.openai.base_url, "https://api.openai.com/v1");
+        assert_eq!(cfg.openai.model, "gpt-5.4-mini");
+        assert_eq!(cfg.local.model_family, LocalModelFamily::Gemma4_12B);
+        assert_eq!(cfg.local.quant, LocalQuant::UdQ4KXl);
+        assert_eq!(cfg.local.context_size, 8192);
+        assert_eq!(cfg.cli.tool, CliTool::ClaudeCode);
+        assert_eq!(cfg.api_keys, vec!["k1"]);
+    }
 }
