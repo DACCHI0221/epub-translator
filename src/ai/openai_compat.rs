@@ -158,15 +158,24 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 fn keep_partial_tag_tail(s: &str) -> usize {
-    let Some(lt_pos) = s.rfind('<') else {
-        return s.len();
-    };
-    let tail = &s[lt_pos..];
-    if tail.len() <= 20 && !tail.contains('>') {
-        lt_pos
-    } else {
-        s.len()
+    let mut safe = s.len();
+    if let Some(lt_pos) = s.rfind('<') {
+        let tail = &s[lt_pos..];
+        if tail.len() <= 20 && !tail.contains('>') {
+            safe = safe.min(lt_pos);
+        }
     }
+    for tag in ["<|channel>thought", "<thought>", "<think>"] {
+        let max_prefix = tag.len().saturating_sub(1).min(s.len());
+        for len in (1..=max_prefix).rev() {
+            let start = s.len() - len;
+            if s.is_char_boundary(start) && tag.starts_with(&s[start..]) {
+                safe = safe.min(start);
+                break;
+            }
+        }
+    }
+    safe
 }
 
 fn extract_delta_content(val: &Value) -> (String, Option<String>) {
@@ -351,7 +360,7 @@ where
     }
 
     let mut byte_stream = resp.bytes_stream();
-    let mut sse_buf = String::new();
+    let mut sse_buf: Vec<u8> = Vec::new();
     let mut raw_text = String::new();
     let mut last_finish = String::new();
     let mut got_first = false;
@@ -383,11 +392,17 @@ where
         };
         let chunk = chunk_res
             .map_err(|e| GeminiCallError::Transient(format!("스트림 수신 오류: {e}")))?;
-        sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+        sse_buf.extend_from_slice(&chunk);
 
-        while let Some(nl) = sse_buf.find('\n') {
-            let line = sse_buf[..nl].trim_end_matches('\r').to_string();
-            sse_buf.drain(..=nl);
+        while let Some(nl) = sse_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = sse_buf.drain(..=nl).collect();
+            let line_bytes = raw_line
+                .strip_suffix(b"\n")
+                .unwrap_or(&raw_line);
+            let line_bytes = line_bytes
+                .strip_suffix(b"\r")
+                .unwrap_or(line_bytes);
+            let line = String::from_utf8_lossy(line_bytes);
             let Some(json_part) = line.strip_prefix("data:") else {
                 continue;
             };
@@ -531,5 +546,18 @@ mod tests {
         let c = f.push("<p id=\"1\">번역</p></main>");
         let d = f.flush();
         assert_eq!(format!("{a}{b}{c}{d}"), "<main id=\"번역\"><p id=\"1\">번역</p></main>");
+    }
+
+    #[test]
+    fn test_thought_tag_filter_handles_gemma_channel_split() {
+        let mut f = ThoughtTagFilter::default();
+        let a = f.push("앞<|channel>");
+        let b = f.push("thought\nhidden reasoning<channel|>");
+        let c = f.push("<main id=\"번역\"><p id=\"1\">안녕</p></main>");
+        let d = f.flush();
+        assert_eq!(
+            format!("{a}{b}{c}{d}"),
+            "앞<main id=\"번역\"><p id=\"1\">안녕</p></main>"
+        );
     }
 }

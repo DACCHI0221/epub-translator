@@ -7,3 +7,4 @@ pub mod noun_extractor;
 pub mod openai_compat;
 pub mod rate_limit;
 pub mod translator;
+pub mod win_process;

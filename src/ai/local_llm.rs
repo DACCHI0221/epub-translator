@@ -1,4 +1,5 @@
 use crate::ai::hardware::{lookup_artifact, HardwareInfo, LocalModelArtifact};
+use crate::ai::win_process::assign_child_to_kill_on_close_job;
 use crate::config::resolve_portable_root;
 use crate::models::{
     LocalLlmConfig, LocalModelFamily, LocalServerStatus, LogLevel, ScannedGgufModel,
@@ -6,16 +7,16 @@ use crate::models::{
 };
 use futures_util::StreamExt;
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(windows)]
@@ -981,8 +982,71 @@ pub fn compute_offload_args(
     (vec!["-ngl".to_string(), "0".to_string()], "CPU".to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkingFlagMode {
+    ReasoningOff,
+    ChatTemplateKwargs,
+    None,
+}
+
+fn read_new_log_lines(log_path: &Path, offset: &mut u64) -> Vec<String> {
+    let Ok(mut file) = fs::File::open(log_path) else {
+        return Vec::new();
+    };
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return Vec::new();
+    }
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    *offset += (last_nl + 1) as u64;
+    String::from_utf8_lossy(&buf[..=last_nl])
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn read_log_tail(log_path: &Path, max_lines: usize) -> String {
+    let Ok(bytes) = fs::read(log_path) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join(" | ")
+}
+
+fn emit_llama_log_lines(lines: Vec<String>, tx: &UnboundedSender<WorkerEvent>, repaint: &egui::Context) {
+    let mut sent = false;
+    for trimmed in lines {
+        if trimmed.contains("error")
+            || trimmed.contains("ERROR")
+            || trimmed.contains("loaded")
+            || trimmed.contains("listening")
+        {
+            let _ = tx.send(WorkerEvent::Log {
+                level: LogLevel::Debug,
+                text: format!("[llama] {trimmed}"),
+            });
+            sent = true;
+        }
+    }
+    if sent {
+        repaint.request_repaint();
+    }
+}
+
 struct RunningLocalServer {
-    child: tokio::process::Child,
+    child: Child,
     model_path: PathBuf,
     exe_path: PathBuf,
     context_size: usize,
@@ -993,7 +1057,7 @@ struct RunningLocalServer {
 
 #[derive(Clone, Default)]
 pub struct LocalServerManager {
-    inner: Arc<tokio::sync::Mutex<Option<RunningLocalServer>>>,
+    inner: Arc<Mutex<Option<RunningLocalServer>>>,
     status: Arc<RwLock<LocalServerStatus>>,
 }
 
@@ -1008,9 +1072,7 @@ impl LocalServerManager {
         tx: &UnboundedSender<WorkerEvent>,
         repaint: &egui::Context,
     ) {
-        if let Ok(mut guard) = self.status.write() {
-            *guard = new_status.clone();
-        }
+        *self.status.write().unwrap_or_else(|e| e.into_inner()) = new_status.clone();
         let _ = tx.send(WorkerEvent::LocalServerStateChanged(new_status));
         repaint.request_repaint();
     }
@@ -1022,7 +1084,7 @@ impl LocalServerManager {
         context_size: usize,
         gpu_layers: i32,
     ) -> Option<u16> {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(srv) = guard.as_mut() {
             if let Ok(None) = srv.child.try_wait() {
                 if srv.model_path == model_path
@@ -1075,11 +1137,11 @@ impl LocalServerManager {
 
         let port = pick_free_port(cfg.port);
         let mut use_ot_fallback = false;
-        let mut disable_thinking_flag = true;
+        let mut thinking_mode = ThinkingFlagMode::ReasoningOff;
         let mut use_parallel_flag = true;
         let mut last_err = String::new();
 
-        for attempt in 0..4 {
+        for attempt in 0..5 {
             match self
                 .spawn_and_wait(
                     &exe,
@@ -1092,7 +1154,7 @@ impl LocalServerManager {
                     is_moe,
                     model_size_gb,
                     use_ot_fallback,
-                    disable_thinking_flag,
+                    thinking_mode,
                     use_parallel_flag,
                     &cancel,
                     &tx,
@@ -1102,14 +1164,16 @@ impl LocalServerManager {
             {
                 Ok((p, mode)) => return Ok((p, mode)),
                 Err(err) => {
-                    let can_retry = attempt < 3
-                        && err.contains("unknown argument")
+                    let err_low = err.to_ascii_lowercase();
+                    let can_retry = attempt < 4
+                        && (err_low.contains("unknown argument")
+                            || err_low.contains("invalid argument"))
                         && !cancel.load(Ordering::Relaxed);
                     if !can_retry {
                         return Err(err);
                     }
                     let mut adjusted = false;
-                    if use_parallel_flag && err.contains("parallel") {
+                    if use_parallel_flag && err_low.contains("parallel") {
                         use_parallel_flag = false;
                         adjusted = true;
                         let _ = tx.send(WorkerEvent::Log {
@@ -1118,10 +1182,21 @@ impl LocalServerManager {
                                 .to_string(),
                         });
                     }
-                    if disable_thinking_flag
-                        && (err.contains("chat-template-kwargs") || err.contains("enable_thinking"))
+                    if thinking_mode == ThinkingFlagMode::ReasoningOff
+                        && err_low.contains("reasoning")
                     {
-                        disable_thinking_flag = false;
+                        thinking_mode = ThinkingFlagMode::ChatTemplateKwargs;
+                        adjusted = true;
+                        let _ = tx.send(WorkerEvent::Log {
+                            level: LogLevel::Warning,
+                            text: "[로컬] --reasoning 미지원 버전 감지, --chat-template-kwargs로 재시도합니다."
+                                .to_string(),
+                        });
+                    } else if thinking_mode == ThinkingFlagMode::ChatTemplateKwargs
+                        && (err_low.contains("chat-template-kwargs")
+                            || err_low.contains("enable_thinking"))
+                    {
+                        thinking_mode = ThinkingFlagMode::None;
                         adjusted = true;
                         let _ = tx.send(WorkerEvent::Log {
                             level: LogLevel::Warning,
@@ -1129,7 +1204,7 @@ impl LocalServerManager {
                                 .to_string(),
                         });
                     }
-                    if is_moe && !use_ot_fallback && err.contains("cpu-moe") {
+                    if is_moe && !use_ot_fallback && err_low.contains("cpu-moe") {
                         use_ot_fallback = true;
                         adjusted = true;
                         let _ = tx.send(WorkerEvent::Log {
@@ -1162,7 +1237,7 @@ impl LocalServerManager {
         is_moe: bool,
         model_size_gb: f64,
         use_ot_fallback: bool,
-        disable_thinking_flag: bool,
+        thinking_mode: ThinkingFlagMode,
         use_parallel_flag: bool,
         cancel: &Arc<AtomicBool>,
         tx: &UnboundedSender<WorkerEvent>,
@@ -1181,7 +1256,15 @@ impl LocalServerManager {
             format!("{backend_label} · {offload_mode}")
         };
 
-        let mut cmd = tokio::process::Command::new(exe);
+        let logs_dir = resolve_portable_root().join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        let stderr_log_path = logs_dir.join(format!("llama_server_{port}.log"));
+        let stderr_stdio = match fs::File::create(&stderr_log_path) {
+            Ok(f) => Stdio::from(f),
+            Err(_) => Stdio::null(),
+        };
+
+        let mut cmd = Command::new(exe);
         cmd.current_dir(&work_dir);
         let existing_path = std::env::var_os("PATH").unwrap_or_default();
         let mut path_entries = vec![exe_dir.clone()];
@@ -1205,18 +1288,26 @@ impl LocalServerManager {
         if use_parallel_flag {
             cmd.arg("--parallel").arg("1");
         }
-        if disable_thinking_flag {
-            cmd.arg("--chat-template-kwargs")
-                .arg(r#"{"enable_thinking":false}"#);
+        match thinking_mode {
+            ThinkingFlagMode::ReasoningOff => {
+                cmd.arg("--reasoning").arg("off");
+            }
+            ThinkingFlagMode::ChatTemplateKwargs => {
+                cmd.arg("--chat-template-kwargs")
+                    .arg(r#"{"enable_thinking":false}"#);
+            }
+            ThinkingFlagMode::None => {}
         }
         for arg in &offload_args {
             cmd.arg(arg);
         }
-        cmd.stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        // Redirect stderr to a file instead of Stdio::piped() to avoid Windows overlapped-pipe aborts.
+        cmd.stdout(Stdio::null()).stderr(stderr_stdio);
         #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let _ = tx.send(WorkerEvent::Log {
             level: LogLevel::Info,
@@ -1229,39 +1320,7 @@ impl LocalServerManager {
             self.set_status(LocalServerStatus::Error(msg.clone()), tx, repaint);
             msg
         })?;
-
-        let stderr_tail: Arc<RwLock<VecDeque<String>>> = Arc::new(RwLock::new(VecDeque::new()));
-        if let Some(stderr) = child.stderr.take() {
-            let tail_ref = stderr_tail.clone();
-            let tx_log = tx.clone();
-            let rep_log = repaint.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(mut buf) = tail_ref.write() {
-                        buf.push_back(trimmed.to_string());
-                        while buf.len() > 20 {
-                            buf.pop_front();
-                        }
-                    }
-                    if trimmed.contains("error")
-                        || trimmed.contains("ERROR")
-                        || trimmed.contains("loaded")
-                        || trimmed.contains("listening")
-                    {
-                        let _ = tx_log.send(WorkerEvent::Log {
-                            level: LogLevel::Debug,
-                            text: format!("[llama] {trimmed}"),
-                        });
-                        rep_log.request_repaint();
-                    }
-                }
-            });
-        }
+        assign_child_to_kill_on_close_job(&child);
 
         let health_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
@@ -1269,26 +1328,33 @@ impl LocalServerManager {
             .map_err(|e| format!("HTTP 클라이언트 오류: {e}"))?;
         let health_url = format!("http://127.0.0.1:{port}/health");
         let deadline = Instant::now() + Duration::from_secs(180);
+        let mut last_log_offset = 0u64;
 
         loop {
+            let new_lines = read_new_log_lines(&stderr_log_path, &mut last_log_offset);
+            if !new_lines.is_empty() {
+                emit_llama_log_lines(new_lines, tx, repaint);
+            }
+
             if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = child.kill();
+                let _ = child.wait();
                 self.set_status(LocalServerStatus::Stopped, tx, repaint);
                 return Err("모델 로드가 중단되었습니다.".to_string());
             }
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = stderr_tail
-                    .read()
-                    .map(|q| q.iter().cloned().collect::<Vec<_>>().join(" | "))
-                    .unwrap_or_default();
+                let rem_lines = read_new_log_lines(&stderr_log_path, &mut last_log_offset);
+                if !rem_lines.is_empty() {
+                    emit_llama_log_lines(rem_lines, tx, repaint);
+                }
+                let tail = read_log_tail(&stderr_log_path, 20);
                 let msg = format!("llama-server 종료됨 ({status}): {tail}");
                 self.set_status(LocalServerStatus::Error(msg.clone()), tx, repaint);
                 return Err(msg);
             }
             if Instant::now() >= deadline {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = child.kill();
+                let _ = child.wait();
                 let msg = "llama-server 준비 대기 시간 초과 (180초)".to_string();
                 self.set_status(LocalServerStatus::Error(msg.clone()), tx, repaint);
                 return Err(msg);
@@ -1296,13 +1362,17 @@ impl LocalServerManager {
 
             if let Ok(resp) = health_client.get(&health_url).send().await {
                 if resp.status().is_success() {
+                    let rem_lines = read_new_log_lines(&stderr_log_path, &mut last_log_offset);
+                    if !rem_lines.is_empty() {
+                        emit_llama_log_lines(rem_lines, tx, repaint);
+                    }
                     let loaded_status = LocalServerStatus::Loaded {
                         model_path: model_path.to_path_buf(),
                         model_label: model_label.to_string(),
                         port,
                         gpu_mode: gpu_mode.clone(),
                     };
-                    let mut guard = self.inner.lock().await;
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(RunningLocalServer {
                         child,
                         model_path: model_path.to_path_buf(),
@@ -1332,33 +1402,40 @@ impl LocalServerManager {
         repaint: &egui::Context,
     ) {
         let existing = {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.take()
         };
         if let Some(mut srv) = existing {
-            let _ = srv.child.kill().await;
-            let _ = srv.child.wait().await;
+            let label = srv.model_label.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = srv.child.kill();
+                let _ = srv.child.wait();
+            })
+            .await;
             let _ = tx.send(WorkerEvent::Log {
                 level: LogLevel::Info,
-                text: format!("[로컬] 언로드 완료: {}", srv.model_label),
+                text: format!("[로컬] 언로드 완료: {label}"),
             });
             repaint.request_repaint();
         }
         self.set_status(LocalServerStatus::Stopped, tx, repaint);
     }
 
-    pub fn shutdown_blocking(&self, rt: &tokio::runtime::Runtime) {
-        let inner = self.inner.clone();
-        let status = self.status.clone();
-        rt.block_on(async move {
-            if let Some(mut srv) = inner.lock().await.take() {
-                let _ = srv.child.kill().await;
-                let _ = srv.child.wait().await;
-            }
-            if let Ok(mut s) = status.write() {
-                *s = LocalServerStatus::Stopped;
-            }
-        });
+    pub fn shutdown_now(&self) {
+        let existing = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(mut srv) = existing {
+            let _ = srv.child.kill();
+            let _ = srv.child.wait();
+        }
+        *self.status.write().unwrap_or_else(|e| e.into_inner()) = LocalServerStatus::Stopped;
+    }
+
+    #[allow(dead_code)]
+    pub fn shutdown_blocking(&self, _rt: &tokio::runtime::Runtime) {
+        self.shutdown_now();
     }
 }
 

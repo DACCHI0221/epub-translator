@@ -359,13 +359,15 @@ pub fn build_translation_prompt(
 
 fn main_open_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)<main\s+id="([^"]*)">(.*)"#).expect("valid main_open_re"))
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)<main\s+id=["']([^"']*)["']>(.*)"#).expect("valid main_open_re")
+    })
 }
 
 fn p_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?is)<p(?:\s+id="([A-Za-z0-9]+)")?>(.*)"#).expect("valid p_line_re")
+        Regex::new(r#"(?is)<p(?:\s+id=["']([A-Za-z0-9]+)["'])?>(.*)"#).expect("valid p_line_re")
     })
 }
 

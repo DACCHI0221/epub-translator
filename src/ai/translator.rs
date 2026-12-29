@@ -1283,81 +1283,83 @@ async fn run_generic_backend_pipeline(
             true
         };
 
-        let call_res: Result<FinishCategory, GeminiCallError> = match cfg.translation_provider {
-            TranslationProvider::Api => {
-                let Some((_, api_key, wait)) = openai_keys.reserve_next_key_at(Instant::now()) else {
-                    break;
-                };
-                if !wait.is_zero() && sleep_cancelable(wait, &cancel).await {
-                    break;
+        let call_res: Result<(FinishCategory, String), GeminiCallError> =
+            match cfg.translation_provider {
+                TranslationProvider::Api => {
+                    let Some((_, api_key, wait)) = openai_keys.reserve_next_key_at(Instant::now())
+                    else {
+                        break;
+                    };
+                    if !wait.is_zero() && sleep_cancelable(wait, &cancel).await {
+                        break;
+                    }
+                    let temp = if (cfg.openai.base_temp - 1.0).abs() < 0.005 {
+                        None
+                    } else {
+                        Some(cfg.openai.base_temp)
+                    };
+                    call_openai_compat_stream(
+                        &client,
+                        &cfg.openai.base_url,
+                        Some(&api_key),
+                        &cfg.openai.model,
+                        &messages,
+                        true,
+                        temp,
+                        16384,
+                        false,
+                        Some(Duration::from_secs(30)),
+                        &cancel,
+                        |delta| apply_events(parser.feed_chunk(delta)),
+                        |msg| emit(LogLevel::Debug, msg),
+                    )
+                    .await
+                    .map(|r| (r.category, r.raw_text))
                 }
-                let temp = if (cfg.openai.base_temp - 1.0).abs() < 0.005 {
-                    None
-                } else {
-                    Some(cfg.openai.base_temp)
-                };
-                call_openai_compat_stream(
-                    &client,
-                    &cfg.openai.base_url,
-                    Some(&api_key),
-                    &cfg.openai.model,
-                    &messages,
-                    true,
-                    temp,
-                    16384,
-                    false,
-                    Some(Duration::from_secs(30)),
-                    &cancel,
-                    |delta| apply_events(parser.feed_chunk(delta)),
-                    |msg| emit(LogLevel::Debug, msg),
-                )
-                .await
-                .map(|r| r.category)
-            }
-            TranslationProvider::Local => {
-                let (url, model) = local_endpoint
-                    .as_ref()
-                    .map(|(u, m)| (u.as_str(), m.as_str()))
-                    .unwrap_or(("http://127.0.0.1:18080/v1", "local"));
-                let local_max_out = (cfg.local.context_size / 2).clamp(1024, 8192);
-                call_openai_compat_stream(
-                    &client,
-                    url,
-                    None,
-                    model,
-                    &messages,
-                    true,
-                    Some(cfg.local.temperature),
-                    local_max_out,
-                    true,
-                    None,
-                    &cancel,
-                    |delta| apply_events(parser.feed_chunk(delta)),
-                    |msg| emit(LogLevel::Debug, msg),
-                )
-                .await
-                .map(|r| r.category)
-            }
-            TranslationProvider::Cli => {
-                let tool = cfg.cli.tool;
-                let model = cfg.cli.model_for(tool);
-                let effort = cfg.cli.effort_for(tool, model);
-                call_cli_stream(
-                    tool,
-                    cfg.cli.path_for(tool),
-                    model,
-                    &effort,
-                    &messages,
-                    cfg.cli.timeout_secs,
-                    &cancel,
-                    |delta| apply_events(parser.feed_chunk(delta)),
-                )
-                .await
-                .map(|_| FinishCategory::Ok)
-            }
-        };
+                TranslationProvider::Local => {
+                    let (url, model) = local_endpoint
+                        .as_ref()
+                        .map(|(u, m)| (u.as_str(), m.as_str()))
+                        .unwrap_or(("http://127.0.0.1:18080/v1", "local"));
+                    let local_max_out = (cfg.local.context_size / 2).clamp(1024, 8192);
+                    call_openai_compat_stream(
+                        &client,
+                        url,
+                        None,
+                        model,
+                        &messages,
+                        true,
+                        Some(cfg.local.temperature),
+                        local_max_out,
+                        true,
+                        None,
+                        &cancel,
+                        |delta| apply_events(parser.feed_chunk(delta)),
+                        |msg| emit(LogLevel::Debug, msg),
+                    )
+                    .await
+                    .map(|r| (r.category, r.raw_text))
+                }
+                TranslationProvider::Cli => {
+                    let tool = cfg.cli.tool;
+                    let model = cfg.cli.model_for(tool);
+                    let effort = cfg.cli.effort_for(tool, model);
+                    call_cli_stream(
+                        tool,
+                        cfg.cli.path_for(tool),
+                        model,
+                        &effort,
+                        &messages,
+                        cfg.cli.timeout_secs,
+                        &cancel,
+                        |delta| apply_events(parser.feed_chunk(delta)),
+                    )
+                    .await
+                    .map(|raw| (FinishCategory::Ok, raw))
+                }
+            };
 
-        if matches!(call_res, Ok(FinishCategory::Ok)) {
+        if matches!(&call_res, Ok((FinishCategory::Ok, _))) {
             let tail = parser.finish();
             if !tail.is_empty() {
                 apply_events(tail);
@@ -1379,7 +1381,21 @@ async fn run_generic_backend_pipeline(
         }
 
         match call_res {
-            Ok(FinishCategory::Ok) => {
+            Ok((FinishCategory::Ok, ref raw_text)) => {
+                if completed_in_call == 0 {
+                    let preview: String = raw_text
+                        .chars()
+                        .take(120)
+                        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                        .collect();
+                    emit(
+                        LogLevel::Warning,
+                        format!(
+                            "[경고] 응답에서 번역 줄을 파싱하지 못했습니다 (수신 {}자): {preview}",
+                            raw_text.chars().count()
+                        ),
+                    );
+                }
                 consecutive_errors = 0;
                 for &(global_idx, _) in &chunk {
                     if !completed_indices.contains(&global_idx) {
@@ -1396,7 +1412,7 @@ async fn run_generic_backend_pipeline(
                     }
                 }
             }
-            Ok(FinishCategory::Censored) => {
+            Ok((FinishCategory::Censored, _)) => {
                 for &(global_idx, _) in &chunk {
                     if !completed_indices.contains(&global_idx) {
                         let it = &all_items[global_idx];

@@ -200,6 +200,10 @@ impl EpubTranslatorApp {
         }
         let scanned_gguf_files = scan_gguf_files(&resolve_models_dir(&config.local));
         let local_server = LocalServerManager::new();
+        {
+            let srv_for_panic = local_server.clone();
+            crate::ai::win_process::register_panic_cleanup(move || srv_for_panic.shutdown_now());
+        }
         let edit_bilingual_cfg = config.bilingual.clone();
         let log_open_on_translate = config.show_log_panel;
         let mut reader_state = ReaderState::default();
@@ -1502,12 +1506,29 @@ impl EpubTranslatorApp {
         if self.is_translating || self.is_extracting_nouns {
             self.close_confirm_open = true;
         } else {
+            if let Some(c) = self.local_download_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            if let Some(c) = self.local_load_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            self.local_server.shutdown_now();
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 }
 
 impl eframe::App for EpubTranslatorApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(c) = self.local_download_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.local_load_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.local_server.shutdown_now();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.initial_update_triggered {
             self.initial_update_triggered = true;
@@ -2647,6 +2668,7 @@ impl eframe::App for EpubTranslatorApp {
                                                 self.start_update_download(ctx)
                                             }
                                             ChangelogAction::ApplyUpdateNow => {
+                                                self.local_server.shutdown_now();
                                                 apply_staged_update_and_exit()
                                             }
                                         }
@@ -2792,7 +2814,7 @@ impl eframe::App for EpubTranslatorApp {
                                 if let Some(c) = self.local_load_cancel.take() {
                                     c.store(true, Ordering::Relaxed);
                                 }
-                                self.local_server.shutdown_blocking(&self.rt);
+                                self.local_server.shutdown_now();
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
                             }
                             if action_button(
@@ -2821,7 +2843,7 @@ impl Drop for EpubTranslatorApp {
         if let Some(c) = self.local_load_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
-        self.local_server.shutdown_blocking(&self.rt);
+        self.local_server.shutdown_now();
     }
 }
 

@@ -81,7 +81,29 @@ pub fn build_app_icon() -> Arc<egui::IconData> {
     })
 }
 
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        ai::win_process::run_panic_cleanups();
+        let logs_dir = config::resolve_portable_root().join("logs");
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let crash_path = logs_dir.join("crash.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&crash_path)
+        {
+            use std::io::Write;
+            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = writeln!(file, "[{ts}] PANIC: {info}");
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    install_panic_hook();
+
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-check") {
         let cfg = config::load_config();
