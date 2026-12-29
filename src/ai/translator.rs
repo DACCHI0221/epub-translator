@@ -1,8 +1,8 @@
 use crate::ai::cli_runner::{call_cli_stream, detect_cli_binary};
 use crate::ai::engine::{
-    build_translation_prompt, clean_ruby_and_parens, compress_repetition, estimate_tokens,
-    is_obviously_untranslated, line_tokens, should_use_prefill, ModelKeyBlacklist, SkipArray,
-    StreamLineEvent, XmlLineStreamParser, BYPASS_STAGES,
+    apply_quote_style, build_translation_prompt, clean_ruby_and_parens, compress_repetition,
+    estimate_tokens, is_obviously_untranslated, line_tokens, should_use_prefill, ModelKeyBlacklist,
+    SkipArray, StreamLineEvent, XmlLineStreamParser, BYPASS_STAGES,
 };
 use crate::ai::gemini::{build_http_client, call_gemini_stream, FinishCategory, GeminiCallError};
 use crate::ai::hardware::HardwareInfo;
@@ -145,8 +145,14 @@ pub async fn retranslate_single_sentence(
     };
 
     let compressed_orig = compress_repetition(&original);
-    let (messages, ctx_cnt) =
-        build_translation_prompt(&cfg.user_note, &prev_pairs, &[compressed_orig], &lookahead, false);
+    let (messages, ctx_cnt) = build_translation_prompt(
+        &cfg.user_note,
+        &cfg.style,
+        &prev_pairs,
+        &[compressed_orig],
+        &lookahead,
+        false,
+    );
     let cancel = Arc::new(AtomicBool::new(false));
     let mut parser = XmlLineStreamParser::new(ctx_cnt);
     let mut parsed: Option<String> = None;
@@ -360,7 +366,7 @@ pub async fn retranslate_single_sentence(
         }
     }
     let raw = parsed.ok_or_else(|| "응답에서 번역 줄을 파싱하지 못했습니다.".to_string())?;
-    let cleaned = clean_ruby_and_parens(&raw).replace(['「', '」'], "\"");
+    let cleaned = apply_quote_style(&clean_ruby_and_parens(&raw), cfg.style.convert_quotes);
     if cleaned.trim().is_empty() || is_obviously_untranslated(&original, &cleaned) {
         return Err("미번역 또는 불완전한 응답이 반환되었습니다.".to_string());
     }
@@ -624,7 +630,7 @@ pub async fn run_translation_pipeline(
                 done_lines += 1;
                 done_weight += line_weights[idx];
             } else if !item.original.chars().any(|c| c.is_alphanumeric()) {
-                let replaced = item.original.replace(['「', '」'], "\"");
+                let replaced = apply_quote_style(&item.original, cfg.style.convert_quotes);
                 doc.update_sentence(&item.filename, &item.sent_id, replaced, false);
                 skip.mark_done(idx);
                 done_lines += 1;
@@ -743,6 +749,7 @@ pub async fn run_translation_pipeline(
         let use_prefill = should_use_prefill(&profile.id, thinking_opt);
         let (messages, ctx_cnt) = build_translation_prompt(
             &cfg.user_note,
+            &cfg.style,
             &context_pairs,
             &batch_lines,
             &lookahead_lines,
@@ -822,7 +829,8 @@ pub async fn run_translation_pipeline(
                             continue;
                         }
                         let item = &all_items[global_idx];
-                        let cleaned = clean_ruby_and_parens(&text).replace(['「', '」'], "\"");
+                        let cleaned =
+                            apply_quote_style(&clean_ruby_and_parens(&text), cfg.style.convert_quotes);
                         if is_obviously_untranslated(&item.original, &cleaned) {
                             continue;
                         }
@@ -1493,7 +1501,7 @@ async fn run_generic_backend_pipeline(
                 done_lines += 1;
                 done_weight += line_weights[idx];
             } else if !item.original.chars().any(|c| c.is_alphanumeric()) {
-                let replaced = item.original.replace(['「', '」'], "\"");
+                let replaced = apply_quote_style(&item.original, cfg.style.convert_quotes);
                 doc.update_sentence(&item.filename, &item.sent_id, replaced, false);
                 skip.mark_done(idx);
                 done_lines += 1;
@@ -1573,6 +1581,7 @@ async fn run_generic_backend_pipeline(
         let batch_lines: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
         let (messages, ctx_cnt) = build_translation_prompt(
             &cfg.user_note,
+            &cfg.style,
             &context_pairs,
             &batch_lines,
             &lookahead_lines,
@@ -1624,7 +1633,8 @@ async fn run_generic_backend_pipeline(
                             continue;
                         }
                         let item = &all_items[global_idx];
-                        let cleaned = clean_ruby_and_parens(&text).replace(['「', '」'], "\"");
+                        let cleaned =
+                            apply_quote_style(&clean_ruby_and_parens(&text), cfg.style.convert_quotes);
                         if is_obviously_untranslated(&item.original, &cleaned) {
                             continue;
                         }
@@ -1938,6 +1948,7 @@ async fn run_generic_backend_pipeline(
             }
             let (messages, ctx_cnt) = build_translation_prompt(
                 &cfg.user_note,
+                &cfg.style,
                 &[],
                 &[compress_repetition(&item.original)],
                 &[],
@@ -2050,7 +2061,7 @@ async fn run_generic_backend_pipeline(
                 }
             }
             if let Some(raw) = parsed {
-                let cleaned = clean_ruby_and_parens(&raw).replace(['「', '」'], "\"");
+                let cleaned = apply_quote_style(&clean_ruby_and_parens(&raw), cfg.style.convert_quotes);
                 if !is_obviously_untranslated(&item.original, &cleaned) {
                     doc_lock.write().unwrap().update_sentence(
                         &item.filename,
@@ -2280,8 +2291,14 @@ async fn run_standalone_retry_queue(
         } else {
             Some(profile.thinking_level.as_str())
         };
-        let (messages, ctx_cnt) =
-            build_translation_prompt(&cfg.user_note, &[], &batch_lines, &[], false);
+        let (messages, ctx_cnt) = build_translation_prompt(
+            &cfg.user_note,
+            &cfg.style,
+            &[],
+            &batch_lines,
+            &[],
+            false,
+        );
         let call_temp = compute_retry_temp(&profile, stage_idx);
 
         let mut parser = XmlLineStreamParser::new(ctx_cnt);
@@ -2344,7 +2361,7 @@ async fn run_standalone_retry_queue(
                 continue;
             }
             let item = &deferred_retry[r_idx];
-            let cleaned = clean_ruby_and_parens(&raw).replace(['「', '」'], "\"");
+            let cleaned = apply_quote_style(&clean_ruby_and_parens(&raw), cfg.style.convert_quotes);
             if is_obviously_untranslated(&item.original, &cleaned) {
                 continue;
             }

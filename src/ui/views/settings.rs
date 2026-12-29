@@ -9,8 +9,8 @@ use crate::ai::local_llm::{
 use crate::models::{
     default_model_profiles, default_openai_models, ApiProvider, AppConfig, BilingualMode,
     CliModelCatalog, CliSessionTokens, CliTool, CliToolStatusInfo, LocalModelFamily, LocalQuant,
-    LocalServerStatus, ModelProfile, OpenAiModelPreset, ScannedGgufModel, ScannedModelKind,
-    TranslationProvider,
+    LocalServerStatus, ModelProfile, NarrationTone, OpenAiModelPreset, ScannedGgufModel,
+    ScannedModelKind, StylePreset, TranslationProvider,
 };
 use crate::ui::theme::{
     action_button, action_button_icon, action_button_sized, font_jp, font_medium,
@@ -98,6 +98,7 @@ pub enum SettingsAction {
     RefreshAgyModels,
     InstallLlamaRuntime,
     PickLlamaServerBinary,
+    OpenPromptPreview,
 }
 
 pub fn render_settings_view(ui: &mut Ui, mut state: SettingsViewState<'_>) -> Vec<SettingsAction> {
@@ -126,7 +127,9 @@ pub fn render_settings_view(ui: &mut Ui, mut state: SettingsViewState<'_>) -> Ve
     ui.add_space(20.0);
 
     match *state.active_tab {
-        SettingsTab::General => render_general_tab(ui, state.config, locked, &mut changed),
+        SettingsTab::General => {
+            render_general_tab(ui, &mut actions, state.config, locked, &mut changed);
+        }
         SettingsTab::Backend => {
             render_backend_tab(ui, &mut actions, &mut state, locked, &mut changed);
         }
@@ -139,7 +142,13 @@ pub fn render_settings_view(ui: &mut Ui, mut state: SettingsViewState<'_>) -> Ve
     actions
 }
 
-fn render_general_tab(ui: &mut Ui, cfg: &mut AppConfig, locked: bool, changed: &mut bool) {
+fn render_general_tab(
+    ui: &mut Ui,
+    actions: &mut Vec<SettingsAction>,
+    cfg: &mut AppConfig,
+    locked: bool,
+    changed: &mut bool,
+) {
     section_header(ui, "EPUB 병기 출력");
     let mode_idx = match cfg.bilingual.mode {
         BilingualMode::Off => 0,
@@ -294,6 +303,130 @@ fn render_general_tab(ui: &mut Ui, cfg: &mut AppConfig, locked: bool, changed: &
             },
         );
     });
+
+    ui.add_space(20.0);
+    hairline_divider(ui);
+    ui.add_space(20.0);
+
+    ui.horizontal(|ui| {
+        ui.set_height(CONTROL_HEIGHT);
+        ui.label(
+            RichText::new("번역 문체")
+                .font(font_medium(13.5))
+                .color(TEXT_PRIMARY),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if action_button(
+                ui,
+                "set_prompt_preview",
+                true,
+                ButtonVariant::Secondary,
+                "프롬프트 미리보기",
+            )
+            .clicked()
+            {
+                actions.push(SettingsAction::OpenPromptPreview);
+            }
+        });
+    });
+    ui.add_space(8.0);
+
+    let is_custom_style = cfg.style.preset == StylePreset::Custom;
+    ui.label(RichText::new("서술 어투").size(12.5).color(TEXT_SECONDARY));
+    ui.add_space(4.0);
+    let tone_idx = match cfg.style.narration_tone {
+        NarrationTone::Plain => 0,
+        NarrationTone::Polite => 1,
+        NarrationTone::Formal => 2,
+    };
+    if let Some(new_tone) = underline_tabs(
+        ui,
+        "set_narration_tone",
+        !locked && !is_custom_style,
+        tone_idx,
+        &["해라체", "해요체", "하십시오체"],
+    ) {
+        cfg.style.narration_tone = match new_tone {
+            1 => NarrationTone::Polite,
+            2 => NarrationTone::Formal,
+            _ => NarrationTone::Plain,
+        };
+        *changed = true;
+    }
+    ui.add_space(3.0);
+    let tone_hint = if is_custom_style {
+        "직접 지정 모드에서는 추가 문체 지침만 사용합니다."
+    } else {
+        cfg.style.narration_tone.sample()
+    };
+    ui.label(RichText::new(tone_hint).size(11.5).color(TEXT_MUTED));
+
+    ui.add_space(12.0);
+    ui.label(RichText::new("문체").size(12.5).color(TEXT_SECONDARY));
+    ui.add_space(4.0);
+    let preset_idx = match cfg.style.preset {
+        StylePreset::Standard => 0,
+        StylePreset::LightNovel => 1,
+        StylePreset::Literary => 2,
+        StylePreset::Literal => 3,
+        StylePreset::Custom => 4,
+    };
+    if let Some(new_preset) = underline_tabs(
+        ui,
+        "set_style_preset",
+        !locked,
+        preset_idx,
+        &["표준 소설체", "웹소설체", "문학체", "직역체", "직접 지정"],
+    ) {
+        cfg.style.preset = match new_preset {
+            1 => StylePreset::LightNovel,
+            2 => StylePreset::Literary,
+            3 => StylePreset::Literal,
+            4 => StylePreset::Custom,
+            _ => StylePreset::Standard,
+        };
+        *changed = true;
+    }
+    ui.add_space(3.0);
+    ui.label(
+        RichText::new(cfg.style.preset.description())
+            .size(11.5)
+            .color(TEXT_MUTED),
+    );
+
+    ui.add_space(12.0);
+    if toggle_switch(
+        ui,
+        "set_convert_quotes",
+        !locked,
+        &mut cfg.style.convert_quotes,
+        "인용부호 자동 치환 (「」 → \" \" · 『』 → ' ')",
+    ) {
+        *changed = true;
+    }
+
+    ui.add_space(12.0);
+    ui.label(RichText::new("추가 문체 지침").size(12.5).color(TEXT_SECONDARY));
+    ui.add_space(6.0);
+    Frame::new()
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
+        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let resp = ui.add_enabled(
+                !locked,
+                egui::TextEdit::multiline(&mut cfg.style.custom_style_note)
+                    .frame(false)
+                    .hint_text("예) 1인칭 시점 유지, 주인공은 동료에게 반말·상급자에게 존댓말")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            if resp.changed() {
+                *changed = true;
+            }
+        });
 
     ui.add_space(20.0);
     hairline_divider(ui);

@@ -1,6 +1,7 @@
 ﻿use crate::ai::cli_runner::{
     detect_cli_binary, fetch_live_agy_models, inspect_cli_status, install_cli_tool, login_cli_tool,
 };
+use crate::ai::engine::build_translation_prompt;
 use crate::ai::gemini::{build_http_client, verify_api_key};
 use crate::ai::hardware::{detect_hardware, lookup_artifact, recommend_local_model, HardwareInfo};
 use crate::ai::local_llm::{
@@ -18,19 +19,19 @@ use crate::config::{load_config, resolve_portable_root, save_config};
 use crate::epub::{load_epub, save_epub};
 use crate::models::{
     default_cli_model_catalog, default_model_profiles, default_openai_models, ApiProvider,
-    AppConfig, BilingualConfig, BilingualSaveMode, CliModelCatalog, CliSessionTokens, CliTool,
-    CliToolStatusInfo, EpubDocument, LocalServerStatus, LogEntry, LogLevel, ModelProfile,
-    OpenAiModelPreset, ReleaseInfo, ScannedGgufModel, TranslationProvider, WorkerEvent,
-    APP_VERSION,
+    AppConfig, BilingualConfig, BilingualSaveMode, ChapterElement, CliModelCatalog,
+    CliSessionTokens, CliTool, CliToolStatusInfo, EpubDocument, LocalServerStatus, LogEntry,
+    LogLevel, ModelProfile, OpenAiModelPreset, ReleaseInfo, ScannedGgufModel, TranslationProvider,
+    WorkerEvent, APP_VERSION,
 };
 use crate::session::{delete_checkpoint, load_checkpoint, SessionCheckpoint};
 use crate::ui::direct_edit::{show_direct_edit_viewport, DirectEditSource, DirectEditState};
 use crate::ui::theme::{
     action_button, ease_out_cubic, font_jp, font_medium, icon_button, install_fonts_and_theme,
-    lerp_color, nav_item, paint_svg_in_rect, singleline_input, status_dot_label, ButtonVariant,
-    IconKind, ACCENT, ACCENT_SOFT, BG_BASE, BG_CARD, BG_CHROME, BG_INPUT, BG_RAISED, BORDER_STRONG,
-    CONTROL_HEIGHT, ERROR, HAIRLINE_SOLID, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SUCCESS,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    lerp_color, nav_item, paint_svg_in_rect, singleline_input, status_dot_label, underline_tabs,
+    ButtonVariant, IconKind, ACCENT, ACCENT_SOFT, BG_BASE, BG_CARD, BG_CHROME, BG_INPUT, BG_RAISED,
+    BORDER_STRONG, CONTROL_HEIGHT, ERROR, HAIRLINE_SOLID, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
+    SUCCESS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 use crate::ui::views::changelog::{render_changelog_view, ChangelogAction, ChangelogViewState};
 use crate::ui::views::edit::{render_edit_view, EditAction, EditOutputChoice, EditViewState};
@@ -174,6 +175,8 @@ pub struct EpubTranslatorApp {
     // Dialogs
     close_confirm_open: bool,
     notice_modal: Option<(String, String)>,
+    prompt_preview_open: bool,
+    prompt_preview_tab: u8,
 }
 
 impl EpubTranslatorApp {
@@ -322,6 +325,8 @@ impl EpubTranslatorApp {
             initial_update_triggered: false,
             close_confirm_open: false,
             notice_modal: None,
+            prompt_preview_open: false,
+            prompt_preview_tab: 0,
         }
     }
 
@@ -3017,6 +3022,9 @@ impl eframe::App for EpubTranslatorApp {
                                                     self.persist_config();
                                                 }
                                             }
+                                            SettingsAction::OpenPromptPreview => {
+                                                self.prompt_preview_open = true;
+                                            }
                                         }
                                     }
                                 }
@@ -3135,6 +3143,133 @@ impl eframe::App for EpubTranslatorApp {
                             }
                         });
                     });
+                });
+        }
+
+        // 6b. Actual Prompt Preview Modal
+        if self.prompt_preview_open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.prompt_preview_open = false;
+            }
+            let sample_lines: Vec<String> = self
+                .translate_doc
+                .as_ref()
+                .map(|doc_lock| {
+                    let doc = doc_lock.read().unwrap();
+                    let mut out = Vec::new();
+                    for ch in &doc.chapters {
+                        for el in &ch.elements {
+                            if let ChapterElement::Text(p) = el {
+                                for s in &p.sentences {
+                                    if !s.orig_ai_html.trim().is_empty() {
+                                        out.push(s.orig_ai_html.clone());
+                                        if out.len() >= 3 {
+                                            return out;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![
+                        "「もういいの？」".to_string(),
+                        "彼女は静かに顔を上げ、こちらを見つめた。".to_string(),
+                        "『まだ足りない』と心の中でつぶやいた。".to_string(),
+                    ]
+                });
+            let (msgs, _) = build_translation_prompt(
+                &self.config.user_note,
+                &self.config.style,
+                &[],
+                &sample_lines,
+                &[],
+                false,
+            );
+            let sys_txt = msgs.first().map(|m| m.content.as_str()).unwrap_or("");
+            let user_txt = msgs.get(1).map(|m| m.content.as_str()).unwrap_or("");
+            let active_txt = if self.prompt_preview_tab == 1 {
+                user_txt
+            } else {
+                sys_txt
+            };
+
+            egui::Window::new("실제 번역 프롬프트")
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(Vec2::new(680.0, 480.0))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .frame(
+                    Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                        .corner_radius(CornerRadius::same(RADIUS_CARD))
+                        .inner_margin(Margin::same(16)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_height(CONTROL_HEIGHT);
+                        if let Some(new_tab) = underline_tabs(
+                            ui,
+                            "prompt_preview_tabs",
+                            true,
+                            self.prompt_preview_tab as usize,
+                            &["System 프롬프트", "User 입력"],
+                        ) {
+                            self.prompt_preview_tab = new_tab as u8;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action_button(
+                                ui,
+                                "prompt_preview_close",
+                                true,
+                                ButtonVariant::Ghost,
+                                "닫기",
+                            )
+                            .clicked()
+                            {
+                                self.prompt_preview_open = false;
+                            }
+                            if action_button(
+                                ui,
+                                "prompt_preview_copy",
+                                true,
+                                ButtonVariant::Secondary,
+                                "복사",
+                            )
+                            .clicked()
+                            {
+                                ctx.copy_text(active_txt.to_string());
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(BG_INPUT)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
+                        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ScrollArea::vertical()
+                                .id_salt("prompt_preview_scroll")
+                                .max_height(390.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(active_txt)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                        });
                 });
         }
 

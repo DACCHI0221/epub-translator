@@ -1,4 +1,5 @@
 use crate::config::resolve_portable_root;
+use crate::models::{NarrationTone, StylePreset, TranslationStyleConfig};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -264,8 +265,71 @@ pub fn should_use_prefill(model_id: &str, thinking_level: Option<&str>) -> bool 
         || lower.starts_with("gemma")
 }
 
+pub fn build_style_instructions(style: &TranslationStyleConfig) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    if style.preset != StylePreset::Custom {
+        let tone_rule = match style.narration_tone {
+            NarrationTone::Plain => {
+                "- Narration tone (해라체): Use plain literary endings (~다, ~는다, ~었다) for all narration."
+            }
+            NarrationTone::Polite => {
+                "- Narration tone (해요체): Use warm polite endings (~해요, ~했어요) for all narration."
+            }
+            NarrationTone::Formal => {
+                "- Narration tone (하십시오체): Use formal polite endings (~합니다, ~했습니다) for all narration."
+            }
+        };
+        parts.push(tone_rule.to_string());
+
+        let preset_rule = match style.preset {
+            StylePreset::Standard => {
+                "- Prose style (표준 소설체): Balanced, natural Korean novel prose."
+            }
+            StylePreset::LightNovel => {
+                "- Prose style (웹소설체): Brisk pacing and lively, expressive character dialogue."
+            }
+            StylePreset::Literary => {
+                "- Prose style (문학체): Refined vocabulary with lyrical imagery and emotional nuance."
+            }
+            StylePreset::Literal => {
+                "- Prose style (직역체): Closely preserve source sentence structure and detail in pure Korean."
+            }
+            StylePreset::Custom => "",
+        };
+        if !preset_rule.is_empty() {
+            parts.push(preset_rule.to_string());
+        }
+    }
+
+    if style.convert_quotes {
+        parts.push(
+            "- Quotes: Convert 「...」 dialogue to \"...\" and 『...』 inner thoughts to '...'."
+                .to_string(),
+        );
+    } else {
+        parts.push("- Quotes: Preserve original 「...」 and 『...』 brackets verbatim.".to_string());
+    }
+
+    let custom = style.custom_style_note.trim();
+    if !custom.is_empty() {
+        parts.push(format!("- Additional style instructions:\n{custom}"));
+    }
+
+    parts.join("\n")
+}
+
+pub fn apply_quote_style(text: &str, convert_quotes: bool) -> String {
+    if convert_quotes {
+        text.replace(['「', '」'], "\"").replace(['『', '』'], "'")
+    } else {
+        text.to_string()
+    }
+}
+
 pub fn build_translation_prompt(
     user_note: &str,
+    style: &TranslationStyleConfig,
     context_pairs: &[(String, String)],
     batch_lines: &[String],
     lookahead_lines: &[String],
@@ -283,13 +347,18 @@ pub fn build_translation_prompt(
     } else {
         ""
     };
+    let style_instructions = build_style_instructions(style);
 
     let system_content = format!(
-        "Translate Japanese light novel lines into natural Korean, preserving tone, register, and factual accuracy without over-localizing names.\n\
-Input: <main id=\"원문\"> contains <p id=\"N\"> source lines.{ref_note}\n\
-Output: Return ONLY <main id=\"번역\">...</main>, starting immediately with <main id=\"번역\"> and ending with </main>. Keep exact 1:1 <p id=\"N\"> tags per line (never merge, split, or skip lines) and preserve inline HTML tags.\n\
-Furigana & parentheses: Source readings like 漢字(かな) are hints ONLY. Use them to pick the right Korean word, then output ONE natural Korean term. Never output parenthetical glosses, readings, or dual translations like 직역(의역), 단어(원문), or A(B) unless the source had non-furigana explanatory parentheses.\n\
-Proper nouns: Prefer common Korean subculture spellings for Japanese names/terms (otherwise phonetic Japanese). Use Korean Hanja readings for Chinese proper nouns.{note_block}"
+        "You are a commercial Korean webnovel/light-novel JP->KR translator. Translate into natural, publication-grade Korean fiction.\n\
+[Rules]\n\
+1. Pure Korean & No Furigana/Duplicates: Leave no Japanese kana, kanji, or ruby in the output. Treat source parenthesized furigana 漢字(かな) as reading hints only—output ONE natural Korean term; never emit parenthetical glosses or dual translations like 직역(의역), 단어(원문), or A(B) unless the source had non-furigana explanatory parentheses.\n\
+2. Natural Prose: Avoid stiff translationese (~기에, ~인 것이다, ~것이니), mechanical 〜ている→~하고 있었다, redundant 그/그녀/그것, and word repetition. Localize idioms (適当に→편하게/대충, 首を傾げる→고개를 갸웃하다, 息を呑む→숨을 삼키다), SFX (ドキドキ→두근두근, ぎゅっと→꽉), and everyday terms (コンビニ→편의점, バイト→알바, 部活→동아리). Keep Japanese culture and currency (엔).\n\
+3. Numbers, Honorifics & Names: Use Arabic digits for volumes/chapters/grades/floors/time (4권, 6층, 15분, 2학년 3반) and Korean words for prose counts/amounts (오천 엔, 한 번, 두 사람). Space before 씨·군·선배 (센다이 씨, 타나카 군); attach 쨩 directly (유이쨩). Prefer common Korean subculture spellings for Japanese proper nouns (else phonetic Japanese) and Korean Hanja readings for Chinese names.\n\
+4. Narration vs Dialogue: Keep narration (outside quotes) strictly in the configured narration tone; never mix casual ~어/~야 or awkward ~군 into narration. Judge dialogue register strictly from Japanese verb endings (ignoring honorifics like ~씨): plain form -> 반말 (~어/아/야/잖아, 나); です/ます -> 존댓말 (~요/습니다, 저). Keep each speaker's voice consistent.\n\
+5. Format: Input <main id=\"원문\"> holds <p id=\"N\"> lines.{ref_note} Output ONLY <main id=\"번역\">...</main>, starting immediately with <main id=\"번역\"> and ending with </main>, with exact 1:1 <p id=\"N\"> tags (never merge/split/skip) and preserved inline HTML tags.\n\
+[Style]\n\
+{style_instructions}{note_block}"
     );
 
     let lookahead_block = if lookahead_lines.is_empty() {
@@ -1273,12 +1342,17 @@ mod tests {
         let batch = vec!["本1".to_string(), "本2".to_string()];
         let lookahead = vec!["後1".to_string(), "後2".to_string()];
 
+        let default_style = TranslationStyleConfig::default();
+
         // Non-prefill: previous context in unnumbered reference section, batch starts at id="1"
-        let (msgs, ctx_cnt) = build_translation_prompt("", &prev, &batch, &lookahead, false);
+        let (msgs, ctx_cnt) =
+            build_translation_prompt("", &default_style, &prev, &batch, &lookahead, false);
         assert_eq!(ctx_cnt, 0);
         assert!(msgs[0].content.contains("이전문맥"));
         assert!(msgs[0].content.contains("후속원문"));
         assert!(msgs[0].content.contains("furigana"));
+        assert!(msgs[0].content.contains("[Style]"));
+        assert!(msgs[0].content.contains("해라체"));
         assert!(msgs[1].content.contains("<main id=\"이전문맥\">"));
         assert!(msgs[1].content.contains("<p>原1 => 번1</p>"));
         assert!(!msgs[1].content.contains("<main id=\"번역\">"));
@@ -1288,13 +1362,77 @@ mod tests {
         assert!(msgs[1].content.contains("<p>後1</p>"));
 
         // Prefill: keeps assistant prefill and offset IDs
-        let (p_msgs, p_ctx) = build_translation_prompt("", &prev, &batch, &lookahead, true);
+        let (p_msgs, p_ctx) =
+            build_translation_prompt("", &default_style, &prev, &batch, &lookahead, true);
         assert_eq!(p_ctx, 5);
         assert_eq!(p_msgs.len(), 3);
         assert!(p_msgs[1].content.contains("<p id=\"6\">本1</p>"));
         assert!(p_msgs[1].content.contains("<p id=\"7\">本2</p>"));
         assert_eq!(p_msgs[2].role, "assistant");
         assert!(p_msgs[2].content.starts_with("<main id=\"번역\">"));
+    }
+
+    #[test]
+    fn test_build_style_instructions_presets_tones_and_quotes() {
+        let s1 = TranslationStyleConfig::default();
+        let t1 = build_style_instructions(&s1);
+        assert!(t1.contains("해라체"));
+        assert!(t1.contains("표준 소설체"));
+        assert!(t1.contains("Convert 「...」"));
+
+        let s2 = TranslationStyleConfig {
+            preset: StylePreset::LightNovel,
+            narration_tone: NarrationTone::Polite,
+            convert_quotes: false,
+            custom_style_note: String::new(),
+        };
+        let t2 = build_style_instructions(&s2);
+        assert!(t2.contains("해요체"));
+        assert!(t2.contains("웹소설체"));
+        assert!(t2.contains("Preserve original 「...」"));
+
+        let s3 = TranslationStyleConfig {
+            preset: StylePreset::Literary,
+            narration_tone: NarrationTone::Formal,
+            convert_quotes: true,
+            custom_style_note: String::new(),
+        };
+        let t3 = build_style_instructions(&s3);
+        assert!(t3.contains("하십시오체"));
+        assert!(t3.contains("문학체"));
+
+        let s4 = TranslationStyleConfig {
+            preset: StylePreset::Literal,
+            narration_tone: NarrationTone::Plain,
+            convert_quotes: true,
+            custom_style_note: String::new(),
+        };
+        let t4 = build_style_instructions(&s4);
+        assert!(t4.contains("직역체"));
+
+        let s5 = TranslationStyleConfig {
+            preset: StylePreset::Custom,
+            narration_tone: NarrationTone::Formal,
+            convert_quotes: false,
+            custom_style_note: "1인칭 독백체 유지".to_string(),
+        };
+        let t5 = build_style_instructions(&s5);
+        assert!(!t5.contains("하십시오체"));
+        assert!(!t5.contains("Prose style"));
+        assert!(t5.contains("Preserve original 「...」"));
+        assert!(t5.contains("1인칭 독백체 유지"));
+    }
+
+    #[test]
+    fn test_apply_quote_style() {
+        assert_eq!(
+            apply_quote_style("「안녕」 『그렇구나』", true),
+            "\"안녕\" '그렇구나'"
+        );
+        assert_eq!(
+            apply_quote_style("「안녕」 『그렇구나』", false),
+            "「안녕」 『그렇구나』"
+        );
     }
 
     #[test]

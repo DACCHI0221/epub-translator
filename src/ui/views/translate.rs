@@ -1,4 +1,4 @@
-﻿use crate::models::{AppConfig, TranslationProvider};
+﻿use crate::models::{AppConfig, NarrationTone, StylePreset, TranslationProvider};
 use crate::session::SessionCheckpoint;
 use crate::ui::theme::{
     action_button, font_medium, hairline_divider, progress_track, status_dot_label, ButtonVariant,
@@ -338,7 +338,7 @@ pub fn render_translate_view(
             ui.add_space(14.0);
 
             let rem_h = ui.available_height();
-            let editor_h = (rem_h - 78.0).max(80.0);
+            let editor_h = (rem_h - 110.0).max(72.0);
 
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -379,7 +379,135 @@ pub fn render_translate_view(
                     }
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+
+            // Compact inline style & narration tone bar
+            ui.horizontal(|ui| {
+                ui.set_height(26.0);
+                ui.label(RichText::new("문체").size(12.0).color(TEXT_SECONDARY));
+                ui.add_space(4.0);
+                for preset in [
+                    StylePreset::Standard,
+                    StylePreset::LightNovel,
+                    StylePreset::Literary,
+                    StylePreset::Literal,
+                    StylePreset::Custom,
+                ] {
+                    let active = state.config.style.preset == preset;
+                    let font_id = if active {
+                        font_medium(12.0)
+                    } else {
+                        egui::FontId::proportional(12.0)
+                    };
+                    let fg = if busy {
+                        TEXT_DISABLED
+                    } else if active {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    };
+                    let lbl = preset.short_label();
+                    let g = ui.painter().layout_no_wrap(lbl.to_string(), font_id.clone(), fg);
+                    let (r, mut resp) = ui.allocate_exact_size(
+                        Vec2::new(g.size().x + 6.0, 22.0),
+                        if busy { Sense::hover() } else { Sense::click() },
+                    );
+                    if !busy && resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let draw_fg = if !busy && resp.hovered() && !active {
+                        TEXT_SECONDARY
+                    } else {
+                        fg
+                    };
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        lbl,
+                        font_id,
+                        draw_fg,
+                    );
+                    if active {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(r.left() + 2.0, r.bottom() - 1.0),
+                                Pos2::new(r.right() - 2.0, r.bottom() - 1.0),
+                            ],
+                            Stroke::new(1.5_f32, if busy { TEXT_DISABLED } else { ACCENT }),
+                        );
+                    }
+                    resp = resp.on_hover_text(format!("{}: {}", preset.label(), preset.description()));
+                    if !busy && resp.clicked() && !active {
+                        state.config.style.preset = preset;
+                        actions.push(TranslateAction::ConfigChanged);
+                    }
+                    ui.add_space(2.0);
+                }
+
+                let tone_disabled = busy || state.config.style.preset == StylePreset::Custom;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for tone in [
+                        NarrationTone::Formal,
+                        NarrationTone::Polite,
+                        NarrationTone::Plain,
+                    ] {
+                        let active = state.config.style.narration_tone == tone;
+                        let font_id = if active && !tone_disabled {
+                            font_medium(12.0)
+                        } else {
+                            egui::FontId::proportional(12.0)
+                        };
+                        let fg = if tone_disabled {
+                            TEXT_DISABLED
+                        } else if active {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        };
+                        let lbl = tone.label();
+                        let g = ui.painter().layout_no_wrap(lbl.to_string(), font_id.clone(), fg);
+                        let (r, mut resp) = ui.allocate_exact_size(
+                            Vec2::new(g.size().x + 6.0, 22.0),
+                            if tone_disabled {
+                                Sense::hover()
+                            } else {
+                                Sense::click()
+                            },
+                        );
+                        if !tone_disabled && resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let draw_fg = if !tone_disabled && resp.hovered() && !active {
+                            TEXT_SECONDARY
+                        } else {
+                            fg
+                        };
+                        ui.painter().text(
+                            r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            lbl,
+                            font_id,
+                            draw_fg,
+                        );
+                        if active && !tone_disabled {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(r.left() + 2.0, r.bottom() - 1.0),
+                                    Pos2::new(r.right() - 2.0, r.bottom() - 1.0),
+                                ],
+                                Stroke::new(1.5_f32, ACCENT),
+                            );
+                        }
+                        resp = resp.on_hover_text(tone.sample());
+                        if !tone_disabled && resp.clicked() && !active {
+                            state.config.style.narration_tone = tone;
+                            actions.push(TranslateAction::ConfigChanged);
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+            });
+            ui.add_space(6.0);
 
             Frame::new()
                 .fill(if !busy { BG_INPUT } else { BG_DISABLED })

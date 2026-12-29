@@ -489,6 +489,94 @@ impl BilingualMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StylePreset {
+    #[default]
+    Standard,
+    LightNovel,
+    Literary,
+    Literal,
+    Custom,
+}
+
+impl StylePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            StylePreset::Standard => "표준 소설체",
+            StylePreset::LightNovel => "웹소설체",
+            StylePreset::Literary => "문학체",
+            StylePreset::Literal => "직역체",
+            StylePreset::Custom => "직접 지정",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            StylePreset::Standard => "표준",
+            StylePreset::LightNovel => "웹소설",
+            StylePreset::Literary => "문학",
+            StylePreset::Literal => "직역",
+            StylePreset::Custom => "직접",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            StylePreset::Standard => "자연스럽고 균형 잡힌 한국어 소설 서술",
+            StylePreset::LightNovel => "경쾌한 호흡과 생동감 있는 캐릭터 대사 강조",
+            StylePreset::Literary => "정제된 어휘와 섬세한 감정·묘사 중심",
+            StylePreset::Literal => "원문 구조와 세세한 정보를 충실히 보존",
+            StylePreset::Custom => "프리셋을 끄고 아래 추가 문체 지침만 사용",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NarrationTone {
+    #[default]
+    Plain,
+    Polite,
+    Formal,
+}
+
+impl NarrationTone {
+    pub fn label(self) -> &'static str {
+        match self {
+            NarrationTone::Plain => "해라체",
+            NarrationTone::Polite => "해요체",
+            NarrationTone::Formal => "하십시오체",
+        }
+    }
+
+    pub fn sample(self) -> &'static str {
+        match self {
+            NarrationTone::Plain => "~다 / ~는다 / ~었다",
+            NarrationTone::Polite => "~해요 / ~했어요",
+            NarrationTone::Formal => "~합니다 / ~했습니다",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslationStyleConfig {
+    pub preset: StylePreset,
+    pub narration_tone: NarrationTone,
+    pub convert_quotes: bool,
+    pub custom_style_note: String,
+}
+
+impl Default for TranslationStyleConfig {
+    fn default() -> Self {
+        Self {
+            preset: StylePreset::Standard,
+            narration_tone: NarrationTone::Plain,
+            convert_quotes: true,
+            custom_style_note: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BilingualConfig {
@@ -693,6 +781,7 @@ pub struct AppConfig {
     pub verified_keys: HashMap<String, bool>,
     pub api_cooldown_secs: f32,
     pub bilingual: BilingualConfig,
+    pub style: TranslationStyleConfig,
     pub show_log_panel: bool,
     pub sidebar_collapsed: bool,
     pub models_custom_override: bool,
@@ -734,6 +823,7 @@ impl Default for AppConfig {
             verified_keys: HashMap::new(),
             api_cooldown_secs: 7.0,
             bilingual: BilingualConfig::default(),
+            style: TranslationStyleConfig::default(),
             show_log_panel: true,
             sidebar_collapsed: false,
             models_custom_override: false,
