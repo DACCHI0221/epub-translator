@@ -6,33 +6,33 @@ use egui::{
 };
 use std::path::PathBuf;
 
-// Pure OLED Dark Monochrome Ramp (unslop + toss-tech-design-v2 high-contrast dark)
+// Pure OLED Dark Monochrome Ramp (refined subtle neutral borders)
 pub const BG_CHROME: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
 pub const BG_BASE: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
-pub const BG_CARD: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0A);
-pub const BG_RAISED: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
-pub const BG_HOVER: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x1D);
-pub const BG_INPUT: Color32 = Color32::from_rgb(0x08, 0x08, 0x08);
-pub const BG_DISABLED: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0A);
+pub const BG_CARD: Color32 = Color32::from_rgb(0x0E, 0x0E, 0x10);
+pub const BG_RAISED: Color32 = Color32::from_rgb(0x16, 0x16, 0x1A);
+pub const BG_HOVER: Color32 = Color32::from_rgb(0x1F, 0x1F, 0x25);
+pub const BG_INPUT: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0C);
+pub const BG_DISABLED: Color32 = Color32::from_rgb(0x0E, 0x0E, 0x10);
 
 // Neutral hairlines
-pub const HAIRLINE_SOLID: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
+pub const HAIRLINE_SOLID: Color32 = Color32::from_rgb(0x20, 0x20, 0x26);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x30, 0x30, 0x3A);
 
 // Three text roles + disabled
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9E, 0x9E, 0x9E);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
-pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xED, 0xED, 0xEF);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9C, 0x9C, 0xA6);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x66, 0x66, 0x70);
+pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x40, 0x40, 0x48);
 
-// Pure White Primary CTA & Accent on OLED Black
-pub const BTN_PRIMARY_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-pub const BTN_PRIMARY_HOVER: Color32 = Color32::from_rgb(0xE5, 0xE5, 0xE5);
-pub const BTN_PRIMARY_FG: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+// Crisp light Primary CTA & Accent on OLED Black
+pub const BTN_PRIMARY_BG: Color32 = Color32::from_rgb(0xED, 0xED, 0xEF);
+pub const BTN_PRIMARY_HOVER: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const BTN_PRIMARY_FG: Color32 = Color32::from_rgb(0x09, 0x09, 0x0B);
 
-pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const ACCENT: Color32 = Color32::from_rgb(0xED, 0xED, 0xEF);
 pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x24);
 
 // Toned semantic colors
 pub const SUCCESS: Color32 = Color32::from_rgb(0x4C, 0xC3, 0x8A);
@@ -40,10 +40,10 @@ pub const WARNING: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3B);
 pub const ERROR: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
 pub const ERROR_TINT: Color32 = Color32::from_rgb(0x1E, 0x0D, 0x0E);
 
-// Unified 4px Geometry
-pub const RADIUS_CARD: u8 = 4;
-pub const RADIUS_CONTROL: u8 = 4;
-pub const RADIUS_PILL: u8 = 4;
+// Refined Geometry
+pub const RADIUS_CARD: u8 = 8;
+pub const RADIUS_CONTROL: u8 = 6;
+pub const RADIUS_PILL: u8 = 6;
 pub const RADIUS_KEYCAP: u8 = 4;
 pub const CONTROL_HEIGHT: f32 = 32.0;
 pub const ICON_BTN_SIZE: f32 = 32.0;
@@ -61,6 +61,11 @@ pub fn font_jp(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("jp".into()))
 }
 
+pub fn font_reader(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("reader".into()))
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
     BookMark,
@@ -84,6 +89,7 @@ pub enum IconKind {
     ZoomOut,
     GripVertical,
     Plus,
+    NavLibrary,
     NavTranslate,
     NavReader,
     NavEdit,
@@ -92,6 +98,13 @@ pub enum IconKind {
     NavGuide,
     SidebarCollapse,
     SidebarExpand,
+    GridView,
+    ListView,
+    Copy,
+    Trash,
+    Pencil,
+    Download,
+    ArrowLeft,
 }
 
 const SVG_BOOK_MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v14" stroke="#9E9E9E"/><path d="M3 5a2 2 0 0 1 2-2h5a3 3 0 0 1 2 1v16a3 3 0 0 0-2-1H5a2 2 0 0 1-2-2V5Z" stroke="#FFFFFF"/><path d="M21 5a2 2 0 0 0-2-2h-5a3 3 0 0 0-2 1v16a3 3 0 0 1 2-1h5a2 2 0 0 0 2-2V5Z" stroke="#FFFFFF"/></svg>"##;
@@ -151,6 +164,22 @@ const SVG_NAV_GUIDE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width=
 const SVG_SIDEBAR_COLLAPSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/></svg>"##;
 
 const SVG_SIDEBAR_EXPAND: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/></svg>"##;
+
+const SVG_NAV_LIBRARY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></svg>"##;
+
+const SVG_GRID_VIEW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>"##;
+
+const SVG_LIST_VIEW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/></svg>"##;
+
+const SVG_COPY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"##;
+
+const SVG_TRASH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>"##;
+
+const SVG_PENCIL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>"##;
+
+const SVG_DOWNLOAD: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>"##;
+
+const SVG_ARROW_LEFT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>"##;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -222,7 +251,10 @@ pub fn install_fonts_and_theme(ctx: &egui::Context) {
     // Explicit Japanese original family (PretendardJP + fallback)
     let mut jp_list = vec!["pretendard_jp".to_owned()];
     jp_list.extend(fallbacks.clone());
-    fonts.families.insert(FontFamily::Name("jp".into()), jp_list);
+    fonts.families.insert(FontFamily::Name("jp".into()), jp_list.clone());
+
+    // Reader body family (overridable via apply_reader_font)
+    fonts.families.insert(FontFamily::Name("reader".into()), jp_list);
 
     // Monospace: unified on PretendardJP so numbers, keys, badges, and logs match typography
     if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
@@ -237,6 +269,93 @@ pub fn install_fonts_and_theme(ctx: &egui::Context) {
     egui_extras::install_image_loaders(ctx);
 }
 
+pub fn apply_reader_font(ctx: &egui::Context, family_name: &str) {
+    let key = family_name.trim().to_ascii_lowercase();
+    let cache_id = Id::new("et_active_reader_font_key");
+    let prev = ctx.data(|d| d.get_temp::<String>(cache_id));
+    if prev.as_deref() == Some(key.as_str()) {
+        return;
+    }
+
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "pretendard_jp".to_owned(),
+        FontData::from_static(PRETENDARD_JP_REGULAR).into(),
+    );
+    fonts.font_data.insert(
+        "pretendard_jp_semibold".to_owned(),
+        FontData::from_static(PRETENDARD_JP_SEMIBOLD).into(),
+    );
+
+    let font_dirs = collect_windows_font_dirs();
+    let mut fallbacks = Vec::new();
+    for (name, filename) in [("meiryo", "meiryo.ttc"), ("yugothic", "YuGothR.ttc")] {
+        if let Some(bytes) = find_font_bytes(&font_dirs, filename) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), FontData::from_owned(bytes).into());
+            fallbacks.push(name.to_owned());
+        }
+    }
+
+    let mut reader_list = Vec::new();
+    if !key.is_empty() && key != "pretendard" && key != "pretendard jp" {
+        let candidates: Vec<&str> = match key.as_str() {
+            "noto_serif" | "serif" | "명조" => vec!["NotoSerifKR-Regular.ttf", "NotoSerifKR-Regular.otf", "NotoSerifCJKkr-Regular.otf", "batang.ttc", "malgun.ttf"],
+            "batang" | "바탕" => vec!["batang.ttc"],
+            "malgun" | "맑은 고딕" => vec!["malgun.ttf"],
+            "nanum_gothic" | "나눔고딕" => vec!["NanumGothic.ttf", "NanumGothicRegular.ttf"],
+            "nanum_myeongjo" | "나눔명조" => vec!["NanumMyeongjo.ttf", "NanumMyeongjoRegular.ttf"],
+            "maruburi" | "마루부리" => vec!["MaruBuri-Regular.ttf", "MaruBuri-Regular.otf"],
+            _ => vec![],
+        };
+        let found = candidates
+            .iter()
+            .find_map(|f| find_font_bytes(&font_dirs, f))
+            .or_else(|| find_font_bytes_fuzzy(&font_dirs, &key));
+        if let Some(bytes) = found {
+            let slot = format!("reader_custom_{key}");
+            fonts
+                .font_data
+                .insert(slot.clone(), FontData::from_owned(bytes).into());
+            reader_list.push(slot);
+        }
+    }
+    reader_list.push("pretendard_jp".to_owned());
+    reader_list.extend(fallbacks.clone());
+
+    if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+        family.insert(0, "pretendard_jp".to_owned());
+        for (i, fb) in fallbacks.iter().enumerate() {
+            family.insert(1 + i, fb.clone());
+        }
+    }
+    let mut medium_list = vec![
+        "pretendard_jp_semibold".to_owned(),
+        "pretendard_jp".to_owned(),
+    ];
+    medium_list.extend(fallbacks.clone());
+    fonts
+        .families
+        .insert(FontFamily::Name("medium".into()), medium_list);
+
+    let mut jp_list = vec!["pretendard_jp".to_owned()];
+    jp_list.extend(fallbacks.clone());
+    fonts.families.insert(FontFamily::Name("jp".into()), jp_list);
+    fonts
+        .families
+        .insert(FontFamily::Name("reader".into()), reader_list);
+
+    if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+        family.insert(0, "pretendard_jp".to_owned());
+        for (i, fb) in fallbacks.iter().enumerate() {
+            family.insert(1 + i, fb.clone());
+        }
+    }
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|d| d.insert_temp(cache_id, key));
+}
+
 pub fn apply_visuals(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
@@ -244,8 +363,22 @@ pub fn apply_visuals(ctx: &egui::Context) {
     style.spacing.window_margin = Margin::same(16);
     style.spacing.interact_size.y = 20.0;
     style.spacing.combo_height = 280.0;
-    style.spacing.scroll.bar_width = 6.0;
-    style.spacing.scroll.floating = true;
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 0.0,
+        handle_min_length: 0.0,
+        bar_inner_margin: 0.0,
+        bar_outer_margin: 0.0,
+        floating_width: 0.0,
+        floating_allocated_width: 0.0,
+        foreground_color: false,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        dormant_handle_opacity: 0.0,
+        active_handle_opacity: 0.0,
+        interact_handle_opacity: 0.0,
+    };
 
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BG_BASE;
@@ -275,14 +408,15 @@ pub fn apply_visuals(ctx: &egui::Context) {
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
+    let soft_focus_stroke = Color32::from_rgb(0x4A, 0x4A, 0x56);
     visuals.widgets.active.bg_fill = ACCENT_SOFT;
     visuals.widgets.active.weak_bg_fill = ACCENT_SOFT;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, soft_focus_stroke);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
-    visuals.selection.bg_fill = ACCENT_SOFT;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.selection.bg_fill = Color32::from_rgb(0x28, 0x28, 0x32);
+    visuals.selection.stroke = Stroke::new(1.0_f32, soft_focus_stroke);
     visuals.hyperlink_color = ACCENT_LIGHT;
 
     style.visuals = visuals;
@@ -316,6 +450,48 @@ fn find_font_bytes(dirs: &[PathBuf], filename: &str) -> Option<Vec<u8>> {
     None
 }
 
+fn find_font_bytes_fuzzy(dirs: &[PathBuf], query_lower: &str) -> Option<Vec<u8>> {
+    let q_compact: String = query_lower
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c > '\u{7F}')
+        .collect();
+    if q_compact.len() < 2 {
+        return None;
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "ttf" | "otf" | "ttc") {
+                continue;
+            }
+            let stem_compact: String = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c > '\u{7F}')
+                .collect();
+            if stem_compact.contains(&q_compact) {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn svg_icon_spec(kind: IconKind) -> (&'static str, &'static [u8], bool) {
     match kind {
         IconKind::BookMark => ("bytes://icon/bookmark.svg", SVG_BOOK_MARK, false),
@@ -339,6 +515,7 @@ fn svg_icon_spec(kind: IconKind) -> (&'static str, &'static [u8], bool) {
         IconKind::ZoomOut => ("bytes://icon/zoom_out.svg", SVG_ZOOM_OUT, true),
         IconKind::GripVertical => ("bytes://icon/grip_vertical.svg", SVG_GRIP_VERTICAL, true),
         IconKind::Plus => ("bytes://icon/plus.svg", SVG_PLUS, true),
+        IconKind::NavLibrary => ("bytes://icon/nav_library.svg", SVG_NAV_LIBRARY, true),
         IconKind::NavTranslate => ("bytes://icon/nav_translate.svg", SVG_NAV_TRANSLATE, true),
         IconKind::NavReader => ("bytes://icon/nav_reader.svg", SVG_NAV_READER, true),
         IconKind::NavEdit => ("bytes://icon/nav_edit.svg", SVG_NAV_EDIT, true),
@@ -347,6 +524,13 @@ fn svg_icon_spec(kind: IconKind) -> (&'static str, &'static [u8], bool) {
         IconKind::NavGuide => ("bytes://icon/nav_guide.svg", SVG_NAV_GUIDE, true),
         IconKind::SidebarCollapse => ("bytes://icon/sidebar_collapse.svg", SVG_SIDEBAR_COLLAPSE, true),
         IconKind::SidebarExpand => ("bytes://icon/sidebar_expand.svg", SVG_SIDEBAR_EXPAND, true),
+        IconKind::GridView => ("bytes://icon/grid_view.svg", SVG_GRID_VIEW, true),
+        IconKind::ListView => ("bytes://icon/list_view.svg", SVG_LIST_VIEW, true),
+        IconKind::Copy => ("bytes://icon/copy.svg", SVG_COPY, true),
+        IconKind::Trash => ("bytes://icon/trash.svg", SVG_TRASH, true),
+        IconKind::Pencil => ("bytes://icon/pencil.svg", SVG_PENCIL, true),
+        IconKind::Download => ("bytes://icon/download.svg", SVG_DOWNLOAD, true),
+        IconKind::ArrowLeft => ("bytes://icon/arrow_left.svg", SVG_ARROW_LEFT, true),
     }
 }
 
@@ -1226,4 +1410,219 @@ fn build_inline_markdown_job(text: &str) -> LayoutJob {
         );
     }
     job
+}
+
+pub fn show_oled_modal<R>(
+    ctx: &egui::Context,
+    id_salt: &str,
+    title: &str,
+    width: f32,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    if !*open {
+        return None;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        return None;
+    }
+
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new(("oled_modal_scrim", id_salt)))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 185));
+        });
+
+    let mut result = None;
+    let clamped_w = width.min((screen.width() - 48.0).max(260.0));
+    egui::Area::new(Id::new(("oled_modal_card", id_salt)))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(RADIUS_CARD))
+                .inner_margin(Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_width(clamped_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(title)
+                                .font(font_medium(15.0))
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                &format!("modal_close_{id_salt}"),
+                                true,
+                                IconKind::Close,
+                                Vec2::splat(26.0),
+                                "닫기",
+                            )
+                            .clicked()
+                            {
+                                *open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    hairline_divider(ui);
+                    ui.add_space(14.0);
+                    result = Some(add_contents(ui));
+                });
+        });
+    result
+}
+
+pub fn modern_slider(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    label: &str,
+    value_text: &str,
+) -> bool {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(f32::EPSILON);
+    let mut changed = false;
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label).size(12.5).color(TEXT_SECONDARY));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(value_text)
+                        .font(font_medium(12.5))
+                        .color(TEXT_PRIMARY),
+                );
+            });
+        });
+
+        let avail_w = ui.available_width().max(80.0);
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(avail_w, 20.0),
+            Sense::click_and_drag(),
+        );
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let pad_x = 7.0_f32;
+        let track_left = rect.left() + pad_x;
+        let track_right = (rect.right() - pad_x).max(track_left + 1.0);
+        if (resp.clicked() || resp.dragged()) && ui.is_enabled() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let t = ((pos.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
+                let next = min + t * span;
+                if (next - *value).abs() > 0.0001 {
+                    *value = next;
+                    changed = true;
+                }
+            }
+        }
+        let t = ((*value - min) / span).clamp(0.0, 1.0);
+        let track_y = rect.center().y;
+        let knob_x = track_left + t * (track_right - track_left);
+
+        ui.painter().rect_filled(
+            Rect::from_min_max(Pos2::new(track_left, track_y - 2.0), Pos2::new(track_right, track_y + 2.0)),
+            CornerRadius::same(2),
+            Color32::from_rgb(0x28, 0x28, 0x30),
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_max(Pos2::new(track_left, track_y - 2.0), Pos2::new(knob_x, track_y + 2.0)),
+            CornerRadius::same(2),
+            TEXT_PRIMARY,
+        );
+        let radius = if resp.dragged() || resp.hovered() { 7.5 } else { 6.5 };
+        ui.painter().circle_filled(Pos2::new(knob_x, track_y), radius, TEXT_PRIMARY);
+    });
+    let _ = id_salt;
+    changed
+}
+
+pub fn pill_segmented(
+    ui: &mut Ui,
+    id_salt: &str,
+    enabled: bool,
+    selected_idx: usize,
+    options: &[&str],
+) -> Option<usize> {
+    if options.is_empty() {
+        return None;
+    }
+    let mut clicked = None;
+    let total_w = ui.available_width().max(120.0);
+    let inner_pad = 3.0_f32;
+    let h = 32.0_f32;
+    let (rail_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+
+    ui.painter().rect(
+        rail_rect,
+        CornerRadius::same(RADIUS_CONTROL),
+        BG_INPUT,
+        Stroke::new(1.0_f32, HAIRLINE_SOLID),
+        StrokeKind::Inside,
+    );
+
+    let seg_w = ((total_w - inner_pad * 2.0) / options.len() as f32).max(24.0);
+    let sel = selected_idx.min(options.len() - 1);
+    let anim_x = ui.ctx().animate_value_with_time(
+        Id::new(("pseg_x", id_salt)),
+        rail_rect.left() + inner_pad + seg_w * sel as f32,
+        0.13,
+    );
+
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(anim_x, rail_rect.top() + inner_pad),
+        Vec2::new(seg_w, h - inner_pad * 2.0),
+    );
+    ui.painter().rect(
+        pill_rect,
+        CornerRadius::same(RADIUS_CONTROL.saturating_sub(1)),
+        BG_RAISED,
+        Stroke::new(1.0_f32, BORDER_STRONG),
+        StrokeKind::Inside,
+    );
+
+    for (idx, opt) in options.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(rail_rect.left() + inner_pad + seg_w * idx as f32, rail_rect.top()),
+            Vec2::new(seg_w, h),
+        );
+        let resp = ui.interact(
+            seg_rect,
+            Id::new(("pseg_opt", id_salt, idx)),
+            if enabled { Sense::click() } else { Sense::hover() },
+        );
+        if enabled && resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() && enabled {
+            clicked = Some(idx);
+        }
+        let color = if !enabled {
+            TEXT_DISABLED
+        } else if idx == sel || resp.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        let font = if idx == sel {
+            font_medium(12.5)
+        } else {
+            FontId::proportional(12.5)
+        };
+        ui.painter()
+            .text(seg_rect.center(), Align2::CENTER_CENTER, *opt, font, color);
+    }
+    clicked
 }

@@ -116,9 +116,12 @@ pub fn load_config_from(path: &Path) -> AppConfig {
             cfg.retry_temp = cfg.retry_temp.clamp(0.0, 2.0);
             cfg.api_cooldown_secs = cfg.api_cooldown_secs.clamp(0.0, 60.0);
             cfg.bilingual.orig_font_size_em = cfg.bilingual.orig_font_size_em.clamp(0.65, 1.15);
-            cfg.reader_font_size = cfg.reader_font_size.clamp(13.0, 24.0);
+            cfg.reader_font_size = cfg.reader_font_size.clamp(13.0, 28.0);
             cfg.reader_line_height = cfg.reader_line_height.clamp(1.25, 2.30);
             cfg.reader_paragraph_spacing = cfg.reader_paragraph_spacing.clamp(6.0, 40.0);
+            if cfg.reader_font_family.trim().is_empty() {
+                cfg.reader_font_family = "pretendard".to_string();
+            }
 
             if cfg.openai.base_url.trim().is_empty() {
                 cfg.openai.base_url = "https://api.openai.com/v1".to_string();
@@ -153,6 +156,14 @@ pub fn load_config_from(path: &Path) -> AppConfig {
             cfg.local.prev_context_lines = cfg.local.prev_context_lines.clamp(0, 30);
             cfg.local.next_context_lines = cfg.local.next_context_lines.clamp(0, 30);
             cfg.local.temperature = cfg.local.temperature.clamp(0.0, 2.0);
+            if cfg.local.top_p <= 0.0 {
+                cfg.local.top_p = 0.90;
+            }
+            cfg.local.top_p = cfg.local.top_p.clamp(0.5, 1.0);
+            if cfg.local.max_output_tokens == 0 {
+                cfg.local.max_output_tokens = 4096;
+            }
+            cfg.local.max_output_tokens = cfg.local.max_output_tokens.clamp(1024, 16384);
             if cfg.local.port == 0 {
                 cfg.local.port = 18080;
             }

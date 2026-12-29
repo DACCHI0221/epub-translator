@@ -1,9 +1,9 @@
 use crate::epub::bilingual::{
     apply_replace_rules, generate_bilingual_css, BILINGUAL_CSS_FILENAME, BILINGUAL_CSS_OPF_ID,
-    CLASS_ORIG, CLASS_TRANS,
+    CLASS_IMG_CAPTION, CLASS_ORIG, CLASS_TRANS,
 };
 use crate::epub::parser::{
-    collect_chapter_targets, escape_xml_attr, escape_xml_text, is_void_xhtml_tag,
+    collect_chapter_targets, escape_xml_attr, escape_xml_text, has_class, is_void_xhtml_tag,
     parse_html_document, parse_html_fragment, unwrap_kobospans, ChapterTarget,
 };
 use crate::epub::reader::{posix_dirname, posix_join, posix_relative_path};
@@ -13,7 +13,7 @@ use crate::models::{
 };
 use kuchikiki::{NodeData, NodeRef};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -249,6 +249,97 @@ fn render_chapter_xhtml(
         );
     }
 
+    // Remove stale illustration captions so re-saves are idempotent
+    let stale_captions: Vec<NodeRef> = dom
+        .descendants()
+        .filter(|n| has_class(n, CLASS_IMG_CAPTION))
+        .collect();
+    for cap in stale_captions {
+        cap.detach();
+    }
+
+    // Re-insert illustration OCR translations after the outermost safe container
+    let mut captions_by_path: HashMap<String, VecDeque<Option<String>>> = HashMap::new();
+    for el in &chapter.elements {
+        if let ChapterElement::Image {
+            src_path,
+            ocr_translation,
+            ..
+        } = el
+        {
+            captions_by_path
+                .entry(src_path.clone())
+                .or_default()
+                .push_back(ocr_translation.clone());
+        }
+    }
+    if captions_by_path
+        .values()
+        .any(|q| q.iter().any(|v| v.as_deref().is_some_and(|s| !s.trim().is_empty())))
+    {
+        let base_dir = posix_dirname(&chapter.filename);
+        let img_nodes: Vec<(NodeRef, String)> = dom
+            .descendants()
+            .filter_map(|n| {
+                let el = n.as_element()?;
+                let tag = el.name.local.as_ref();
+                if tag != "img" && tag != "image" {
+                    return None;
+                }
+                let attrs = el.attributes.borrow();
+                let raw_src = attrs
+                    .get("src")
+                    .or_else(|| attrs.get("xlink:href"))
+                    .or_else(|| {
+                        attrs
+                            .map
+                            .iter()
+                            .find(|(k, _)| k.local.as_ref() == "href")
+                            .map(|(_, v)| v.value.as_str())
+                    })?;
+                let decoded = urlencoding::decode(raw_src)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| raw_src.to_string());
+                Some((n.clone(), posix_join(base_dir, &decoded)))
+            })
+            .collect();
+
+        for (img_node, target_path) in img_nodes {
+            let Some(queue) = captions_by_path.get_mut(&target_path) else {
+                continue;
+            };
+            let Some(Some(caption_raw)) = queue.pop_front() else {
+                continue;
+            };
+            let lines: Vec<String> = caption_raw
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .map(|l| {
+                    let replaced = if replace_rules.is_empty() {
+                        l.to_string()
+                    } else {
+                        apply_replace_rules(l, replace_rules)
+                    };
+                    format!("<p style=\"margin:0.15em 0;text-indent:0;\">{}</p>", escape_xml_text(&replaced))
+                })
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let caption_html = format!(
+                "<div class=\"{CLASS_IMG_CAPTION}\" xml:lang=\"ko\" lang=\"ko\" style=\"display:block;margin:0.4em 0 0.85em 0;padding:0.35em 0.65em;border-left:2px solid #666666;font-size:0.9em;line-height:1.5;text-indent:0;\">{}</div>",
+                lines.join("")
+            );
+            let anchor = find_safe_image_anchor(&img_node);
+            let mut prev = anchor;
+            for node in parse_html_fragment(&caption_html) {
+                prev.insert_after(node.clone());
+                prev = node;
+            }
+        }
+    }
+
     // Update <html> root attributes for Kobo/Kindle horizontal Korean rendering
     if let Ok(html_match) = dom.select_first("html") {
         let mut attrs = html_match.attributes.borrow_mut();
@@ -450,6 +541,28 @@ fn apply_block_to_dom(
         }
     }
     let _ = save_mode;
+}
+
+fn find_safe_image_anchor(img_node: &NodeRef) -> NodeRef {
+    let mut cur = img_node.clone();
+    while let Some(parent) = cur.parent() {
+        let Some(el) = parent.as_element() else {
+            break;
+        };
+        let tag = el.name.local.as_ref().to_ascii_lowercase();
+        if matches!(tag.as_str(), "body" | "html" | "section" | "article" | "main") {
+            break;
+        }
+        let must_climb = matches!(tag.as_str(), "svg" | "figure" | "picture" | "a" | "span");
+        let empty_wrapper = matches!(tag.as_str(), "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            && parent.text_contents().trim().is_empty();
+        if must_climb || empty_wrapper {
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    cur
 }
 
 fn create_sibling_element(tag_name: &str) -> NodeRef {

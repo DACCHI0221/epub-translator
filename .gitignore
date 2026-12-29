@@ -4,6 +4,7 @@ epub_translation_config.json
 sessions/
 logs/
 local_llm/
+library/
 target/
 *.epub
 *.gguf

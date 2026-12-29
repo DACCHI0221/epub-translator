@@ -29,6 +29,7 @@ pub enum CliTool {
 }
 
 impl CliTool {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             CliTool::ClaudeCode => "Claude Code",
@@ -88,6 +89,7 @@ pub enum LocalQuant {
 }
 
 impl LocalQuant {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             LocalQuant::UdQ4KXl => "UD-Q4_K_XL",
@@ -302,6 +304,9 @@ pub struct LocalLlmConfig {
     pub prev_context_lines: usize,
     pub next_context_lines: usize,
     pub temperature: f32,
+    pub top_p: f32,
+    pub max_output_tokens: usize,
+    pub quality_preset: QualityPreset,
     pub gpu_layers: i32,
     pub port: u16,
     pub auto_recommended_applied: bool,
@@ -320,10 +325,13 @@ impl Default for LocalLlmConfig {
             external_server_url: "http://127.0.0.1:11434/v1".to_string(),
             external_model_name: String::new(),
             context_size: 8192,
-            max_chunk_tokens: 2048,
-            prev_context_lines: 3,
-            next_context_lines: 2,
-            temperature: 0.7,
+            max_chunk_tokens: 900,
+            prev_context_lines: 6,
+            next_context_lines: 4,
+            temperature: 0.60,
+            top_p: 0.90,
+            max_output_tokens: 4096,
+            quality_preset: QualityPreset::Recommended,
             gpu_layers: -1,
             port: 18080,
             auto_recommended_applied: false,
@@ -480,6 +488,7 @@ pub enum BilingualMode {
 }
 
 impl BilingualMode {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             BilingualMode::Off => "끄기 (번역문만)",
@@ -500,6 +509,7 @@ pub enum StylePreset {
 }
 
 impl StylePreset {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             StylePreset::Standard => "표준 소설체",
@@ -540,6 +550,7 @@ pub enum NarrationTone {
 }
 
 impl NarrationTone {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             NarrationTone::Plain => "해라체",
@@ -573,6 +584,260 @@ impl Default for TranslationStyleConfig {
             narration_tone: NarrationTone::Plain,
             convert_quotes: true,
             custom_style_note: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ReaderTheme {
+    Paper,
+    Sepia,
+    DimDark,
+    #[default]
+    OledDark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ReaderMaxWidth {
+    Narrow,
+    #[default]
+    Normal,
+    Wide,
+}
+
+impl ReaderMaxWidth {
+    pub fn px(self) -> f32 {
+        match self {
+            ReaderMaxWidth::Narrow => 720.0,
+            ReaderMaxWidth::Normal => 860.0,
+            ReaderMaxWidth::Wide => 1040.0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            ReaderMaxWidth::Narrow => "좁게",
+            ReaderMaxWidth::Normal => "보통",
+            ReaderMaxWidth::Wide => "넓게",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BilingualLayout {
+    #[default]
+    Interlinear,
+    Split,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum QualityPreset {
+    #[default]
+    Recommended,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GlossaryCategory {
+    Character,
+    Place,
+    #[default]
+    Term,
+    Other,
+}
+
+impl GlossaryCategory {
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            GlossaryCategory::Character => "인물",
+            GlossaryCategory::Place => "지명",
+            GlossaryCategory::Term => "고유명사",
+            GlossaryCategory::Other => "기타",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlossaryEntry {
+    pub source_jp: String,
+    pub target_ko: String,
+    pub category: GlossaryCategory,
+    pub note: String,
+    pub always_include: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WebSiteKind {
+    Epub,
+    Kakuyomu,
+    Narou,
+    Hameln,
+    #[default]
+    Generic,
+    Local,
+}
+
+impl WebSiteKind {
+    pub fn badge(self) -> &'static str {
+        match self {
+            WebSiteKind::Epub => "EPUB",
+            WebSiteKind::Kakuyomu => "카쿠요무",
+            WebSiteKind::Narou => "소설가가 되자",
+            WebSiteKind::Hameln => "하멜른",
+            WebSiteKind::Local => "TXT",
+            WebSiteKind::Generic => "웹소설",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TocEpisode {
+    pub episode_id: String,
+    pub title: String,
+    pub url: String,
+    pub chapter_title: String,
+    pub order: usize,
+    pub cached: bool,
+    pub translated_count: usize,
+    pub total_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WorkProfile {
+    pub id: String,
+    pub home_url: Option<String>,
+    pub epub_path: Option<PathBuf>,
+    pub site_kind: WebSiteKind,
+    pub jp_title: String,
+    pub ko_title: String,
+    pub author: String,
+    pub glossary: Vec<GlossaryEntry>,
+    pub style: TranslationStyleConfig,
+    pub episodes: Vec<TocEpisode>,
+    pub epub_done_sentences: usize,
+    pub epub_total_sentences: usize,
+    pub last_episode_id: Option<String>,
+    pub last_read_at: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: String,
+}
+
+impl WorkProfile {
+    pub fn display_title(&self) -> &str {
+        if !self.ko_title.trim().is_empty() {
+            self.ko_title.trim()
+        } else if !self.jp_title.trim().is_empty() {
+            self.jp_title.trim()
+        } else {
+            "제목 없는 작품"
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum DocumentSource {
+    WebEpisode {
+        work_id: String,
+        episode_id: String,
+        url: String,
+        work_home_url: Option<String>,
+        prev_url: Option<String>,
+        next_url: Option<String>,
+    },
+    TxtFile {
+        path: PathBuf,
+    },
+    PastedText,
+}
+
+impl Default for DocumentSource {
+    fn default() -> Self {
+        DocumentSource::PastedText
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NovelSentence {
+    pub sent_id: String,
+    pub orig_raw: String,
+    pub orig_display: String,
+    pub trans: String,
+    pub status: SentenceStatus,
+    pub is_heading: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NovelParagraph {
+    pub para_id: usize,
+    pub is_heading: bool,
+    pub is_blank_separator: bool,
+    pub sentences: Vec<NovelSentence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NovelDocument {
+    pub id: String,
+    pub work_id: Option<String>,
+    pub episode_id: Option<String>,
+    pub title: String,
+    pub work_title_jp: String,
+    pub site_kind: WebSiteKind,
+    pub source: DocumentSource,
+    pub paragraphs: Vec<NovelParagraph>,
+    pub updated_at: String,
+}
+
+impl NovelDocument {
+    pub fn total_sentences(&self) -> usize {
+        self.paragraphs
+            .iter()
+            .filter(|p| !p.is_blank_separator)
+            .map(|p| p.sentences.len())
+            .sum()
+    }
+
+    pub fn completed_sentences(&self) -> usize {
+        self.paragraphs
+            .iter()
+            .filter(|p| !p.is_blank_separator)
+            .flat_map(|p| p.sentences.iter())
+            .filter(|s| s.status == SentenceStatus::Completed && !s.trans.trim().is_empty())
+            .count()
+    }
+
+    pub fn update_sentence(&mut self, sent_id: &str, text: String, failed: bool) {
+        for p in &mut self.paragraphs {
+            for s in &mut p.sentences {
+                if s.sent_id == sent_id {
+                    s.trans = text;
+                    s.status = if failed {
+                        SentenceStatus::Failed
+                    } else {
+                        SentenceStatus::Completed
+                    };
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn mark_sentence_status(&mut self, sent_id: &str, status: SentenceStatus) {
+        for p in &mut self.paragraphs {
+            for s in &mut p.sentences {
+                if s.sent_id == sent_id {
+                    s.status = status;
+                    return;
+                }
+            }
         }
     }
 }
@@ -790,6 +1055,14 @@ pub struct AppConfig {
     pub reader_paragraph_spacing: f32,
     pub reader_spread_zero_one: bool,
     pub reader_spread_rtl: bool,
+    pub reader_theme: ReaderTheme,
+    pub reader_font_family: String,
+    pub reader_max_width: ReaderMaxWidth,
+    pub reader_first_line_indent: bool,
+    pub reader_auto_hide_bar: bool,
+    pub reader_bilingual_layout: BilingualLayout,
+    pub reader_show_bilingual: bool,
+    pub translate_illustrations: bool,
     pub translation_provider: TranslationProvider,
     pub api_provider: ApiProvider,
     pub openai: OpenAiConfig,
@@ -832,6 +1105,14 @@ impl Default for AppConfig {
             reader_paragraph_spacing: 16.0,
             reader_spread_zero_one: false,
             reader_spread_rtl: false,
+            reader_theme: ReaderTheme::OledDark,
+            reader_font_family: "pretendard".to_string(),
+            reader_max_width: ReaderMaxWidth::Normal,
+            reader_first_line_indent: false,
+            reader_auto_hide_bar: false,
+            reader_bilingual_layout: BilingualLayout::Interlinear,
+            reader_show_bilingual: true,
+            translate_illustrations: true,
             translation_provider: TranslationProvider::default(),
             api_provider: ApiProvider::default(),
             openai: OpenAiConfig::default(),
@@ -938,8 +1219,9 @@ impl AppConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SentenceStatus {
+    #[default]
     Pending,
     Completed,
     Failed,
@@ -980,6 +1262,7 @@ pub enum ChapterElement {
     Image {
         src_path: String,
         bytes: Vec<u8>,
+        ocr_translation: Option<String>,
     },
 }
 
@@ -1259,6 +1542,60 @@ pub enum WorkerEvent {
     ExternalServerCheckFinished {
         ok: bool,
         detail: String,
+    },
+    IllustrationTranslated {
+        filename: String,
+        el_idx: usize,
+        result: Result<Option<String>, String>,
+    },
+    ParagraphRetranslateFinished {
+        filename: String,
+        result: Result<usize, String>,
+    },
+    WebWorkFetched {
+        result: Result<WorkProfile, String>,
+        ko_title: String,
+        jp_title: String,
+    },
+    WebWorkPreviewed {
+        result: Result<WorkProfile, String>,
+    },
+    WebTocRefreshed {
+        work_id: String,
+        result: Result<WorkProfile, String>,
+    },
+    NovelEpisodeOpened {
+        result: Result<(NovelDocument, Option<WorkProfile>), String>,
+        quick_mode: bool,
+    },
+    #[allow(dead_code)]
+    NovelSentenceUpdated {
+        doc_id: String,
+        sent_id: String,
+    },
+    #[allow(dead_code)]
+    NovelTranslationFinished {
+        doc_id: String,
+        cancelled: bool,
+        error: Option<String>,
+    },
+    NovelBatchProgress {
+        work_id: String,
+        index: usize,
+        total: usize,
+        title: String,
+    },
+    NovelBatchFinished {
+        work_id: String,
+        completed: usize,
+        total: usize,
+        cancelled: bool,
+        error: Option<String>,
+    },
+    NovelGlossaryExtracted {
+        work_id: String,
+        entries: Vec<GlossaryEntry>,
+        error: Option<String>,
     },
 }
 

@@ -13,6 +13,8 @@ pub struct SessionCheckpoint {
     pub total_sentences: usize,
     pub completed: HashMap<String, String>,
     pub failed_ids: HashSet<String>,
+    #[serde(default)]
+    pub image_translations: HashMap<String, String>,
     pub updated_at: String,
 }
 
@@ -65,9 +67,17 @@ pub fn save_checkpoint(
     total_sentences: usize,
     completed: &HashMap<String, String>,
     failed_ids: &HashSet<String>,
+    image_translations: &HashMap<String, String>,
 ) -> Result<(), String> {
     let path = checkpoint_path_for(epub_path);
-    save_checkpoint_at(&path, epub_path, total_sentences, completed, failed_ids)
+    save_checkpoint_at(
+        &path,
+        epub_path,
+        total_sentences,
+        completed,
+        failed_ids,
+        image_translations,
+    )
 }
 
 pub fn save_checkpoint_at(
@@ -76,6 +86,7 @@ pub fn save_checkpoint_at(
     total_sentences: usize,
     completed: &HashMap<String, String>,
     failed_ids: &HashSet<String>,
+    image_translations: &HashMap<String, String>,
 ) -> Result<(), String> {
     if let Some(parent) = checkpoint_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("세션 디렉터리 생성 실패: {e}"))?;
@@ -85,6 +96,7 @@ pub fn save_checkpoint_at(
         total_sentences,
         completed: completed.clone(),
         failed_ids: failed_ids.clone(),
+        image_translations: image_translations.clone(),
         updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
     let json = serde_json::to_string_pretty(&payload)
@@ -126,12 +138,18 @@ mod tests {
         completed.insert("s1".into(), "안녕".into());
         let mut failed = HashSet::new();
         failed.insert("s2".into());
+        let mut img_tr = HashMap::new();
+        img_tr.insert("ch1.xhtml::img/01.jpg".into(), "삽화 캡션".into());
 
-        save_checkpoint_at(&cp_path, &dummy_epub, 10, &completed, &failed).unwrap();
+        save_checkpoint_at(&cp_path, &dummy_epub, 10, &completed, &failed, &img_tr).unwrap();
         let loaded = load_checkpoint_at(&cp_path).unwrap();
         assert_eq!(loaded.total_sentences, 10);
         assert_eq!(loaded.completed.get("s1").map(|s| s.as_str()), Some("안녕"));
         assert!(loaded.failed_ids.contains("s2"));
+        assert_eq!(
+            loaded.image_translations.get("ch1.xhtml::img/01.jpg").map(|s| s.as_str()),
+            Some("삽화 캡션")
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

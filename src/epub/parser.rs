@@ -1,4 +1,4 @@
-use crate::epub::bilingual::{CLASS_ORIG, CLASS_TRANS};
+use crate::epub::bilingual::{CLASS_IMG_CAPTION, CLASS_ORIG, CLASS_TRANS};
 use crate::epub::reader::{posix_dirname, posix_join, RawEpubArchive};
 use crate::models::{
     BilingualMode, Chapter, ChapterElement, EpubDocument, ParagraphBlock, Sentence, SentenceStatus,
@@ -221,6 +221,10 @@ pub fn collect_chapter_targets(
 
     for node in candidates {
         if visited_nodes.iter().any(|v| v == &node) {
+            continue;
+        }
+        if has_class(&node, CLASS_IMG_CAPTION) {
+            mark_subtree_visited(&node, &mut visited_nodes);
             continue;
         }
 
@@ -468,6 +472,28 @@ fn parse_chapter(
             mark_subtree_visited(&node, &mut emitted_nodes);
             continue;
         }
+        if has_class(&node, CLASS_IMG_CAPTION) {
+            let lines: Vec<String> = node
+                .children()
+                .filter_map(|c| {
+                    let t = c.text_contents();
+                    let tr = t.trim();
+                    (!tr.is_empty()).then(|| tr.to_string())
+                })
+                .collect();
+            let caption_text = if lines.is_empty() {
+                node.text_contents().trim().to_string()
+            } else {
+                lines.join("\n")
+            };
+            if !caption_text.is_empty() {
+                if let Some(ChapterElement::Image { ocr_translation, .. }) = elements.last_mut() {
+                    *ocr_translation = Some(caption_text);
+                }
+            }
+            mark_subtree_visited(&node, &mut emitted_nodes);
+            continue;
+        }
         if let Some(el) = node.as_element() {
             let tag_name = el.name.local.as_ref();
             if tag_name == "img" || tag_name == "image" {
@@ -496,6 +522,7 @@ fn parse_chapter(
                         elements.push(ChapterElement::Image {
                             src_path: target_path,
                             bytes,
+                            ocr_translation: None,
                         });
                     }
                 }

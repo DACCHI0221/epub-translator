@@ -353,6 +353,88 @@ pub async fn generate_content_text(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn call_gemini_vision(
+    client: &reqwest::Client,
+    api_key: &str,
+    model: &str,
+    system_instruction: &str,
+    user_prompt: &str,
+    jpeg_base64: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, GeminiCallError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GeminiCallError::Cancelled);
+    }
+
+    let make_payload = |safety_threshold: &str, include_thinking: bool| {
+        let mut gen_cfg = build_generation_config_simple(
+            model,
+            Some(0.2),
+            Some(0.8),
+            2048,
+            None,
+        );
+        if !include_thinking {
+            if let Some(obj) = gen_cfg.as_object_mut() {
+                obj.remove("thinkingConfig");
+            }
+        }
+        json!({
+            "systemInstruction": { "parts": [{ "text": system_instruction }] },
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    { "inline_data": { "mime_type": "image/jpeg", "data": jpeg_base64 } },
+                    { "text": user_prompt }
+                ]
+            }],
+            "generationConfig": gen_cfg,
+            "safetySettings": safety_settings_with_threshold(safety_threshold)
+        })
+    };
+
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+        urlencoding::encode(model),
+        urlencoding::encode(api_key)
+    );
+    let payload = make_payload("BLOCK_NONE", true);
+    let mut resp = tokio::select! {
+        _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+        r = client.post(&url).timeout(Duration::from_secs(90)).json(&payload).send() => {
+            r.map_err(|e| GeminiCallError::Transient(format!("비전 API 연결 오류: {e}")))?
+        }
+    };
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        if should_retry_compat_400(status, &err_text) {
+            let fallback = make_payload("BLOCK_NONE", false);
+            resp = tokio::select! {
+                _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+                r = client.post(&url).timeout(Duration::from_secs(90)).json(&fallback).send() => {
+                    r.map_err(|e| GeminiCallError::Transient(format!("비전 API 연결 오류: {e}")))?
+                }
+            };
+            if !resp.status().is_success() {
+                let s2 = resp.status();
+                let e2 = resp.text().await.unwrap_or_default();
+                return Err(classify_http_error(s2, &e2));
+            }
+        } else {
+            return Err(classify_http_error(status, &err_text));
+        }
+    }
+
+    let body: Value = tokio::select! {
+        _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+        r = resp.json() => r.map_err(|e| GeminiCallError::Transient(format!("비전 응답 파싱 실패: {e}")))?,
+    };
+    Ok(extract_text_from_response(&body))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn call_gemini_stream<F, L>(
     client: &reqwest::Client,
     api_key: &str,

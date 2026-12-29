@@ -1,20 +1,25 @@
 use crate::ai::translator::save_doc_checkpoint;
 use crate::epub::parser::strip_html_tags;
-use crate::models::{ChapterElement, EpubDocument, SentenceStatus};
-use crate::ui::theme::{
-    action_button, action_button_sized, font_jp, font_medium, icon_button,
-    icon_segmented_control, paint_svg_in_rect, segmented_control, toggle_switch, ButtonVariant,
-    IconKind, ACCENT, BG_BASE, BG_CARD, BG_CHROME, BG_RAISED, BORDER_STRONG, CONTROL_HEIGHT, ERROR,
-    HAIRLINE_SOLID, ICON_BTN_SIZE, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+use crate::library;
+use crate::models::{
+    AppConfig, BilingualLayout, ChapterElement, DocumentSource, EpubDocument, NovelDocument,
+    ReaderMaxWidth, ReaderTheme, SentenceStatus, WorkProfile,
 };
+use crate::ui::theme::{
+    action_button, action_button_sized, apply_reader_font, font_jp, font_medium, font_reader,
+    hairline_divider, icon_button, icon_segmented_control, modern_slider, paint_svg_in_rect,
+    pill_segmented, toggle_switch, ButtonVariant, IconKind, BG_CARD, BG_CHROME, BG_RAISED,
+    BORDER_STRONG, CONTROL_HEIGHT, ERROR, ICON_BTN_SIZE, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use egui::scroll_area::ScrollBarVisibility;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin,
     Modifiers, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
     TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -25,6 +30,61 @@ pub enum ReaderMode {
     #[default]
     ContinuousScroll,
     PageFlip,
+}
+
+#[derive(Clone, Copy)]
+struct ReaderPalette {
+    bg: Color32,
+    surface: Color32,
+    border: Color32,
+    text: Color32,
+    muted: Color32,
+    dim: Color32,
+}
+
+fn reader_palette(theme: ReaderTheme) -> ReaderPalette {
+    match theme {
+        ReaderTheme::Paper => ReaderPalette {
+            bg: Color32::from_rgb(0xF6, 0xF4, 0xEF),
+            surface: Color32::from_rgb(0xED, 0xEA, 0xE2),
+            border: Color32::from_rgb(0xD7, 0xD2, 0xC6),
+            text: Color32::from_rgb(0x1F, 0x1D, 0x1A),
+            muted: Color32::from_rgb(0x6E, 0x6A, 0x61),
+            dim: Color32::from_rgb(0x94, 0x8F, 0x84),
+        },
+        ReaderTheme::Sepia => ReaderPalette {
+            bg: Color32::from_rgb(0xF2, 0xE7, 0xD3),
+            surface: Color32::from_rgb(0xE8, 0xDA, 0xC0),
+            border: Color32::from_rgb(0xD2, 0xC2, 0xA4),
+            text: Color32::from_rgb(0x3C, 0x2F, 0x22),
+            muted: Color32::from_rgb(0x7B, 0x68, 0x53),
+            dim: Color32::from_rgb(0x9B, 0x88, 0x71),
+        },
+        ReaderTheme::DimDark => ReaderPalette {
+            bg: Color32::from_rgb(0x18, 0x18, 0x1B),
+            surface: Color32::from_rgb(0x22, 0x22, 0x27),
+            border: Color32::from_rgb(0x32, 0x32, 0x3A),
+            text: Color32::from_rgb(0xE4, 0xE4, 0xE7),
+            muted: Color32::from_rgb(0x8E, 0x8E, 0x98),
+            dim: Color32::from_rgb(0x66, 0x66, 0x72),
+        },
+        ReaderTheme::OledDark => ReaderPalette {
+            bg: Color32::from_rgb(0x00, 0x00, 0x00),
+            surface: Color32::from_rgb(0x0E, 0x0E, 0x10),
+            border: Color32::from_rgb(0x24, 0x24, 0x2C),
+            text: Color32::from_rgb(0xED, 0xED, 0xEF),
+            muted: Color32::from_rgb(0x9C, 0x9C, 0xA6),
+            dim: Color32::from_rgb(0x66, 0x66, 0x70),
+        },
+    }
+}
+
+pub enum ActiveReaderDoc<'a> {
+    Epub(&'a Arc<RwLock<EpubDocument>>),
+    Novel {
+        doc: &'a Arc<RwLock<NovelDocument>>,
+        work: Option<&'a WorkProfile>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -39,15 +99,40 @@ pub struct ImageLightboxState {
 #[derive(Debug, Clone)]
 pub struct ReaderContextMenu {
     pub pos: Pos2,
+    pub opened_time: f64,
     pub chapter_filename: String,
+    pub para_tag_id: String,
+    pub para_id: usize,
+    pub para_key: (usize, usize),
     pub sent_id: String,
+    pub orig_text: String,
     pub current_text: String,
+    pub copy_text: String,
+    pub work_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageContextMenu {
+    pub pos: Pos2,
+    pub opened_time: f64,
+    pub cache_key: String,
+    pub chapter_idx: usize,
+    pub chapter_filename: String,
+    pub el_idx: usize,
+    pub current_caption: Option<String>,
 }
 
 pub struct ReaderState {
     pub mode: ReaderMode,
     pub is_fullscreen: bool,
     pub show_bilingual: bool,
+    pub bilingual_layout: BilingualLayout,
+    pub theme: ReaderTheme,
+    pub font_family: String,
+    pub custom_font_input: String,
+    pub max_width: ReaderMaxWidth,
+    pub first_line_indent: bool,
+    pub auto_hide_bar: bool,
     pub font_size: f32,
     pub line_height: f32,
     pub paragraph_spacing: f32,
@@ -67,11 +152,17 @@ pub struct ReaderState {
     pub editing_sent_id: Option<(String, String)>,
     pub editing_buffer: String,
     pub focus_edit_pending: bool,
+    pub editing_caption: Option<(String, usize)>,
+    pub editing_caption_buf: String,
     pub context_menu: Option<ReaderContextMenu>,
+    pub image_menu: Option<ImageContextMenu>,
+    pub revealed_orig_paras: HashSet<(usize, usize)>,
+    pub top_bar_hidden: bool,
+    pub last_scroll_y: f32,
     pub pending_jump_pos: Option<(String, String)>,
     pub failed_jump_cursor: usize,
     pub row_heights: HashMap<(usize, usize), f32>,
-    pub layout_sig: (u32, u32, u32, bool, u32),
+    pub layout_sig: (u32, u32, u32, bool, u8, bool, u32),
     pub image_dims: HashMap<String, (u32, u32)>,
     pub image_textures: HashMap<String, TextureHandle>,
     pub content_version: u64,
@@ -83,6 +174,13 @@ impl Default for ReaderState {
             mode: ReaderMode::ContinuousScroll,
             is_fullscreen: false,
             show_bilingual: true,
+            bilingual_layout: BilingualLayout::Interlinear,
+            theme: ReaderTheme::OledDark,
+            font_family: "pretendard".to_string(),
+            custom_font_input: String::new(),
+            max_width: ReaderMaxWidth::Normal,
+            first_line_indent: false,
+            auto_hide_bar: false,
             font_size: 16.0,
             line_height: 1.68,
             paragraph_spacing: 16.0,
@@ -102,11 +200,17 @@ impl Default for ReaderState {
             editing_sent_id: None,
             editing_buffer: String::new(),
             focus_edit_pending: false,
+            editing_caption: None,
+            editing_caption_buf: String::new(),
             context_menu: None,
+            image_menu: None,
+            revealed_orig_paras: HashSet::new(),
+            top_bar_hidden: false,
+            last_scroll_y: 0.0,
             pending_jump_pos: None,
             failed_jump_cursor: 0,
             row_heights: HashMap::new(),
-            layout_sig: (160, 168, 160, true, 660),
+            layout_sig: (160, 168, 160, true, 0, false, 720),
             image_dims: HashMap::new(),
             image_textures: HashMap::new(),
             content_version: 0,
@@ -115,19 +219,38 @@ impl Default for ReaderState {
 }
 
 impl ReaderState {
-    pub fn apply_saved_prefs(
-        &mut self,
-        font_size: f32,
-        line_height: f32,
-        paragraph_spacing: f32,
-        spread_zero_one: bool,
-        spread_rtl: bool,
-    ) {
-        self.font_size = font_size.clamp(13.0, 24.0);
-        self.line_height = line_height.clamp(1.25, 2.30);
-        self.paragraph_spacing = paragraph_spacing.clamp(6.0, 40.0);
-        self.spread_zero_one = spread_zero_one;
-        self.spread_rtl = spread_rtl;
+    pub fn apply_saved_config(&mut self, cfg: &AppConfig) {
+        self.font_size = cfg.reader_font_size.clamp(13.0, 28.0);
+        self.line_height = cfg.reader_line_height.clamp(1.30, 2.30);
+        self.paragraph_spacing = cfg.reader_paragraph_spacing.clamp(6.0, 36.0);
+        self.spread_zero_one = cfg.reader_spread_zero_one;
+        self.spread_rtl = cfg.reader_spread_rtl;
+        self.theme = cfg.reader_theme;
+        self.font_family = if cfg.reader_font_family.trim().is_empty() {
+            "pretendard".to_string()
+        } else {
+            cfg.reader_font_family.clone()
+        };
+        self.max_width = cfg.reader_max_width;
+        self.first_line_indent = cfg.reader_first_line_indent;
+        self.auto_hide_bar = cfg.reader_auto_hide_bar;
+        self.bilingual_layout = cfg.reader_bilingual_layout;
+        self.show_bilingual = cfg.reader_show_bilingual;
+    }
+
+    pub fn write_back_config(&self, cfg: &mut AppConfig) {
+        cfg.reader_font_size = self.font_size.clamp(13.0, 28.0);
+        cfg.reader_line_height = self.line_height.clamp(1.30, 2.30);
+        cfg.reader_paragraph_spacing = self.paragraph_spacing.clamp(6.0, 36.0);
+        cfg.reader_spread_zero_one = self.spread_zero_one;
+        cfg.reader_spread_rtl = self.spread_rtl;
+        cfg.reader_theme = self.theme;
+        cfg.reader_font_family = self.font_family.clone();
+        cfg.reader_max_width = self.max_width;
+        cfg.reader_first_line_indent = self.first_line_indent;
+        cfg.reader_auto_hide_bar = self.auto_hide_bar;
+        cfg.reader_bilingual_layout = self.bilingual_layout;
+        cfg.reader_show_bilingual = self.show_bilingual;
     }
 
     pub fn reset_for_new_doc(&mut self) {
@@ -142,7 +265,13 @@ impl ReaderState {
         self.last_wheel_input = None;
         self.editing_sent_id = None;
         self.editing_buffer.clear();
+        self.editing_caption = None;
+        self.editing_caption_buf.clear();
         self.context_menu = None;
+        self.image_menu = None;
+        self.revealed_orig_paras.clear();
+        self.top_bar_hidden = false;
+        self.last_scroll_y = 0.0;
         self.pending_jump_pos = None;
         self.failed_jump_cursor = 0;
         self.lightbox = None;
@@ -160,9 +289,18 @@ impl ReaderState {
 
 pub enum ReaderAction {
     PickFileToRead,
+    BackToLibrary(Option<String>),
     ToggleFullscreen,
     PreferencesChanged,
     RetranslateSentence { filename: String, sent_id: String },
+    RetranslateParagraph { filename: String, tag_id: String, para_id: usize },
+    TranslateIllustration { filename: String, el_idx: usize },
+    SaveIllustrationCaption { filename: String, el_idx: usize, caption: Option<String> },
+    StartNovelTranslation,
+    StopNovelTranslation,
+    OpenWebEpisodeUrl(String),
+    ExportNovelTxt,
+    AddToGlossary { work_id: String, source_jp: String },
 }
 
 #[derive(Clone)]
@@ -179,19 +317,28 @@ enum FlatItem {
         chapter_idx: usize,
         short_title: String,
     },
+    BlankSeparator {
+        chapter_idx: usize,
+        item_idx: usize,
+    },
     Paragraph {
         chapter_idx: usize,
         chapter_filename: String,
+        para_tag_id: String,
+        para_id: usize,
         item_idx: usize,
+        is_heading: bool,
         orig_display: String,
         sentences: Vec<ReaderSentence>,
     },
     Image {
         chapter_idx: usize,
+        chapter_filename: String,
         el_idx: usize,
         item_idx: usize,
         cache_key: String,
         dims: (u32, u32),
+        ocr_translation: Option<String>,
     },
 }
 
@@ -199,7 +346,11 @@ impl FlatItem {
     fn key(&self) -> (usize, usize) {
         match self {
             FlatItem::ChapterDivider { chapter_idx, .. } => (*chapter_idx, usize::MAX),
-            FlatItem::Paragraph {
+            FlatItem::BlankSeparator {
+                chapter_idx,
+                item_idx,
+            }
+            | FlatItem::Paragraph {
                 chapter_idx,
                 item_idx,
                 ..
@@ -215,136 +366,257 @@ impl FlatItem {
     fn chapter_idx(&self) -> usize {
         match self {
             FlatItem::ChapterDivider { chapter_idx, .. }
+            | FlatItem::BlankSeparator { chapter_idx, .. }
             | FlatItem::Paragraph { chapter_idx, .. }
             | FlatItem::Image { chapter_idx, .. } => *chapter_idx,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_reader_view(
     ui: &mut Ui,
     state: &mut ReaderState,
-    active_doc: Option<&Arc<RwLock<EpubDocument>>>,
+    active_doc: Option<ActiveReaderDoc<'_>>,
     checkpoint_source: Option<&PathBuf>,
     is_translating: bool,
     tok_per_sec: Option<f32>,
     retranslating_sent: Option<&(String, String)>,
+    translating_image: Option<&(String, usize)>,
     backend_ready: bool,
     last_translated_pos: Option<&(String, String)>,
     pending_manual_pos: Option<&(String, String)>,
 ) -> Vec<ReaderAction> {
     let mut actions = Vec::new();
+    apply_reader_font(ui.ctx(), &state.font_family);
+    let pal = reader_palette(state.theme);
 
-    let Some(doc_lock) = active_doc else {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.30);
-            ui.label(
-                RichText::new("열린 책이 없습니다")
-                    .font(font_medium(18.0))
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "번역을 시작하면 실시간으로 이곳에서 읽거나, 기존 EPUB 파일을 바로 열어 감상할 수 있습니다.",
-                )
-                .size(13.0)
-                .color(TEXT_SECONDARY),
-            );
-            ui.add_space(16.0);
-            if action_button(ui, "rd_open_empty", true, ButtonVariant::Primary, "EPUB 열기")
-                .clicked()
-            {
-                actions.push(ReaderAction::PickFileToRead);
-            }
+    let Some(active) = active_doc else {
+        Frame::new().fill(pal.bg).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.30);
+                ui.label(
+                    RichText::new("열린 작품이 없습니다")
+                        .font(font_medium(18.0))
+                        .color(pal.text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("서재에서 작품을 선택하거나, EPUB 파일을 바로 열어 읽을 수 있습니다.")
+                        .size(13.0)
+                        .color(pal.muted),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let w = 196.0;
+                    ui.add_space(((ui.available_width() - w) * 0.5).max(0.0));
+                    if action_button(ui, "rd_back_lib_empty", true, ButtonVariant::Secondary, "서재로 이동")
+                        .clicked()
+                    {
+                        actions.push(ReaderAction::BackToLibrary(None));
+                    }
+                    if action_button(ui, "rd_open_empty", true, ButtonVariant::Primary, "EPUB 열기")
+                        .clicked()
+                    {
+                        actions.push(ReaderAction::PickFileToRead);
+                    }
+                });
+            });
         });
         return actions;
     };
 
-    // Snapshot metadata & lightweight item descriptors without cloning image bytes
-    let (book_title, chapter_names, flat_items, done_cnt, total_cnt) = {
-        let doc = doc_lock.read().unwrap();
-        let title = doc
-            .source_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("EPUB")
-            .to_string();
-        let names: Vec<String> = doc.chapters.iter().map(|c| c.filename.clone()).collect();
-        if state.selected_chapter_idx >= names.len() && !names.is_empty() {
-            state.selected_chapter_idx = 0;
-        }
-        let done_cnt = doc.completed_sentences();
-        let total_cnt = doc.total_sentences();
-
-        let mut flat = Vec::new();
-        for (ch_idx, ch) in doc.chapters.iter().enumerate() {
-            let short = ch
-                .filename
-                .rsplit('/')
-                .next()
-                .unwrap_or(&ch.filename)
+    let (
+        is_novel,
+        work_id_opt,
+        prev_ep_url,
+        next_ep_url,
+        book_title,
+        chapter_names,
+        flat_items,
+        done_cnt,
+        total_cnt,
+    ) = match &active {
+        ActiveReaderDoc::Epub(doc_lock) => {
+            let doc = doc_lock.read().unwrap();
+            let title = doc
+                .source_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("EPUB")
                 .to_string();
-            flat.push(FlatItem::ChapterDivider {
-                chapter_idx: ch_idx,
-                short_title: short,
-            });
-            let mut item_idx = 0usize;
-            for (el_idx, el) in ch.elements.iter().enumerate() {
-                match el {
-                    ChapterElement::Image { src_path, bytes } => {
-                        let cache_key = format!("rd:{}:{}:{}", ch.filename, el_idx, src_path);
-                        let dims = *state
-                            .image_dims
-                            .entry(cache_key.clone())
-                            .or_insert_with(|| probe_image_dims(bytes));
-                        flat.push(FlatItem::Image {
-                            chapter_idx: ch_idx,
-                            el_idx,
-                            item_idx,
-                            cache_key,
-                            dims,
-                        });
-                        item_idx += 1;
-                    }
-                    ChapterElement::Text(p) => {
-                        let sentences: Vec<ReaderSentence> = p
-                            .sentences
-                            .iter()
-                            .map(|s| ReaderSentence {
-                                sent_id: s.sent_id.clone(),
-                                orig_display: s.orig_display.clone(),
-                                trans: strip_html_tags(&s.trans),
-                                status: s.status,
-                            })
-                            .collect();
-                        if !sentences.is_empty() {
-                            flat.push(FlatItem::Paragraph {
+            let names: Vec<String> = doc.chapters.iter().map(|c| c.filename.clone()).collect();
+            if state.selected_chapter_idx >= names.len() && !names.is_empty() {
+                state.selected_chapter_idx = 0;
+            }
+            let done_cnt = doc.completed_sentences();
+            let total_cnt = doc.total_sentences();
+
+            let mut flat = Vec::new();
+            for (ch_idx, ch) in doc.chapters.iter().enumerate() {
+                let short = ch
+                    .filename
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&ch.filename)
+                    .to_string();
+                flat.push(FlatItem::ChapterDivider {
+                    chapter_idx: ch_idx,
+                    short_title: short,
+                });
+                let mut item_idx = 0usize;
+                for (el_idx, el) in ch.elements.iter().enumerate() {
+                    match el {
+                        ChapterElement::Image {
+                            src_path,
+                            bytes,
+                            ocr_translation,
+                        } => {
+                            let cache_key = format!("rd:{}:{}:{}", ch.filename, el_idx, src_path);
+                            let dims = *state
+                                .image_dims
+                                .entry(cache_key.clone())
+                                .or_insert_with(|| probe_image_dims(bytes));
+                            flat.push(FlatItem::Image {
                                 chapter_idx: ch_idx,
                                 chapter_filename: ch.filename.clone(),
+                                el_idx,
                                 item_idx,
-                                orig_display: p.orig_display.clone(),
-                                sentences,
+                                cache_key,
+                                dims,
+                                ocr_translation: ocr_translation.clone(),
                             });
                             item_idx += 1;
+                        }
+                        ChapterElement::Text(p) => {
+                            let sentences: Vec<ReaderSentence> = p
+                                .sentences
+                                .iter()
+                                .map(|s| ReaderSentence {
+                                    sent_id: s.sent_id.clone(),
+                                    orig_display: s.orig_display.clone(),
+                                    trans: strip_html_tags(&s.trans),
+                                    status: s.status,
+                                })
+                                .collect();
+                            if !sentences.is_empty() {
+                                flat.push(FlatItem::Paragraph {
+                                    chapter_idx: ch_idx,
+                                    chapter_filename: ch.filename.clone(),
+                                    para_tag_id: p.tag_id.clone(),
+                                    para_id: item_idx,
+                                    item_idx,
+                                    is_heading: p.tag_name.starts_with('h'),
+                                    orig_display: p.orig_display.clone(),
+                                    sentences,
+                                });
+                                item_idx += 1;
+                            }
                         }
                     }
                 }
             }
+            (false, None, None, None, title, names, flat, done_cnt, total_cnt)
         }
-        (title, names, flat, done_cnt, total_cnt)
+        ActiveReaderDoc::Novel { doc: novel_lock, work } => {
+            let doc = novel_lock.read().unwrap();
+            let title = doc.title.clone();
+            let mut prev_u = None;
+            let mut next_u = None;
+            if let DocumentSource::WebEpisode {
+                prev_url, next_url, ..
+            } = &doc.source
+            {
+                prev_u = prev_url.clone();
+                next_u = next_url.clone();
+            }
+            if let (Some(w), Some(ep_id)) = (*work, doc.episode_id.as_deref()) {
+                if let Some(pos) = w.episodes.iter().position(|e| e.episode_id == ep_id) {
+                    if prev_u.is_none() && pos > 0 {
+                        let u = w.episodes[pos - 1].url.clone();
+                        if !u.is_empty() {
+                            prev_u = Some(u);
+                        }
+                    }
+                    if next_u.is_none() && pos + 1 < w.episodes.len() {
+                        let u = w.episodes[pos + 1].url.clone();
+                        if !u.is_empty() {
+                            next_u = Some(u);
+                        }
+                    }
+                }
+            }
+            let done_cnt = doc.completed_sentences();
+            let total_cnt = doc.total_sentences();
+            state.selected_chapter_idx = 0;
+
+            let mut flat = Vec::new();
+            flat.push(FlatItem::ChapterDivider {
+                chapter_idx: 0,
+                short_title: if doc.work_title_jp.is_empty() {
+                    doc.title.clone()
+                } else {
+                    format!("{} · {}", doc.work_title_jp, doc.title)
+                },
+            });
+            for (idx, p) in doc.paragraphs.iter().enumerate() {
+                if p.is_blank_separator {
+                    flat.push(FlatItem::BlankSeparator {
+                        chapter_idx: 0,
+                        item_idx: idx,
+                    });
+                    continue;
+                }
+                let orig_joined = p
+                    .sentences
+                    .iter()
+                    .map(|s| s.orig_display.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let sentences: Vec<ReaderSentence> = p
+                    .sentences
+                    .iter()
+                    .map(|s| ReaderSentence {
+                        sent_id: s.sent_id.clone(),
+                        orig_display: s.orig_display.clone(),
+                        trans: s.trans.clone(),
+                        status: s.status,
+                    })
+                    .collect();
+                if !sentences.is_empty() {
+                    flat.push(FlatItem::Paragraph {
+                        chapter_idx: 0,
+                        chapter_filename: doc.id.clone(),
+                        para_tag_id: String::new(),
+                        para_id: p.para_id,
+                        item_idx: idx,
+                        is_heading: p.is_heading,
+                        orig_display: orig_joined,
+                        sentences,
+                    });
+                }
+            }
+            (
+                true,
+                doc.work_id.clone(),
+                prev_u,
+                next_u,
+                title,
+                vec![doc.title.clone()],
+                flat,
+                done_cnt,
+                total_cnt,
+            )
+        }
     };
 
     let avail_w = ui.available_width();
-    let spread_active = state.mode == ReaderMode::PageFlip && state.is_fullscreen && avail_w >= 960.0;
+    let spread_active =
+        state.mode == ReaderMode::PageFlip && state.is_fullscreen && avail_w >= 960.0;
+    let pref_w = state.max_width.px();
     let col_w = match state.mode {
-        ReaderMode::ContinuousScroll => {
-            if state.is_fullscreen {
-                680.0_f32.min((avail_w - 48.0).max(320.0))
-            } else {
-                660.0_f32.min((avail_w - 32.0).max(320.0))
-            }
-        }
+        ReaderMode::ContinuousScroll => pref_w.min((avail_w - 40.0).max(320.0)),
         ReaderMode::PageFlip => {
             if spread_active {
                 let margin_w = (avail_w * 0.11).clamp(72.0, 160.0);
@@ -352,7 +624,7 @@ pub fn render_reader_view(
                 let gutter_w = 56.0_f32;
                 ((spread_w - gutter_w) * 0.5).clamp(280.0, 580.0)
             } else {
-                640.0_f32.min((avail_w - 180.0).max(320.0))
+                pref_w.min((avail_w - 160.0).max(320.0))
             }
         }
     };
@@ -362,6 +634,11 @@ pub fn render_reader_view(
         (state.line_height * 100.0).round() as u32,
         (state.paragraph_spacing * 10.0).round() as u32,
         state.show_bilingual,
+        match state.bilingual_layout {
+            BilingualLayout::Interlinear => 0,
+            BilingualLayout::Split => 1,
+        },
+        state.first_line_indent,
         col_w.round() as u32,
     );
     if state.layout_sig != cur_sig {
@@ -446,326 +723,434 @@ pub fn render_reader_view(
             })
         });
 
-    // 1. Clean Minimal Top Reading Control Bar (CONTROL_HEIGHT = 32px)
-    Frame::new()
-        .fill(BG_BASE)
-        .inner_margin(Margin::symmetric(2, 2))
-        .show(ui, |ui| {
-            let bar_w = ui.available_width();
-            ui.set_width(bar_w);
-            let compact_bar = bar_w < 780.0;
-            let ultra_compact = bar_w < 640.0;
-            let open_label = if compact_bar { "열기" } else { "EPUB 열기" };
-            let right_cluster_w = if compact_bar { 206.0_f32 } else { 244.0_f32 };
-            let left_budget = (bar_w - right_cluster_w - 8.0).max(160.0);
-            let goto_label = if ultra_compact { "위치" } else { "번역 위치" };
-            let progress_text = match (is_translating, compact_bar, tok_per_sec) {
-                (true, false, Some(tps)) => format!("번역 중 · {done_cnt}/{total_cnt} · {tps:.1} tok/s"),
-                (true, false, None) => format!("번역 중 · {done_cnt}/{total_cnt}"),
-                (true, true, Some(tps)) => format!("{done_cnt}/{total_cnt} · {tps:.1} t/s"),
-                _ => format!("{done_cnt}/{total_cnt}"),
-            };
-            let left_other_w = 32.0
-                + 32.0
-                + match (is_translating, compact_bar, tok_per_sec.is_some()) {
-                    (true, false, true) => 188.0,
-                    (true, false, false) => 112.0,
-                    (true, true, true) => 126.0,
-                    _ => 70.0,
-                }
-                + if ultra_compact { 52.0 } else { 76.0 }
-                + 34.0;
-            let combo_w = (left_budget - left_other_w).clamp(92.0, 230.0);
+    let hover_top_zone = ui.input(|i| {
+        i.pointer
+            .hover_pos()
+            .is_some_and(|p| p.y <= ui.min_rect().top() + 56.0)
+    });
+    let show_top_bar = !state.auto_hide_bar
+        || !state.top_bar_hidden
+        || state.settings_popover_open
+        || state.mode == ReaderMode::PageFlip
+        || hover_top_zone;
 
-            ui.horizontal(|ui| {
-                ui.set_height(CONTROL_HEIGHT);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(left_budget, CONTROL_HEIGHT),
-                    egui::Layout::left_to_right(Align::Center),
-                    |ui| {
-                        let can_prev = state.selected_chapter_idx > 0;
-                        if icon_button(
-                            ui,
-                            "rd_prev_ch",
-                            can_prev,
-                            IconKind::ChevronLeft,
-                            Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
-                            "이전 챕터",
-                        )
-                        .clicked()
-                            && can_prev
-                        {
-                            state.selected_chapter_idx -= 1;
-                            state.current_page_idx = 0;
-                            state.wheel_accum = 0.0;
-                            state.editing_sent_id = None;
-                            state.context_menu = None;
-                            if state.mode == ReaderMode::ContinuousScroll {
-                                state.pending_scroll_to_chapter =
-                                    Some(state.selected_chapter_idx);
-                            }
+    let mut pending_save: Option<(String, String, String)> = None;
+    let mut pending_caption_save: Option<(String, usize, Option<String>)> = None;
+
+    Frame::new().fill(pal.bg).show(ui, |ui| {
+        ui.set_min_size(ui.available_size());
+
+        if show_top_bar {
+            Frame::new()
+                .fill(pal.bg)
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    let bar_w = ui.available_width();
+                    ui.set_width(bar_w);
+                    let compact_bar = bar_w < 800.0;
+                    let progress_text = match (is_translating, compact_bar, tok_per_sec) {
+                        (true, false, Some(tps)) => {
+                            format!("번역 중 · {done_cnt}/{total_cnt} · {tps:.1} tok/s")
                         }
-
-                        let cur_short = chapter_names
-                            .get(state.selected_chapter_idx)
-                            .map(|f| f.rsplit('/').next().unwrap_or(f.as_str()))
-                            .unwrap_or("챕터 없음");
-                        let combo_text = if combo_w < 165.0 {
-                            cur_short.to_string()
-                        } else {
-                            format!("{}  ·  {}", book_title, cur_short)
-                        };
-                        let prev_combo_idx = state.selected_chapter_idx;
-                        ui.scope(|ui| {
-                            ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
-                            egui::ComboBox::from_id_salt("rd_chapter_select")
-                                .selected_text(combo_text)
-                                .width(combo_w)
-                                .show_ui(ui, |ui| {
-                                    for (idx, fname) in chapter_names.iter().enumerate() {
-                                        let short = fname.rsplit('/').next().unwrap_or(fname.as_str());
-                                        ui.selectable_value(
-                                            &mut state.selected_chapter_idx,
-                                            idx,
-                                            short,
-                                        );
-                                    }
-                                });
-                        });
-                        if state.selected_chapter_idx != prev_combo_idx {
-                            state.current_page_idx = 0;
-                            state.wheel_accum = 0.0;
-                            state.editing_sent_id = None;
-                            state.context_menu = None;
-                            if state.mode == ReaderMode::ContinuousScroll {
-                                state.pending_scroll_to_chapter =
-                                    Some(state.selected_chapter_idx);
-                            }
-                        }
-
-                        let can_next = state.selected_chapter_idx + 1 < chapter_names.len();
-                        if icon_button(
-                            ui,
-                            "rd_next_ch",
-                            can_next,
-                            IconKind::ChevronRight,
-                            Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
-                            "다음 챕터",
-                        )
-                        .clicked()
-                            && can_next
-                        {
-                            state.selected_chapter_idx += 1;
-                            state.current_page_idx = 0;
-                            state.wheel_accum = 0.0;
-                            state.editing_sent_id = None;
-                            state.context_menu = None;
-                            if state.mode == ReaderMode::ContinuousScroll {
-                                state.pending_scroll_to_chapter =
-                                    Some(state.selected_chapter_idx);
-                            }
-                        }
-
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(progress_text)
-                                .size(11.5)
-                                .color(if is_translating { ACCENT } else { TEXT_MUTED }),
-                        );
-
-                        ui.add_space(4.0);
-                        if action_button(
-                            ui,
-                            "rd_goto_translating",
-                            translating_target.is_some(),
-                            if is_translating || has_failed_cycle || manual_target.is_some() {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Ghost
-                            },
-                            goto_label,
-                        )
-                        .on_hover_text("수동·수정 필요 문장 또는 현재 번역 위치로 이동")
-                        .clicked()
-                        {
-                            if let Some((ch_idx, item_idx)) = translating_target {
-                                if has_failed_cycle {
-                                    state.failed_jump_cursor =
-                                        state.failed_jump_cursor.wrapping_add(1);
-                                }
-                                state.selected_chapter_idx = ch_idx;
-                                state.editing_sent_id = None;
-                                state.wheel_accum = 0.0;
-                                if state.mode == ReaderMode::ContinuousScroll {
-                                    state.pending_scroll_to_item = Some((ch_idx, item_idx));
-                                } else {
-                                    state.pending_page_item = Some(item_idx);
-                                    state.current_page_idx = 0;
-                                }
-                            }
-                        }
-                    },
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(
-                        ui,
-                        "rd_fullscreen",
-                        true,
-                        if state.is_fullscreen {
-                            IconKind::ExitFullscreen
-                        } else {
-                            IconKind::Fullscreen
-                        },
-                        Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
-                        if state.is_fullscreen {
-                            "전체화면 종료 (Esc / F11)"
-                        } else {
-                            "전체화면 (F11)"
-                        },
-                    )
-                    .clicked()
-                    {
-                        actions.push(ReaderAction::ToggleFullscreen);
-                    }
-
-                    ui.add_space(4.0);
-                    if action_button(
-                        ui,
-                        "rd_open_top",
-                        true,
-                        ButtonVariant::Secondary,
-                        open_label,
-                    )
-                    .on_hover_text("EPUB 파일 열기")
-                    .clicked()
-                    {
-                        actions.push(ReaderAction::PickFileToRead);
-                    }
-
-                    ui.add_space(4.0);
-                    let set_resp = icon_button(
-                        ui,
-                        "rd_settings_popover_btn",
-                        true,
-                        IconKind::Sliders,
-                        Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
-                        "읽기 설정 (글자·줄간격·문단간격·병기·양면)",
-                    );
-                    settings_btn_rect = Some(set_resp.rect);
-                    if set_resp.clicked() {
-                        state.settings_popover_open = !state.settings_popover_open;
-                    }
-
-                    ui.add_space(4.0);
-                    let mode_idx = match state.mode {
-                        ReaderMode::ContinuousScroll => 0,
-                        ReaderMode::PageFlip => 1,
+                        (true, false, None) => format!("번역 중 · {done_cnt}/{total_cnt}"),
+                        (true, true, Some(tps)) => format!("{done_cnt}/{total_cnt} · {tps:.1} t/s"),
+                        _ => format!("{done_cnt}/{total_cnt}"),
                     };
-                    if let Some(new_idx) = icon_segmented_control(
-                        ui,
-                        "rd_mode_svg_seg",
-                        mode_idx,
-                        &[
-                            (IconKind::ScrollMode, "연속 스크롤 모드"),
-                            (
-                                IconKind::PageMode,
-                                "페이지 넘김 모드 (좌·우 여백 클릭 / ← →)",
-                            ),
-                        ],
-                    ) {
-                        let new_mode = if new_idx == 1 {
-                            ReaderMode::PageFlip
-                        } else {
-                            ReaderMode::ContinuousScroll
-                        };
-                        if new_mode != state.mode {
-                            mode_switched = Some(new_mode);
-                        }
-                    }
-                });
-            });
-        });
 
-    if let Some(new_mode) = mode_switched {
-        match new_mode {
-            ReaderMode::PageFlip => {
-                if let Some((ch_idx, item_idx)) =
-                    ui.ctx().data(|d| d.get_temp::<(usize, usize)>(scroll_anchor_id))
-                {
-                    if ch_idx < chapter_names.len() {
-                        state.selected_chapter_idx = ch_idx;
-                        if item_idx != usize::MAX {
-                            state.pending_page_item = Some(item_idx);
+                    ui.horizontal(|ui| {
+                        ui.set_height(CONTROL_HEIGHT);
+
+                        if is_novel {
+                            if action_button(
+                                ui,
+                                "rd_back_lib",
+                                true,
+                                ButtonVariant::Ghost,
+                                "← 서재",
+                            )
+                            .clicked()
+                            {
+                                actions.push(ReaderAction::BackToLibrary(work_id_opt.clone()));
+                            }
+                            if let Some(ref pu) = prev_ep_url {
+                                if icon_button(
+                                    ui,
+                                    "rd_prev_ep",
+                                    true,
+                                    IconKind::ChevronLeft,
+                                    Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
+                                    "이전 화",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(ReaderAction::OpenWebEpisodeUrl(pu.clone()));
+                                }
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&book_title)
+                                        .font(font_medium(13.0))
+                                        .color(pal.text),
+                                )
+                                .truncate(),
+                            );
+                            if let Some(ref nu) = next_ep_url {
+                                if icon_button(
+                                    ui,
+                                    "rd_next_ep",
+                                    true,
+                                    IconKind::ChevronRight,
+                                    Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
+                                    "다음 화",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(ReaderAction::OpenWebEpisodeUrl(nu.clone()));
+                                }
+                            }
+                        } else {
+                            let can_prev = state.selected_chapter_idx > 0;
+                            if icon_button(
+                                ui,
+                                "rd_prev_ch",
+                                can_prev,
+                                IconKind::ChevronLeft,
+                                Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
+                                "이전 챕터",
+                            )
+                            .clicked()
+                                && can_prev
+                            {
+                                state.selected_chapter_idx -= 1;
+                                state.current_page_idx = 0;
+                                state.wheel_accum = 0.0;
+                                state.editing_sent_id = None;
+                                state.context_menu = None;
+                                if state.mode == ReaderMode::ContinuousScroll {
+                                    state.pending_scroll_to_chapter =
+                                        Some(state.selected_chapter_idx);
+                                }
+                            }
+
+                            let cur_short = chapter_names
+                                .get(state.selected_chapter_idx)
+                                .map(|f| f.rsplit('/').next().unwrap_or(f.as_str()))
+                                .unwrap_or("챕터 없음");
+                            let combo_w = (bar_w * 0.24).clamp(100.0, 220.0);
+                            let combo_text = if combo_w < 165.0 {
+                                cur_short.to_string()
+                            } else {
+                                format!("{book_title} · {cur_short}")
+                            };
+                            let prev_combo_idx = state.selected_chapter_idx;
+                            ui.scope(|ui| {
+                                ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
+                                egui::ComboBox::from_id_salt("rd_chapter_select")
+                                    .selected_text(combo_text)
+                                    .width(combo_w)
+                                    .show_ui(ui, |ui| {
+                                        for (idx, fname) in chapter_names.iter().enumerate() {
+                                            let short =
+                                                fname.rsplit('/').next().unwrap_or(fname.as_str());
+                                            ui.selectable_value(
+                                                &mut state.selected_chapter_idx,
+                                                idx,
+                                                short,
+                                            );
+                                        }
+                                    });
+                            });
+                            if state.selected_chapter_idx != prev_combo_idx {
+                                state.current_page_idx = 0;
+                                state.wheel_accum = 0.0;
+                                state.editing_sent_id = None;
+                                state.context_menu = None;
+                                if state.mode == ReaderMode::ContinuousScroll {
+                                    state.pending_scroll_to_chapter =
+                                        Some(state.selected_chapter_idx);
+                                }
+                            }
+
+                            let can_next = state.selected_chapter_idx + 1 < chapter_names.len();
+                            if icon_button(
+                                ui,
+                                "rd_next_ch",
+                                can_next,
+                                IconKind::ChevronRight,
+                                Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
+                                "다음 챕터",
+                            )
+                            .clicked()
+                                && can_next
+                            {
+                                state.selected_chapter_idx += 1;
+                                state.current_page_idx = 0;
+                                state.wheel_accum = 0.0;
+                                state.editing_sent_id = None;
+                                state.context_menu = None;
+                                if state.mode == ReaderMode::ContinuousScroll {
+                                    state.pending_scroll_to_chapter =
+                                        Some(state.selected_chapter_idx);
+                                }
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(progress_text).size(11.5).color(pal.muted));
+
+                        if !is_novel && !compact_bar {
+                            if action_button(
+                                ui,
+                                "rd_goto_translating",
+                                translating_target.is_some(),
+                                ButtonVariant::Ghost,
+                                "위치",
+                            )
+                            .on_hover_text("실패 또는 현재 번역 위치로 이동")
+                            .clicked()
+                            {
+                                if let Some((ch_idx, item_idx)) = translating_target {
+                                    if has_failed_cycle {
+                                        state.failed_jump_cursor =
+                                            state.failed_jump_cursor.wrapping_add(1);
+                                    }
+                                    state.selected_chapter_idx = ch_idx;
+                                    state.editing_sent_id = None;
+                                    if state.mode == ReaderMode::ContinuousScroll {
+                                        state.pending_scroll_to_item = Some((ch_idx, item_idx));
+                                    } else {
+                                        state.pending_page_item = Some(item_idx);
+                                        state.current_page_idx = 0;
+                                    }
+                                }
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                "rd_fullscreen",
+                                true,
+                                if state.is_fullscreen {
+                                    IconKind::ExitFullscreen
+                                } else {
+                                    IconKind::Fullscreen
+                                },
+                                Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
+                                if state.is_fullscreen {
+                                    "전체화면 종료 (Esc / F11)"
+                                } else {
+                                    "전체화면 (F11)"
+                                },
+                            )
+                            .clicked()
+                            {
+                                actions.push(ReaderAction::ToggleFullscreen);
+                            }
+
+                            ui.add_space(4.0);
+                            let aa_btn = action_button_sized(
+                                ui,
+                                "rd_aa_btn",
+                                true,
+                                if state.settings_popover_open {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                "Aa",
+                                40.0,
+                            );
+                            settings_btn_rect = Some(aa_btn.rect);
+                            if aa_btn.on_hover_text("읽기 설정").clicked() {
+                                state.settings_popover_open = !state.settings_popover_open;
+                            }
+
+                            if is_novel {
+                                ui.add_space(4.0);
+                                if icon_button(
+                                    ui,
+                                    "rd_export_txt",
+                                    true,
+                                    IconKind::Download,
+                                    Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
+                                    "TXT 저장",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(ReaderAction::ExportNovelTxt);
+                                }
+                                ui.add_space(4.0);
+                                if is_translating {
+                                    if action_button(
+                                        ui,
+                                        "rd_novel_stop",
+                                        true,
+                                        ButtonVariant::Danger,
+                                        "중지",
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(ReaderAction::StopNovelTranslation);
+                                    }
+                                } else if action_button(
+                                    ui,
+                                    "rd_novel_start",
+                                    backend_ready,
+                                    ButtonVariant::Primary,
+                                    if done_cnt > 0 && done_cnt < total_cnt {
+                                        "이어서 번역"
+                                    } else {
+                                        "번역 시작"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    actions.push(ReaderAction::StartNovelTranslation);
+                                }
+                            } else {
+                                ui.add_space(4.0);
+                                if action_button(
+                                    ui,
+                                    "rd_open_top",
+                                    true,
+                                    ButtonVariant::Ghost,
+                                    if compact_bar { "열기" } else { "EPUB 열기" },
+                                )
+                                .clicked()
+                                {
+                                    actions.push(ReaderAction::PickFileToRead);
+                                }
+                            }
+
+                            ui.add_space(4.0);
+                            let mode_idx = match state.mode {
+                                ReaderMode::ContinuousScroll => 0,
+                                ReaderMode::PageFlip => 1,
+                            };
+                            if let Some(new_idx) = icon_segmented_control(
+                                ui,
+                                "rd_mode_svg_seg",
+                                mode_idx,
+                                &[
+                                    (IconKind::ScrollMode, "연속 스크롤"),
+                                    (IconKind::PageMode, "페이지 넘김"),
+                                ],
+                            ) {
+                                let new_mode = if new_idx == 1 {
+                                    ReaderMode::PageFlip
+                                } else {
+                                    ReaderMode::ContinuousScroll
+                                };
+                                if new_mode != state.mode {
+                                    mode_switched = Some(new_mode);
+                                }
+                            }
+                        });
+                    });
+                });
+
+            let w = ui.available_width();
+            let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+            ui.painter()
+                .line_segment([hr.left_center(), hr.right_center()], Stroke::new(1.0_f32, pal.border));
+        }
+
+        if let Some(new_mode) = mode_switched {
+            match new_mode {
+                ReaderMode::PageFlip => {
+                    if let Some((ch_idx, item_idx)) = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<(usize, usize)>(scroll_anchor_id))
+                    {
+                        if ch_idx < chapter_names.len() {
+                            state.selected_chapter_idx = ch_idx;
+                            if item_idx != usize::MAX {
+                                state.pending_page_item = Some(item_idx);
+                            }
                         }
                     }
+                    state.current_page_idx = 0;
                 }
-                state.current_page_idx = 0;
-            }
-            ReaderMode::ContinuousScroll => {
-                if let Some((ch_idx, item_idx)) =
-                    ui.ctx().data(|d| d.get_temp::<(usize, usize)>(page_anchor_id))
-                {
-                    if ch_idx == state.selected_chapter_idx {
-                        state.pending_scroll_to_item = Some((ch_idx, item_idx));
+                ReaderMode::ContinuousScroll => {
+                    if let Some((ch_idx, item_idx)) = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<(usize, usize)>(page_anchor_id))
+                    {
+                        if ch_idx == state.selected_chapter_idx {
+                            state.pending_scroll_to_item = Some((ch_idx, item_idx));
+                        } else {
+                            state.pending_scroll_to_chapter = Some(state.selected_chapter_idx);
+                        }
                     } else {
                         state.pending_scroll_to_chapter = Some(state.selected_chapter_idx);
                     }
-                } else {
-                    state.pending_scroll_to_chapter = Some(state.selected_chapter_idx);
                 }
             }
+            state.mode = new_mode;
+            state.wheel_accum = 0.0;
+            state.editing_sent_id = None;
+            state.context_menu = None;
+            state.image_menu = None;
         }
-        state.mode = new_mode;
-        state.wheel_accum = 0.0;
-        state.editing_sent_id = None;
-        state.context_menu = None;
-    }
 
-    ui.add_space(4.0);
-    ui.separator();
+        let block_reader_keys = state.lightbox.is_some()
+            || state.settings_popover_open
+            || state.editing_sent_id.is_some()
+            || state.editing_caption.is_some()
+            || state.context_menu.is_some()
+            || state.image_menu.is_some();
 
-    let mut pending_save: Option<(String, String, String)> = None;
-    let block_reader_keys = state.lightbox.is_some()
-        || state.settings_popover_open
-        || state.editing_sent_id.is_some()
-        || state.context_menu.is_some();
+        let epub_opt = match &active {
+            ActiveReaderDoc::Epub(d) => Some(*d),
+            ActiveReaderDoc::Novel { .. } => None,
+        };
+        let _ = is_novel;
 
-    match state.mode {
-        ReaderMode::ContinuousScroll => {
-            render_continuous_scroll(
-                ui,
-                state,
-                doc_lock,
-                &flat_items,
-                col_w,
-                scroll_anchor_id,
-                retranslating_sent,
-                &mut pending_save,
-            );
+        match state.mode {
+            ReaderMode::ContinuousScroll => {
+                render_continuous_scroll(
+                    ui,
+                    state,
+                    pal,
+                    epub_opt,
+                    work_id_opt.as_deref(),
+                    is_novel,
+                    &flat_items,
+                    col_w,
+                    scroll_anchor_id,
+                    retranslating_sent,
+                    translating_image,
+                    &mut pending_save,
+                    &mut pending_caption_save,
+                );
+            }
+            ReaderMode::PageFlip => {
+                render_page_flip(
+                    ui,
+                    state,
+                    pal,
+                    epub_opt,
+                    work_id_opt.as_deref(),
+                    is_novel,
+                    &chapter_names,
+                    &flat_items,
+                    col_w,
+                    page_anchor_id,
+                    block_reader_keys,
+                    retranslating_sent,
+                    translating_image,
+                    &mut pending_save,
+                    &mut pending_caption_save,
+                );
+            }
         }
-        ReaderMode::PageFlip => {
-            render_page_flip(
-                ui,
-                state,
-                doc_lock,
-                &chapter_names,
-                &flat_items,
-                col_w,
-                page_anchor_id,
-                block_reader_keys,
-                retranslating_sent,
-                &mut pending_save,
-            );
-        }
-    }
+    });
 
-    // 2. Floating Reading Settings Popover
     if state.settings_popover_open {
         render_settings_popover(ui.ctx(), state, settings_btn_rect, &mut actions);
     }
 
-    // 2b. Right-Click Sentence Context Menu (편집 / 재번역)
     if state.context_menu.is_some() {
         render_context_menu(
             ui.ctx(),
@@ -776,24 +1161,61 @@ pub fn render_reader_view(
         );
     }
 
-    // 3. Full-Viewport Image Lightbox
+    if state.image_menu.is_some() {
+        render_image_context_menu(
+            ui.ctx(),
+            state,
+            backend_ready,
+            translating_image.is_some(),
+            &mut actions,
+        );
+    }
+
     if state.lightbox.is_some() {
-        render_image_lightbox(ui.ctx(), state, doc_lock);
+        if let ActiveReaderDoc::Epub(doc_lock) = &active {
+            render_image_lightbox(ui.ctx(), state, doc_lock);
+        } else {
+            state.lightbox = None;
+        }
     }
 
     if let Some((ch_fname, sent_id, new_text)) = pending_save {
         if !ch_fname.is_empty() {
-            {
-                let mut doc = doc_lock.write().unwrap();
-                doc.update_sentence(&ch_fname, &sent_id, new_text, true);
+            match &active {
+                ActiveReaderDoc::Epub(doc_lock) => {
+                    {
+                        let mut doc = doc_lock.write().unwrap();
+                        doc.update_sentence(&ch_fname, &sent_id, new_text, true);
+                    }
+                    if let Some(src) = checkpoint_source {
+                        save_doc_checkpoint(doc_lock, src);
+                    }
+                    state.invalidate_chapter_heights(state.selected_chapter_idx);
+                }
+                ActiveReaderDoc::Novel { doc: novel_lock, .. } => {
+                    let snapshot = {
+                        let mut doc = novel_lock.write().unwrap();
+                        doc.update_sentence(&sent_id, new_text, false);
+                        doc.clone()
+                    };
+                    let _ = library::save_cached_episode(&snapshot);
+                    state.invalidate_chapter_heights(0);
+                }
             }
-            if let Some(src) = checkpoint_source {
-                save_doc_checkpoint(doc_lock, src);
-            }
-            state.invalidate_chapter_heights(state.selected_chapter_idx);
         }
         state.editing_sent_id = None;
         state.editing_buffer.clear();
+    }
+
+    if let Some((ch_fname, el_idx, caption)) = pending_caption_save {
+        actions.push(ReaderAction::SaveIllustrationCaption {
+            filename: ch_fname,
+            el_idx,
+            caption,
+        });
+        state.editing_caption = None;
+        state.editing_caption_buf.clear();
+        state.invalidate_chapter_heights(state.selected_chapter_idx);
     }
 
     actions
@@ -813,7 +1235,10 @@ fn render_context_menu(
     let Some(menu) = state.context_menu.clone() else {
         return;
     };
-    let menu_w = 140.0_f32;
+    let is_revealed = state.revealed_orig_paras.contains(&menu.para_key);
+    let menu_w = 160.0_f32;
+    let has_glossary = menu.work_id.is_some();
+    let menu_h = if has_glossary { 196.0 } else { 164.0 };
     let screen = ctx.screen_rect();
     let anchor = Pos2::new(
         menu.pos
@@ -821,7 +1246,7 @@ fn render_context_menu(
             .clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0)),
         menu.pos
             .y
-            .clamp(8.0, (screen.bottom() - 80.0).max(8.0)),
+            .clamp(8.0, (screen.bottom() - menu_h - 8.0).max(8.0)),
     );
 
     let area_resp = egui::Area::new(Id::new("rd_sentence_ctx_menu"))
@@ -840,37 +1265,7 @@ fn render_context_menu(
                     ui.set_width(row_w);
                     ui.spacing_mut().item_spacing.y = 2.0;
 
-                    let menu_row = |ui: &mut Ui, label: &str, enabled: bool| {
-                        let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(row_w, 30.0),
-                            if enabled { Sense::click() } else { Sense::hover() },
-                        );
-                        if enabled && resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(RADIUS_CONTROL),
-                                BG_RAISED,
-                            );
-                        }
-                        let fg = if !enabled {
-                            TEXT_MUTED
-                        } else if resp.hovered() {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_SECONDARY
-                        };
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 10.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            label,
-                            FontId::proportional(12.5),
-                            fg,
-                        );
-                        resp
-                    };
-
-                    if menu_row(ui, "편집", true).clicked() {
+                    if ctx_menu_row(ui, row_w, "편집", true).clicked() {
                         state.editing_sent_id =
                             Some((menu.chapter_filename.clone(), menu.sent_id.clone()));
                         state.editing_buffer = menu.current_text.clone();
@@ -878,34 +1273,204 @@ fn render_context_menu(
                         state.context_menu = None;
                     }
 
-                    let can_retranslate = backend_ready && !is_retranslating_any;
-                    let mut rt_resp = menu_row(ui, "재번역", can_retranslate);
-                    if !backend_ready {
-                        rt_resp = rt_resp.on_hover_text("설정에서 번역 백엔드를 먼저 준비하세요");
-                    } else if is_retranslating_any {
-                        rt_resp = rt_resp.on_hover_text("다른 문장 재번역 진행 중");
-                    }
-                    if can_retranslate && rt_resp.clicked() {
+                    let can_rt = backend_ready && !is_retranslating_any;
+                    if ctx_menu_row(ui, row_w, "재번역", can_rt).clicked() && can_rt {
                         actions.push(ReaderAction::RetranslateSentence {
                             filename: menu.chapter_filename.clone(),
                             sent_id: menu.sent_id.clone(),
                         });
                         state.context_menu = None;
                     }
+
+                    if ctx_menu_row(ui, row_w, "문단 재번역", can_rt).clicked() && can_rt {
+                        actions.push(ReaderAction::RetranslateParagraph {
+                            filename: menu.chapter_filename.clone(),
+                            tag_id: menu.para_tag_id.clone(),
+                            para_id: menu.para_id,
+                        });
+                        state.context_menu = None;
+                    }
+
+                    let orig_lbl = if is_revealed {
+                        "원문 숨기기"
+                    } else {
+                        "원문 보기"
+                    };
+                    if ctx_menu_row(ui, row_w, orig_lbl, !menu.orig_text.trim().is_empty()).clicked()
+                    {
+                        if is_revealed {
+                            state.revealed_orig_paras.remove(&menu.para_key);
+                        } else {
+                            state.revealed_orig_paras.insert(menu.para_key);
+                        }
+                        state.row_heights.remove(&menu.para_key);
+                        state.context_menu = None;
+                    }
+
+                    if ctx_menu_row(ui, row_w, "복사", !menu.copy_text.is_empty()).clicked() {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(menu.copy_text.clone());
+                        }
+                        state.context_menu = None;
+                    }
+
+                    if let Some(ref wid) = menu.work_id {
+                        if ctx_menu_row(ui, row_w, "용어집에 추가", !menu.orig_text.trim().is_empty())
+                            .clicked()
+                        {
+                            actions.push(ReaderAction::AddToGlossary {
+                                work_id: wid.clone(),
+                                source_jp: menu.orig_text.clone(),
+                            });
+                            state.context_menu = None;
+                        }
+                    }
                 });
         });
 
-    let clicked_outside = ctx.input(|i| {
-        if i.pointer.primary_clicked() || i.pointer.secondary_clicked() {
-            if let Some(pos) = i.pointer.interact_pos() {
-                return !area_resp.response.rect.contains(pos);
+    let cur_time = ctx.input(|i| i.time);
+    if cur_time > menu.opened_time {
+        let clicked_outside = ctx.input(|i| {
+            if i.pointer.primary_pressed() || i.pointer.secondary_pressed() {
+                if let Some(pos) = i.pointer.interact_pos() {
+                    return !area_resp.response.rect.contains(pos);
+                }
             }
+            false
+        });
+        if clicked_outside {
+            state.context_menu = None;
         }
-        false
-    });
-    if clicked_outside {
-        state.context_menu = None;
     }
+}
+
+fn render_image_context_menu(
+    ctx: &egui::Context,
+    state: &mut ReaderState,
+    backend_ready: bool,
+    is_translating_img: bool,
+    actions: &mut Vec<ReaderAction>,
+) {
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        state.image_menu = None;
+        return;
+    }
+    let Some(menu) = state.image_menu.clone() else {
+        return;
+    };
+    let menu_w = 166.0_f32;
+    let screen = ctx.screen_rect();
+    let anchor = Pos2::new(
+        menu.pos
+            .x
+            .clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0)),
+        menu.pos
+            .y
+            .clamp(8.0, (screen.bottom() - 140.0).max(8.0)),
+    );
+
+    let area_resp = egui::Area::new(Id::new("rd_image_ctx_menu"))
+        .order(Order::Foreground)
+        .fixed_pos(anchor)
+        .constrain(true)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(RADIUS_CARD))
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    let row_w = menu_w - 8.0;
+                    ui.set_width(row_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                    if ctx_menu_row(ui, row_w, "크게 보기", true).clicked() {
+                        state.lightbox = Some(ImageLightboxState {
+                            cache_key: menu.cache_key.clone(),
+                            chapter_idx: menu.chapter_idx,
+                            el_idx: menu.el_idx,
+                            zoom: 1.0,
+                            pan: Vec2::ZERO,
+                        });
+                        state.image_menu = None;
+                    }
+
+                    let can_tr = backend_ready && !is_translating_img;
+                    if ctx_menu_row(ui, row_w, "삽화 텍스트 번역", can_tr).clicked() && can_tr {
+                        actions.push(ReaderAction::TranslateIllustration {
+                            filename: menu.chapter_filename.clone(),
+                            el_idx: menu.el_idx,
+                        });
+                        state.image_menu = None;
+                    }
+
+                    let edit_lbl = if menu.current_caption.is_some() {
+                        "삽화 번역 편집"
+                    } else {
+                        "삽화 번역 직접 입력"
+                    };
+                    if ctx_menu_row(ui, row_w, edit_lbl, true).clicked() {
+                        state.editing_caption = Some((menu.chapter_filename.clone(), menu.el_idx));
+                        state.editing_caption_buf = menu.current_caption.clone().unwrap_or_default();
+                        state.image_menu = None;
+                    }
+
+                    if menu.current_caption.is_some()
+                        && ctx_menu_row(ui, row_w, "삽화 번역 삭제", true).clicked()
+                    {
+                        actions.push(ReaderAction::SaveIllustrationCaption {
+                            filename: menu.chapter_filename.clone(),
+                            el_idx: menu.el_idx,
+                            caption: None,
+                        });
+                        state.invalidate_chapter_heights(menu.chapter_idx);
+                        state.image_menu = None;
+                    }
+                });
+        });
+
+    let cur_time = ctx.input(|i| i.time);
+    if cur_time > menu.opened_time {
+        let clicked_outside = ctx.input(|i| {
+            if i.pointer.primary_pressed() || i.pointer.secondary_pressed() {
+                if let Some(pos) = i.pointer.interact_pos() {
+                    return !area_resp.response.rect.contains(pos);
+                }
+            }
+            false
+        });
+        if clicked_outside {
+            state.image_menu = None;
+        }
+    }
+}
+
+fn ctx_menu_row(ui: &mut Ui, row_w: f32, label: &str, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(row_w, 30.0),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), BG_RAISED);
+    }
+    let fg = if !enabled {
+        TEXT_MUTED
+    } else if resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        fg,
+    );
+    resp
 }
 
 fn render_settings_popover(
@@ -919,7 +1484,7 @@ fn render_settings_popover(
         return;
     }
 
-    let pop_w = 296.0_f32;
+    let pop_w = 316.0_f32;
     let screen = ctx.screen_rect();
     let anchor_pos = if let Some(br) = btn_rect {
         Pos2::new(
@@ -940,19 +1505,266 @@ fn render_settings_popover(
                 .fill(BG_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                 .corner_radius(CornerRadius::same(RADIUS_CARD))
-                .inner_margin(Margin::same(14))
+                .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
-                    let inner_w = pop_w - 28.0;
+                    let inner_w = pop_w - 32.0;
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
                     let mut prefs_changed = false;
 
+                    // 4 theme swatches matching screenshot 3
+                    let sw_gap = 6.0_f32;
+                    let sw_w = (inner_w - sw_gap * 3.0) / 4.0;
                     ui.horizontal(|ui| {
-                        ui.set_height(24.0);
+                        ui.spacing_mut().item_spacing.x = sw_gap;
+                        for (theme, lbl, bg, fg) in [
+                            (
+                                ReaderTheme::Paper,
+                                "종이",
+                                Color32::from_rgb(0xE8, 0xE6, 0xE0),
+                                Color32::from_rgb(0x1F, 0x1D, 0x1A),
+                            ),
+                            (
+                                ReaderTheme::Sepia,
+                                "세피아",
+                                Color32::from_rgb(0xE6, 0xD8, 0xBD),
+                                Color32::from_rgb(0x3C, 0x2F, 0x22),
+                            ),
+                            (
+                                ReaderTheme::DimDark,
+                                "딤 다크",
+                                Color32::from_rgb(0x22, 0x22, 0x27),
+                                Color32::from_rgb(0xE4, 0xE4, 0xE7),
+                            ),
+                            (
+                                ReaderTheme::OledDark,
+                                "OLED",
+                                Color32::from_rgb(0x09, 0x09, 0x0B),
+                                Color32::from_rgb(0xED, 0xED, 0xEF),
+                            ),
+                        ] {
+                            let active = state.theme == theme;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(sw_w, 34.0), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect(
+                                rect,
+                                CornerRadius::same(RADIUS_CONTROL),
+                                bg,
+                                Stroke::new(
+                                    if active { 1.8_f32 } else { 1.0_f32 },
+                                    if active {
+                                        Color32::from_rgb(0xED, 0xED, 0xEF)
+                                    } else {
+                                        Color32::from_rgb(0x32, 0x32, 0x3A)
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                lbl,
+                                font_medium(12.0),
+                                fg,
+                            );
+                            if resp.clicked() {
+                                state.theme = theme;
+                                prefs_changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(12.0);
+
+                    // Font preset dropdown
+                    let font_presets = [
+                        ("pretendard", "프리텐다드 JP"),
+                        ("noto_serif", "Noto Serif KR"),
+                        ("batang", "바탕"),
+                        ("malgun", "맑은 고딕"),
+                        ("nanum_gothic", "나눔고딕"),
+                        ("nanum_myeongjo", "나눔명조"),
+                        ("maruburi", "마루부리"),
+                    ];
+                    let selected_lbl = font_presets
+                        .iter()
+                        .find(|(k, _)| *k == state.font_family.as_str())
+                        .map(|(_, l)| *l)
+                        .unwrap_or(state.font_family.as_str());
+                    egui::ComboBox::from_id_salt("rd_font_combo")
+                        .selected_text(selected_lbl)
+                        .width(inner_w)
+                        .show_ui(ui, |ui| {
+                            for (key, lbl) in font_presets {
+                                if ui
+                                    .selectable_label(state.font_family == key, lbl)
+                                    .clicked()
+                                {
+                                    state.font_family = key.to_string();
+                                    prefs_changed = true;
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+
+                    // Custom local font input + Apply
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let inp_w = (inner_w - 58.0).max(120.0);
+                        ui.add_sized(
+                            [inp_w, 30.0],
+                            TextEdit::singleline(&mut state.custom_font_input)
+                                .hint_text("로컬 폰트명"),
+                        );
+                        if action_button_sized(
+                            ui,
+                            "rd_apply_font",
+                            !state.custom_font_input.trim().is_empty(),
+                            ButtonVariant::Secondary,
+                            "적용",
+                            52.0,
+                        )
+                        .clicked()
+                        {
+                            state.font_family = state.custom_font_input.trim().to_string();
+                            prefs_changed = true;
+                        }
+                    });
+                    ui.add_space(14.0);
+
+                    let sz_txt = format!("{:.0}px", state.font_size);
+                    if modern_slider(
+                        ui,
+                        "rd_sl_size",
+                        &mut state.font_size,
+                        13.0..=28.0,
+                        "크기",
+                        &sz_txt,
+                    ) {
+                        state.font_size = state.font_size.round();
+                        prefs_changed = true;
+                    }
+                    ui.add_space(10.0);
+
+                    let lh_txt = format!("{:.2}", state.line_height);
+                    if modern_slider(
+                        ui,
+                        "rd_sl_lh",
+                        &mut state.line_height,
+                        1.30..=2.30,
+                        "줄 간격",
+                        &lh_txt,
+                    ) {
+                        state.line_height = (state.line_height * 20.0).round() / 20.0;
+                        prefs_changed = true;
+                    }
+                    ui.add_space(10.0);
+
+                    let ps_txt = format!("{:.0}px", state.paragraph_spacing);
+                    if modern_slider(
+                        ui,
+                        "rd_sl_ps",
+                        &mut state.paragraph_spacing,
+                        6.0..=36.0,
+                        "문단 간격",
+                        &ps_txt,
+                    ) {
+                        state.paragraph_spacing = state.paragraph_spacing.round();
+                        prefs_changed = true;
+                    }
+                    ui.add_space(12.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("본문 가로 너비").size(12.5).color(TEXT_SECONDARY));
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.0}px", state.max_width.px()))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let w_idx = match state.max_width {
+                        ReaderMaxWidth::Narrow => 0,
+                        ReaderMaxWidth::Normal => 1,
+                        ReaderMaxWidth::Wide => 2,
+                    };
+                    if let Some(nw) =
+                        pill_segmented(ui, "rd_width_seg", true, w_idx, &["좁게", "보통", "넓게"])
+                    {
+                        state.max_width = match nw {
+                            0 => ReaderMaxWidth::Narrow,
+                            2 => ReaderMaxWidth::Wide,
+                            _ => ReaderMaxWidth::Normal,
+                        };
+                        prefs_changed = true;
+                    }
+
+                    ui.add_space(12.0);
+                    hairline_divider(ui);
+                    ui.add_space(10.0);
+
+                    if toggle_switch(
+                        ui,
+                        "rd_indent_tog",
+                        true,
+                        &mut state.first_line_indent,
+                        "첫 줄 들여쓰기",
+                    ) {
+                        prefs_changed = true;
+                    }
+                    ui.add_space(6.0);
+                    if toggle_switch(
+                        ui,
+                        "rd_autohide_tog",
+                        true,
+                        &mut state.auto_hide_bar,
+                        "스크롤 시 상단 바 숨김",
+                    ) {
+                        state.top_bar_hidden = false;
+                        prefs_changed = true;
+                    }
+                    ui.add_space(6.0);
+                    if toggle_switch(
+                        ui,
+                        "rd_bilingual_tog",
+                        true,
+                        &mut state.show_bilingual,
+                        "원문 병기 표시",
+                    ) {
+                        prefs_changed = true;
+                    }
+                    if state.show_bilingual {
+                        ui.add_space(6.0);
+                        let l_idx = if state.bilingual_layout == BilingualLayout::Split {
+                            1
+                        } else {
+                            0
+                        };
+                        if let Some(nl) =
+                            pill_segmented(ui, "rd_bi_layout", true, l_idx, &["줄 아래", "좌우 분할"])
+                        {
+                            state.bilingual_layout = if nl == 1 {
+                                BilingualLayout::Split
+                            } else {
+                                BilingualLayout::Interlinear
+                            };
+                            prefs_changed = true;
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    hairline_divider(ui);
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("읽기 설정")
-                                .font(font_medium(13.5))
-                                .color(TEXT_PRIMARY),
+                            RichText::new("전체화면 양면")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
                         );
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             if action_button_sized(
@@ -961,148 +1773,41 @@ fn render_settings_popover(
                                 true,
                                 ButtonVariant::Ghost,
                                 "초기화",
-                                52.0,
+                                50.0,
                             )
                             .clicked()
                             {
                                 state.font_size = 16.0;
                                 state.line_height = 1.68;
                                 state.paragraph_spacing = 16.0;
+                                state.max_width = ReaderMaxWidth::Normal;
+                                state.first_line_indent = false;
+                                state.auto_hide_bar = false;
+                                state.bilingual_layout = BilingualLayout::Interlinear;
                                 state.spread_zero_one = false;
                                 state.spread_rtl = false;
                                 prefs_changed = true;
                             }
                         });
                     });
-                    ui.add_space(8.0);
-
-                    let prev_bi = state.show_bilingual;
-                    toggle_switch(
-                        ui,
-                        "rd_pop_bilingual",
-                        true,
-                        &mut state.show_bilingual,
-                        "원문 병기 표시",
-                    );
-                    if state.show_bilingual != prev_bi {
-                        state.row_heights.clear();
-                    }
-                    ui.add_space(8.0);
-
-                    // Font size stepper
-                    ui.horizontal(|ui| {
-                        ui.set_height(CONTROL_HEIGHT);
-                        ui.label(RichText::new("글자 크기").size(12.5).color(TEXT_SECONDARY));
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if action_button_sized(
-                                ui,
-                                "rd_pop_fp",
-                                state.font_size < 24.0,
-                                ButtonVariant::Secondary,
-                                "+",
-                                32.0,
-                            )
-                            .clicked()
-                            {
-                                state.font_size = (state.font_size + 1.0).min(24.0);
-                                prefs_changed = true;
-                            }
-                            ui.label(
-                                RichText::new(format!("{:.0}px", state.font_size))
-                                    .size(12.5)
-                                    .color(TEXT_PRIMARY),
-                            );
-                            if action_button_sized(
-                                ui,
-                                "rd_pop_fm",
-                                state.font_size > 13.0,
-                                ButtonVariant::Secondary,
-                                "-",
-                                32.0,
-                            )
-                            .clicked()
-                            {
-                                state.font_size = (state.font_size - 1.0).max(13.0);
-                                prefs_changed = true;
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-
-                    // Line height slider
-                    ui.horizontal(|ui| {
-                        ui.set_height(28.0);
-                        ui.spacing_mut().slider_width = 128.0;
-                        ui.label(RichText::new("줄 간격").size(12.5).color(TEXT_SECONDARY));
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut state.line_height, 1.30..=2.20)
-                                        .step_by(0.05)
-                                        .fixed_decimals(2)
-                                        .suffix("x"),
-                                )
-                                .changed()
-                            {
-                                prefs_changed = true;
-                            }
-                        });
-                    });
                     ui.add_space(4.0);
-
-                    // Paragraph spacing slider
-                    ui.horizontal(|ui| {
-                        ui.set_height(28.0);
-                        ui.spacing_mut().slider_width = 128.0;
-                        ui.label(RichText::new("문단 간격").size(12.5).color(TEXT_SECONDARY));
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut state.paragraph_spacing, 6.0..=36.0)
-                                        .step_by(1.0)
-                                        .fixed_decimals(0)
-                                        .suffix("px"),
-                                )
-                                .changed()
-                            {
-                                prefs_changed = true;
-                            }
-                        });
-                    });
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    ui.label(
-                        RichText::new("전체화면 양면 보기")
-                            .font(font_medium(12.5))
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(6.0);
-
-                    ui.label(RichText::new("짝맞춤 순서").size(11.5).color(TEXT_MUTED));
-                    ui.add_space(4.0);
-                    if let Some(idx) = segmented_control(
+                    if let Some(idx) = pill_segmented(
                         ui,
                         "rd_pop_spread_offset",
                         true,
                         if state.spread_zero_one { 1 } else { 0 },
-                        &["1-2 (기본)", "0-1 (표지 단독)"],
+                        &["1-2 기본", "0-1 표지"],
                     ) {
                         state.spread_zero_one = idx == 1;
                         prefs_changed = true;
                     }
-
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("페이지 방향").size(11.5).color(TEXT_MUTED));
                     ui.add_space(4.0);
-                    if let Some(idx) = segmented_control(
+                    if let Some(idx) = pill_segmented(
                         ui,
                         "rd_pop_spread_dir",
                         true,
                         if state.spread_rtl { 1 } else { 0 },
-                        &["좌 → 우 (일반)", "우 → 좌 (역순)"],
+                        &["좌 → 우", "우 → 좌"],
                     ) {
                         state.spread_rtl = idx == 1;
                         prefs_changed = true;
@@ -1115,16 +1820,17 @@ fn render_settings_popover(
                 });
         });
 
-    let clicked_outside = ctx.input(|i| {
-        if i.pointer.any_pressed() {
-            if let Some(pos) = i.pointer.interact_pos() {
-                let in_pop = area_resp.response.rect.contains(pos);
-                let in_btn = btn_rect.map(|r| r.contains(pos)).unwrap_or(false);
-                return !in_pop && !in_btn;
+    let clicked_outside = !ctx.memory(|m| m.any_popup_open())
+        && ctx.input(|i| {
+            if i.pointer.any_pressed() {
+                if let Some(pos) = i.pointer.interact_pos() {
+                    let in_pop = area_resp.response.rect.contains(pos);
+                    let in_btn = btn_rect.map(|r| r.contains(pos)).unwrap_or(false);
+                    return !in_pop && !in_btn;
+                }
             }
-        }
-        false
-    });
+            false
+        });
     if clicked_outside {
         state.settings_popover_open = false;
     }
@@ -1139,7 +1845,6 @@ fn render_image_lightbox(
         state.lightbox = None;
         return;
     }
-
     let Some(mut lb) = state.lightbox.clone() else {
         return;
     };
@@ -1177,8 +1882,6 @@ fn render_image_lightbox(
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
             ui.set_max_size(screen.size());
-
-            // Backdrop dimmer + capture clicks/scroll
             let bg_resp = ui.interact(screen, Id::new("rd_lb_backdrop"), Sense::click());
             ui.painter().rect_filled(
                 screen,
@@ -1186,7 +1889,6 @@ fn render_image_lightbox(
                 Color32::from_rgba_unmultiplied(0, 0, 0, 242),
             );
 
-            // Mouse wheel zoom
             let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll_y.abs() > 0.5 {
                 let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
@@ -1199,7 +1901,6 @@ fn render_image_lightbox(
                 }
             }
 
-            // Compute image fitted display rect
             let raw_size = tex.size_vec2().max(Vec2::splat(1.0));
             let fit_area = screen.shrink(56.0).size().max(Vec2::splat(160.0));
             let base_scale = (fit_area.x / raw_size.x).min(fit_area.y / raw_size.y);
@@ -1226,7 +1927,6 @@ fn render_image_lightbox(
                 .corner_radius(CornerRadius::same(RADIUS_PILL))
                 .paint_at(ui, img_rect);
 
-            // Top-right close button
             let close_rect = Rect::from_min_size(
                 Pos2::new(screen.right() - 52.0, screen.top() + 16.0),
                 Vec2::splat(36.0),
@@ -1261,7 +1961,6 @@ fn render_image_lightbox(
                 should_close = true;
             }
 
-            // Bottom centered zoom bar
             let bar_size = Vec2::new(236.0, 44.0);
             let bar_rect = Rect::from_center_size(
                 Pos2::new(screen.center().x, screen.bottom() - 36.0),
@@ -1289,7 +1988,6 @@ fn render_image_lightbox(
                             {
                                 lb.zoom = (lb.zoom / 1.25).max(0.5);
                             }
-
                             ui.allocate_ui(Vec2::new(56.0, CONTROL_HEIGHT), |ui| {
                                 ui.centered_and_justified(|ui| {
                                     ui.label(
@@ -1299,7 +1997,6 @@ fn render_image_lightbox(
                                     );
                                 });
                             });
-
                             if icon_button(
                                 ui,
                                 "rd_lb_zin",
@@ -1312,7 +2009,6 @@ fn render_image_lightbox(
                             {
                                 lb.zoom = (lb.zoom * 1.25).min(5.0);
                             }
-
                             if action_button_sized(
                                 ui,
                                 "rd_lb_fit",
@@ -1353,12 +2049,17 @@ fn render_image_lightbox(
 fn render_continuous_scroll(
     ui: &mut Ui,
     state: &mut ReaderState,
-    doc_lock: &Arc<RwLock<EpubDocument>>,
+    pal: ReaderPalette,
+    epub_doc: Option<&Arc<RwLock<EpubDocument>>>,
+    work_id: Option<&str>,
+    is_novel: bool,
     flat_items: &[FlatItem],
     col_w: f32,
     scroll_anchor_id: Id,
     retranslating_sent: Option<&(String, String)>,
+    translating_image: Option<&(String, usize)>,
     pending_save: &mut Option<(String, String, String)>,
+    pending_caption_save: &mut Option<(String, usize, Option<String>)>,
 ) {
     let avail_w = ui.available_width();
     let side_pad = ((avail_w - col_w) * 0.5).max(8.0);
@@ -1374,14 +2075,14 @@ fn render_continuous_scroll(
                     state.font_size,
                     state.line_height,
                     state.paragraph_spacing,
-                    state.show_bilingual,
+                    state.show_bilingual || state.revealed_orig_paras.contains(&key),
                 )
             })
         })
         .collect();
 
     let mut offsets = Vec::with_capacity(est_heights.len() + 1);
-    let mut acc = 12.0_f32;
+    let mut acc = 16.0_f32;
     for &h in &est_heights {
         offsets.push(acc);
         acc += h;
@@ -1390,6 +2091,7 @@ fn render_continuous_scroll(
 
     let mut scroll_area = ScrollArea::vertical()
         .id_salt("rd_continuous_scroll")
+        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
         .auto_shrink([false, false]);
 
     let mut did_explicit_jump = false;
@@ -1398,7 +2100,7 @@ fn render_continuous_scroll(
             .iter()
             .position(|it| it.key() == (target_ch, target_item))
         {
-            scroll_area = scroll_area.vertical_scroll_offset((offsets[pos] - 12.0).max(0.0));
+            scroll_area = scroll_area.vertical_scroll_offset((offsets[pos] - 16.0).max(0.0));
             did_explicit_jump = true;
         }
     } else if let Some(target_ch) = state.pending_scroll_to_chapter.take() {
@@ -1413,10 +2115,12 @@ fn render_continuous_scroll(
 
     let mut top_visible_anchor: Option<(usize, usize)> = None;
     let mut visible_chapter: Option<usize> = None;
+    let mut cur_scroll_y = 0.0_f32;
 
     scroll_area.show_viewport(ui, |ui, viewport| {
+        cur_scroll_y = viewport.min.y;
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.allocate_exact_size(Vec2::new(avail_w, 12.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(avail_w, 16.0), Sense::hover());
 
         let buffer_px = 360.0_f32;
         let vis_min = (viewport.min.y - buffer_px).max(0.0);
@@ -1435,7 +2139,7 @@ fn render_continuous_scroll(
             .map(|(i, _)| i)
             .unwrap_or(flat_items.len());
 
-        let top_skip = (offsets.get(first_vis).copied().unwrap_or(12.0) - 12.0).max(0.0);
+        let top_skip = (offsets.get(first_vis).copied().unwrap_or(16.0) - 16.0).max(0.0);
         if top_skip > 0.0 {
             ui.allocate_exact_size(Vec2::new(avail_w, top_skip), Sense::hover());
         }
@@ -1462,9 +2166,14 @@ fn render_continuous_scroll(
                 col_w,
                 None,
                 state,
-                doc_lock,
+                pal,
+                epub_doc,
+                work_id,
+                is_novel,
                 retranslating_sent,
+                translating_image,
                 pending_save,
+                pending_caption_save,
             );
 
             if (actual_h - prev_h).abs() > 0.5 {
@@ -1480,12 +2189,24 @@ fn render_continuous_scroll(
         if bottom_skip > 0.0 {
             ui.allocate_exact_size(Vec2::new(avail_w, bottom_skip), Sense::hover());
         }
-        ui.allocate_exact_size(Vec2::new(avail_w, 32.0), Sense::hover());
+        ui.allocate_exact_size(Vec2::new(avail_w, 40.0), Sense::hover());
 
         if above_delta.abs() > 0.5 {
             ui.scroll_with_delta(Vec2::new(0.0, -above_delta));
         }
     });
+
+    if state.auto_hide_bar {
+        let delta = cur_scroll_y - state.last_scroll_y;
+        if cur_scroll_y < 60.0 {
+            state.top_bar_hidden = false;
+        } else if delta > 14.0 {
+            state.top_bar_hidden = true;
+        } else if delta < -10.0 {
+            state.top_bar_hidden = false;
+        }
+        state.last_scroll_y = cur_scroll_y;
+    }
 
     if !did_explicit_jump {
         if let Some(ch) = visible_chapter {
@@ -1502,14 +2223,19 @@ fn render_continuous_scroll(
 fn render_page_flip(
     ui: &mut Ui,
     state: &mut ReaderState,
-    doc_lock: &Arc<RwLock<EpubDocument>>,
+    pal: ReaderPalette,
+    epub_doc: Option<&Arc<RwLock<EpubDocument>>>,
+    work_id: Option<&str>,
+    is_novel: bool,
     chapter_names: &[String],
     flat_items: &[FlatItem],
     col_w: f32,
     page_anchor_id: Id,
     block_reader_keys: bool,
     retranslating_sent: Option<&(String, String)>,
+    translating_image: Option<&(String, usize)>,
     pending_save: &mut Option<(String, String, String)>,
+    pending_caption_save: &mut Option<(String, usize, Option<String>)>,
 ) {
     let total_chapters = chapter_names.len();
     if total_chapters == 0 {
@@ -1539,11 +2265,10 @@ fn render_page_flip(
     );
 
     let spread_active = state.is_fullscreen && body_rect.width() >= 960.0;
-
     let max_img_h = (body_rect.height() - 40.0).max(120.0);
     let item_heights: Vec<f32> = ch_items
         .iter()
-        .map(|it| measure_page_item_height(ui, it, col_w, max_img_h, state))
+        .map(|it| measure_page_item_height(ui, it, col_w, max_img_h, state, pal))
         .collect();
 
     let usable_page_h = (body_rect.height() - 28.0).max(120.0);
@@ -1595,7 +2320,6 @@ fn render_page_flip(
         }
     }
 
-    // Keyboard & mouse-wheel navigation only when lightbox/popover/editor closed
     let mut go_prev = false;
     let mut go_next = false;
     if !block_reader_keys {
@@ -1629,14 +2353,13 @@ fn render_page_flip(
                         .last_wheel_input
                         .map(|t| now.duration_since(t) > std::time::Duration::from_millis(300))
                         .unwrap_or(true);
-                    let reversed = state.wheel_accum != 0.0
-                        && state.wheel_accum.signum() != dy.signum();
+                    let reversed =
+                        state.wheel_accum != 0.0 && state.wheel_accum.signum() != dy.signum();
                     if expired || reversed {
                         state.wheel_accum = 0.0;
                     }
                     state.wheel_accum += dy;
                     state.last_wheel_input = Some(now);
-
                     if state.wheel_accum <= -20.0 {
                         go_next = true;
                         state.wheel_accum = 0.0;
@@ -1688,7 +2411,6 @@ fn render_page_flip(
     let can_next =
         spread_idx + 1 < total_spreads_cnt || state.selected_chapter_idx + 1 < total_chapters;
 
-    // Left clickable margin
     let left_resp = ui.interact(
         left_margin_rect,
         Id::new("rd_page_left_zone"),
@@ -1698,56 +2420,20 @@ fn render_page_flip(
             Sense::hover()
         },
     );
-    if can_prev && !block_reader_keys {
-        if left_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let h_t = ui.ctx().animate_bool_with_time(
-            Id::new("rd_margin_l_h"),
-            left_resp.hovered(),
-            0.12,
+    if can_prev && !block_reader_keys && left_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        paint_svg_in_rect(
+            ui,
+            Rect::from_center_size(left_margin_rect.center(), Vec2::splat(28.0)),
+            IconKind::ChevronLeft,
+            18.0,
+            pal.muted,
         );
-        if h_t > 0.02 {
-            let pill = Rect::from_center_size(left_margin_rect.center(), Vec2::new(36.0, 56.0));
-            ui.painter().rect(
-                pill,
-                CornerRadius::same(RADIUS_CONTROL),
-                Color32::from_rgba_unmultiplied(
-                    BG_RAISED.r(),
-                    BG_RAISED.g(),
-                    BG_RAISED.b(),
-                    (h_t * 215.0) as u8,
-                ),
-                Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(
-                        BORDER_STRONG.r(),
-                        BORDER_STRONG.g(),
-                        BORDER_STRONG.b(),
-                        (h_t * 200.0) as u8,
-                    ),
-                ),
-                StrokeKind::Inside,
-            );
-            paint_svg_in_rect(
-                ui,
-                pill,
-                IconKind::ChevronLeft,
-                18.0,
-                Color32::from_rgba_unmultiplied(
-                    TEXT_PRIMARY.r(),
-                    TEXT_PRIMARY.g(),
-                    TEXT_PRIMARY.b(),
-                    (h_t * 240.0) as u8,
-                ),
-            );
-        }
-        if left_resp.clicked() {
-            go_prev = true;
-        }
+    }
+    if can_prev && !block_reader_keys && left_resp.clicked() {
+        go_prev = true;
     }
 
-    // Right clickable margin
     let right_resp = ui.interact(
         right_margin_rect,
         Id::new("rd_page_right_zone"),
@@ -1757,56 +2443,20 @@ fn render_page_flip(
             Sense::hover()
         },
     );
-    if can_next && !block_reader_keys {
-        if right_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let h_t = ui.ctx().animate_bool_with_time(
-            Id::new("rd_margin_r_h"),
-            right_resp.hovered(),
-            0.12,
+    if can_next && !block_reader_keys && right_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        paint_svg_in_rect(
+            ui,
+            Rect::from_center_size(right_margin_rect.center(), Vec2::splat(28.0)),
+            IconKind::ChevronRight,
+            18.0,
+            pal.muted,
         );
-        if h_t > 0.02 {
-            let pill = Rect::from_center_size(right_margin_rect.center(), Vec2::new(36.0, 56.0));
-            ui.painter().rect(
-                pill,
-                CornerRadius::same(RADIUS_CONTROL),
-                Color32::from_rgba_unmultiplied(
-                    BG_RAISED.r(),
-                    BG_RAISED.g(),
-                    BG_RAISED.b(),
-                    (h_t * 215.0) as u8,
-                ),
-                Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(
-                        BORDER_STRONG.r(),
-                        BORDER_STRONG.g(),
-                        BORDER_STRONG.b(),
-                        (h_t * 200.0) as u8,
-                    ),
-                ),
-                StrokeKind::Inside,
-            );
-            paint_svg_in_rect(
-                ui,
-                pill,
-                IconKind::ChevronRight,
-                18.0,
-                Color32::from_rgba_unmultiplied(
-                    TEXT_PRIMARY.r(),
-                    TEXT_PRIMARY.g(),
-                    TEXT_PRIMARY.b(),
-                    (h_t * 240.0) as u8,
-                ),
-            );
-        }
-        if right_resp.clicked() {
-            go_next = true;
-        }
+    }
+    if can_next && !block_reader_keys && right_resp.clicked() {
+        go_next = true;
     }
 
-    // Left / single page reading column
     if let Some(left_p_idx) = left_page_opt {
         if let Some(page_range) = pages.get(left_p_idx).cloned() {
             ui.scope_builder(UiBuilder::new().max_rect(left_page_rect), |ui| {
@@ -1819,9 +2469,14 @@ fn render_page_flip(
                             col_w,
                             Some(max_img_h),
                             state,
-                            doc_lock,
+                            pal,
+                            epub_doc,
+                            work_id,
+                            is_novel,
                             retranslating_sent,
+                            translating_image,
                             pending_save,
+                            pending_caption_save,
                         );
                     }
                 }
@@ -1829,14 +2484,13 @@ fn render_page_flip(
         }
     }
 
-    // Optional right spread page + subtle vertical book spine divider in fullscreen
     if let (Some(right_page_rect), Some(gutter_x)) = (right_page_rect_opt, gutter_x_opt) {
         ui.painter().line_segment(
             [
                 Pos2::new(gutter_x, body_rect.top() + 18.0),
                 Pos2::new(gutter_x, body_rect.bottom() - 14.0),
             ],
-            Stroke::new(1.0_f32, HAIRLINE_SOLID),
+            Stroke::new(1.0_f32, pal.border),
         );
         if let Some(right_p_idx) = right_page_opt {
             if let Some(page_range) = pages.get(right_p_idx).cloned() {
@@ -1850,9 +2504,14 @@ fn render_page_flip(
                                 col_w,
                                 Some(max_img_h),
                                 state,
-                                doc_lock,
+                                pal,
+                                epub_doc,
+                                work_id,
+                                is_novel,
                                 retranslating_sent,
+                                translating_image,
                                 pending_save,
+                                pending_caption_save,
                             );
                         }
                     }
@@ -1861,66 +2520,53 @@ fn render_page_flip(
         }
     }
 
-    // Bottom page indicator bar (all Pretendard font, clean alignment)
     ui.painter().line_segment(
         [
             Pos2::new(footer_rect.left(), footer_rect.top()),
             Pos2::new(footer_rect.right(), footer_rect.top()),
         ],
-        Stroke::new(1.0_f32, HAIRLINE_SOLID),
+        Stroke::new(1.0_f32, pal.border),
     );
     let cur_short = chapter_names
         .get(state.selected_chapter_idx)
         .map(|f| f.rsplit('/').next().unwrap_or(f.as_str()))
         .unwrap_or("");
     ui.painter().text(
-        Pos2::new(footer_rect.left() + 8.0, footer_rect.center().y),
+        Pos2::new(footer_rect.left() + 12.0, footer_rect.center().y),
         Align2::LEFT_CENTER,
         cur_short,
         FontId::proportional(11.5),
-        TEXT_MUTED,
+        pal.dim,
     );
     let page_label = match (left_page_opt, right_page_opt) {
-        (Some(l), Some(r)) => {
-            let min_p = l.min(r) + 1;
-            let max_p = l.max(r) + 1;
-            format!("페이지 {min_p}–{max_p} / {total_pages}")
-        }
-        (Some(p), None) | (None, Some(p)) => {
-            format!("페이지 {} / {total_pages}", p + 1)
-        }
-        (None, None) => format!("페이지 1 / {total_pages}"),
+        (Some(l), Some(r)) => format!("{}–{} / {total_pages}", l.min(r) + 1, l.max(r) + 1),
+        (Some(p), None) | (None, Some(p)) => format!("{} / {total_pages}", p + 1),
+        (None, None) => format!("1 / {total_pages}"),
     };
     ui.painter().text(
         footer_rect.center(),
         Align2::CENTER_CENTER,
         page_label,
         FontId::proportional(12.0),
-        TEXT_SECONDARY,
+        pal.muted,
     );
     let right_footer = if spread_active {
-        let mode_tag = if state.spread_zero_one { "0-1" } else { "1-2" };
-        let dir_tag = if state.spread_rtl { "우→좌" } else { "좌→우" };
         format!(
-            "{mode_tag} · {dir_tag}  ·  챕터 {} / {}  ·  Esc 종료",
-            state.selected_chapter_idx + 1,
-            total_chapters
-        )
-    } else if state.is_fullscreen {
-        format!(
-            "챕터 {} / {}  ·  Esc 종료",
+            "{} · {} · {} / {}",
+            if state.spread_zero_one { "0-1" } else { "1-2" },
+            if state.spread_rtl { "우→좌" } else { "좌→우" },
             state.selected_chapter_idx + 1,
             total_chapters
         )
     } else {
-        format!("챕터 {} / {}", state.selected_chapter_idx + 1, total_chapters)
+        format!("{} / {}", state.selected_chapter_idx + 1, total_chapters)
     };
     ui.painter().text(
-        Pos2::new(footer_rect.right() - 8.0, footer_rect.center().y),
+        Pos2::new(footer_rect.right() - 12.0, footer_rect.center().y),
         Align2::RIGHT_CENTER,
         right_footer,
         FontId::proportional(11.5),
-        TEXT_MUTED,
+        pal.dim,
     );
 
     if go_prev && can_prev {
@@ -1937,6 +2583,7 @@ fn render_page_flip(
         }
         state.editing_sent_id = None;
         state.context_menu = None;
+        state.image_menu = None;
     } else if go_next && can_next {
         if spread_idx + 1 < total_spreads_cnt {
             let target_s = spread_idx + 1;
@@ -1951,6 +2598,7 @@ fn render_page_flip(
         }
         state.editing_sent_id = None;
         state.context_menu = None;
+        state.image_menu = None;
     }
 }
 
@@ -1963,9 +2611,14 @@ fn render_flat_item(
     col_w: f32,
     max_img_h: Option<f32>,
     state: &mut ReaderState,
-    doc_lock: &Arc<RwLock<EpubDocument>>,
+    pal: ReaderPalette,
+    epub_doc: Option<&Arc<RwLock<EpubDocument>>>,
+    work_id: Option<&str>,
+    is_novel: bool,
     retranslating_sent: Option<&(String, String)>,
+    translating_image: Option<&(String, usize)>,
     pending_save: &mut Option<(String, String, String)>,
+    pending_caption_save: &mut Option<(String, usize, Option<String>)>,
 ) -> f32 {
     let resp = ui.horizontal(|ui| {
         ui.allocate_exact_size(Vec2::new(side_pad, 1.0), Sense::hover());
@@ -1978,9 +2631,14 @@ fn render_flat_item(
                 col_w,
                 max_img_h,
                 state,
-                doc_lock,
+                pal,
+                epub_doc,
+                work_id,
+                is_novel,
                 retranslating_sent,
+                translating_image,
                 pending_save,
+                pending_caption_save,
             );
         });
         let rem = (avail_w - side_pad - col_w).max(0.0);
@@ -1998,63 +2656,71 @@ fn render_flat_item_column(
     col_w: f32,
     max_img_h: Option<f32>,
     state: &mut ReaderState,
-    doc_lock: &Arc<RwLock<EpubDocument>>,
+    pal: ReaderPalette,
+    epub_doc: Option<&Arc<RwLock<EpubDocument>>>,
+    work_id: Option<&str>,
+    _is_novel: bool,
     retranslating_sent: Option<&(String, String)>,
+    translating_image: Option<&(String, usize)>,
     pending_save: &mut Option<(String, String, String)>,
+    pending_caption_save: &mut Option<(String, usize, Option<String>)>,
 ) {
     match item {
+        FlatItem::BlankSeparator { .. } => {
+            ui.add_space(state.paragraph_spacing * 0.9);
+        }
         FlatItem::ChapterDivider {
             chapter_idx,
             short_title,
         } => {
             if *chapter_idx > 0 {
-                ui.add_space(20.0);
-                ui.separator();
-                ui.add_space(12.0);
+                ui.add_space(24.0);
+                let (hr, _) = ui.allocate_exact_size(Vec2::new(col_w, 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [hr.left_center(), hr.right_center()],
+                    Stroke::new(1.0_f32, pal.border),
+                );
+                ui.add_space(16.0);
             } else {
-                ui.add_space(4.0);
-            }
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("제{}장", chapter_idx + 1))
-                        .font(font_medium(12.0))
-                        .color(ACCENT),
-                );
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(short_title)
-                        .font(font_medium(12.5))
-                        .color(TEXT_MUTED),
-                );
-            });
+            }
+            ui.label(
+                RichText::new(short_title)
+                    .font(font_medium(13.0))
+                    .color(pal.muted),
+            );
             ui.add_space(state.paragraph_spacing);
         }
         FlatItem::Image {
             chapter_idx,
+            chapter_filename,
             el_idx,
             cache_key,
             dims,
+            ocr_translation,
             ..
         } => {
-            if !state.image_textures.contains_key(cache_key) {
-                let bytes_opt = {
-                    let doc = doc_lock.read().unwrap();
-                    doc.chapters
-                        .get(*chapter_idx)
-                        .and_then(|c| c.elements.get(*el_idx))
-                        .and_then(|el| match el {
-                            ChapterElement::Image { bytes, .. } => Some(bytes.clone()),
-                            _ => None,
-                        })
-                };
-                let color_img = bytes_opt
-                    .as_deref()
-                    .map(decode_image_or_placeholder)
-                    .unwrap_or_else(|| ColorImage::new([64, 64], Color32::from_rgb(20, 20, 20)));
-                let tex =
-                    ui.ctx()
-                        .load_texture(cache_key.clone(), color_img, TextureOptions::LINEAR);
-                state.image_textures.insert(cache_key.clone(), tex);
+            if let Some(doc_lock) = epub_doc {
+                if !state.image_textures.contains_key(cache_key) {
+                    let bytes_opt = {
+                        let doc = doc_lock.read().unwrap();
+                        doc.chapters
+                            .get(*chapter_idx)
+                            .and_then(|c| c.elements.get(*el_idx))
+                            .and_then(|el| match el {
+                                ChapterElement::Image { bytes, .. } => Some(bytes.clone()),
+                                _ => None,
+                            })
+                    };
+                    let color_img = bytes_opt
+                        .as_deref()
+                        .map(decode_image_or_placeholder)
+                        .unwrap_or_else(|| ColorImage::new([64, 64], Color32::from_rgb(20, 20, 20)));
+                    let tex =
+                        ui.ctx()
+                            .load_texture(cache_key.clone(), color_img, TextureOptions::LINEAR);
+                    state.image_textures.insert(cache_key.clone(), tex);
+                }
             }
             let disp_size = scaled_reader_image_size(*dims, col_w, max_img_h);
             if let Some(tex) = state.image_textures.get(cache_key).cloned() {
@@ -2066,8 +2732,7 @@ fn render_flat_item_column(
                             .sense(Sense::click()),
                     );
                     let img_rect = img_resp.rect;
-                    let hovered_img =
-                        img_resp.hovered() || ui.rect_contains_pointer(img_rect);
+                    let hovered_img = img_resp.hovered() || ui.rect_contains_pointer(img_rect);
                     let zoom_btn_rect = Rect::from_min_size(
                         Pos2::new(img_rect.right() - 36.0, img_rect.bottom() - 36.0),
                         Vec2::splat(28.0),
@@ -2077,29 +2742,20 @@ fn render_flat_item_column(
                         Id::new(("rd_img_zoom_btn", cache_key)),
                         Sense::click(),
                     );
-                    let hovered_any = hovered_img || zoom_resp.hovered();
                     let fade_t = ui.ctx().animate_bool_with_time(
                         Id::new(("rd_img_hover_fade", cache_key)),
-                        hovered_any,
+                        hovered_img || zoom_resp.hovered(),
                         0.12,
                     );
                     if fade_t > 0.02 {
-                        let bg_a = (fade_t * 220.0) as u8;
-                        let bd_a = (fade_t * 210.0) as u8;
-                        let fg_a = (fade_t * 245.0) as u8;
-                        let pill_bg = if zoom_resp.hovered() {
-                            BG_RAISED
-                        } else {
-                            BG_CHROME
-                        };
                         ui.painter().rect(
                             zoom_btn_rect,
                             CornerRadius::same(RADIUS_PILL),
                             Color32::from_rgba_unmultiplied(
-                                pill_bg.r(),
-                                pill_bg.g(),
-                                pill_bg.b(),
-                                bg_a,
+                                BG_CHROME.r(),
+                                BG_CHROME.g(),
+                                BG_CHROME.b(),
+                                (fade_t * 210.0) as u8,
                             ),
                             Stroke::new(
                                 1.0_f32,
@@ -2107,7 +2763,7 @@ fn render_flat_item_column(
                                     BORDER_STRONG.r(),
                                     BORDER_STRONG.g(),
                                     BORDER_STRONG.b(),
-                                    bd_a,
+                                    (fade_t * 200.0) as u8,
                                 ),
                             ),
                             StrokeKind::Inside,
@@ -2117,21 +2773,27 @@ fn render_flat_item_column(
                             zoom_btn_rect,
                             IconKind::ZoomIn,
                             15.0,
-                            Color32::from_rgba_unmultiplied(
-                                TEXT_PRIMARY.r(),
-                                TEXT_PRIMARY.g(),
-                                TEXT_PRIMARY.b(),
-                                fg_a,
-                            ),
+                            Color32::from_rgba_unmultiplied(237, 237, 239, (fade_t * 245.0) as u8),
                         );
                     }
                     if zoom_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    if img_resp.double_clicked()
-                        || zoom_resp.on_hover_text("이미지 크게 보기").clicked()
-                    {
+                    if img_resp.double_clicked() || zoom_resp.clicked() {
                         open_lb = true;
+                    }
+                    if img_resp.secondary_clicked() {
+                        let click_pos = img_resp.interact_pointer_pos().unwrap_or(img_rect.center());
+                        state.context_menu = None;
+                        state.image_menu = Some(ImageContextMenu {
+                            pos: click_pos,
+                            opened_time: ui.ctx().input(|i| i.time),
+                            cache_key: cache_key.clone(),
+                            chapter_idx: *chapter_idx,
+                            chapter_filename: chapter_filename.clone(),
+                            el_idx: *el_idx,
+                            current_caption: ocr_translation.clone(),
+                        });
                     }
                 });
                 if open_lb {
@@ -2144,79 +2806,174 @@ fn render_flat_item_column(
                     });
                 }
             }
+
+            let is_busy_img = translating_image
+                .is_some_and(|(f, idx)| f == chapter_filename && idx == el_idx);
+            let is_editing_cap = state
+                .editing_caption
+                .as_ref()
+                .is_some_and(|(f, idx)| f == chapter_filename && idx == el_idx);
+
+            if is_editing_cap {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(RADIUS_CARD))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("삽화 텍스트 번역")
+                                .size(11.5)
+                                .color(pal.muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            TextEdit::multiline(&mut state.editing_caption_buf)
+                                .frame(false)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if action_button(ui, "rd_cap_save", true, ButtonVariant::Primary, "저장")
+                                .clicked()
+                            {
+                                let trimmed = state.editing_caption_buf.trim().to_string();
+                                *pending_caption_save = Some((
+                                    chapter_filename.clone(),
+                                    *el_idx,
+                                    (!trimmed.is_empty()).then_some(trimmed),
+                                ));
+                            }
+                            if action_button(ui, "rd_cap_cancel", true, ButtonVariant::Ghost, "취소")
+                                .clicked()
+                            {
+                                state.editing_caption = None;
+                                state.editing_caption_buf.clear();
+                            }
+                        });
+                    });
+            } else if is_busy_img {
+                ui.add_space(6.0);
+                ui.label(RichText::new("삽화 텍스트 분석 중...").size(11.5).color(pal.muted));
+            } else if let Some(cap) = ocr_translation.as_deref().filter(|s| !s.trim().is_empty()) {
+                ui.add_space(8.0);
+                let resp = Frame::new()
+                    .fill(pal.surface)
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let mut cap_job = LayoutJob::default();
+                        cap_job.wrap.max_width = col_w - 28.0;
+                        cap_job.append(
+                            cap,
+                            0.0,
+                            TextFormat {
+                                font_id: font_reader((state.font_size * 0.88).max(12.0)),
+                                color: pal.text,
+                                line_height: Some(state.font_size * 1.45),
+                                ..Default::default()
+                            },
+                        );
+                        ui.add(egui::Label::new(cap_job).wrap());
+                    })
+                    .response;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(resp.rect.left() + 1.0, resp.rect.top() + 4.0),
+                        Pos2::new(resp.rect.left() + 1.0, resp.rect.bottom() - 4.0),
+                    ],
+                    Stroke::new(2.0_f32, pal.dim),
+                );
+            }
             ui.add_space(state.paragraph_spacing);
         }
         FlatItem::Paragraph {
+            chapter_idx,
             chapter_filename,
+            para_tag_id,
+            para_id,
+            item_idx,
+            is_heading,
             orig_display,
             sentences,
-            ..
         } => {
+            let para_key = (*chapter_idx, *item_idx);
             let editing_idx = sentences.iter().position(|s| {
-                state.editing_sent_id.as_ref().map(|(ch, sid)| {
-                    ch == chapter_filename && sid == &s.sent_id
-                }) == Some(true)
+                state
+                    .editing_sent_id
+                    .as_ref()
+                    .is_some_and(|(ch, sid)| ch == chapter_filename && sid == &s.sent_id)
             });
 
             if let Some(e_idx) = editing_idx {
                 let mut switch_to_idx: Option<usize> = None;
                 let sent_count = sentences.len();
                 let target_s = &sentences[e_idx];
+                // Single refined border, NO inner TextEdit harsh white outline
                 Frame::new()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, ACCENT))
+                    .fill(pal.surface)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .corner_radius(CornerRadius::same(RADIUS_CARD))
-                    .inner_margin(Margin::same(12))
+                    .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.spacing_mut().item_spacing.y = 8.0;
                         ui.set_width(ui.available_width());
                         if sent_count > 1 {
                             ui.horizontal(|ui| {
-                                ui.set_height(CONTROL_HEIGHT);
+                                ui.set_height(24.0);
                                 ui.label(
                                     RichText::new(format!("문장 {} / {}", e_idx + 1, sent_count))
                                         .size(11.5)
-                                        .color(ACCENT),
+                                        .color(pal.muted),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(Align::Center),
-                                    |ui| {
-                                        if icon_button(
-                                            ui,
-                                            "rd_inline_next_sent",
-                                            e_idx + 1 < sent_count,
-                                            IconKind::ChevronRight,
-                                            Vec2::new(26.0, 24.0),
-                                            "다음 문장 편집",
-                                        )
-                                        .clicked()
-                                        {
-                                            switch_to_idx = Some(e_idx + 1);
-                                        }
-                                        if icon_button(
-                                            ui,
-                                            "rd_inline_prev_sent",
-                                            e_idx > 0,
-                                            IconKind::ChevronLeft,
-                                            Vec2::new(26.0, 24.0),
-                                            "이전 문장 편집",
-                                        )
-                                        .clicked()
-                                        {
-                                            switch_to_idx = Some(e_idx - 1);
-                                        }
-                                    },
-                                );
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_button(
+                                        ui,
+                                        "rd_inline_next_sent",
+                                        e_idx + 1 < sent_count,
+                                        IconKind::ChevronRight,
+                                        Vec2::new(24.0, 22.0),
+                                        "다음 문장",
+                                    )
+                                    .clicked()
+                                    {
+                                        switch_to_idx = Some(e_idx + 1);
+                                    }
+                                    if icon_button(
+                                        ui,
+                                        "rd_inline_prev_sent",
+                                        e_idx > 0,
+                                        IconKind::ChevronLeft,
+                                        Vec2::new(24.0, 22.0),
+                                        "이전 문장",
+                                    )
+                                    .clicked()
+                                    {
+                                        switch_to_idx = Some(e_idx - 1);
+                                    }
+                                });
                             });
                         }
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&target_s.orig_display)
-                                    .font(font_jp(state.font_size * 0.85))
-                                    .color(TEXT_MUTED),
+                                    .font(font_jp(state.font_size * 0.84))
+                                    .color(pal.muted),
                             )
                             .wrap()
                             .selectable(true),
+                        );
+                        let (hr, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 1.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().line_segment(
+                            [hr.left_center(), hr.right_center()],
+                            Stroke::new(1.0_f32, pal.border),
                         );
                         let edit_id =
                             Id::new(("rd_inline_edit", chapter_filename, &target_s.sent_id));
@@ -2232,6 +2989,9 @@ fn render_flat_item_column(
                         let resp = ui.add(
                             TextEdit::multiline(&mut state.editing_buffer)
                                 .id(edit_id)
+                                .frame(false)
+                                .text_color(pal.text)
+                                .font(font_reader(state.font_size * 0.96))
                                 .desired_rows(2)
                                 .desired_width(f32::INFINITY),
                         );
@@ -2289,32 +3049,139 @@ fn render_flat_item_column(
                     }
                 }
             } else {
-                let (job, sent_ranges) =
-                    build_paragraph_job_with_ranges(sentences, state.font_size, state.line_height, col_w);
+                let show_orig = (state.show_bilingual
+                    || state.revealed_orig_paras.contains(&para_key))
+                    && !orig_display.trim().is_empty();
+                let split_here = show_orig
+                    && state.bilingual_layout == BilingualLayout::Split
+                    && col_w >= 540.0;
+                let eff_font = if *is_heading {
+                    state.font_size * 1.18
+                } else {
+                    state.font_size
+                };
+                let indent_px = if state.first_line_indent && !*is_heading {
+                    state.font_size
+                } else {
+                    0.0
+                };
+                let main_w = if split_here {
+                    (col_w - 20.0) * 0.52
+                } else {
+                    col_w
+                };
+
+                let (job, sent_ranges) = build_paragraph_job_with_opts(
+                    sentences,
+                    eff_font,
+                    state.line_height,
+                    main_w,
+                    pal,
+                    indent_px,
+                    *is_heading,
+                );
                 let galley = ui.fonts(|f| f.layout_job(job));
-                let alloc_w = col_w.max(galley.size().x);
-                let (rect, lbl_resp) =
-                    ui.allocate_exact_size(Vec2::new(alloc_w, galley.size().y), Sense::click());
-                ui.painter().galley(rect.min, galley.clone(), TEXT_PRIMARY);
-                if lbl_resp.secondary_clicked() {
-                    let click_pos = lbl_resp.interact_pointer_pos().unwrap_or(rect.center());
-                    let target_idx = {
-                        let cursor = galley.cursor_from_pos(click_pos - rect.min);
-                        resolve_sentence_idx_at_char(&sent_ranges, cursor.ccursor.index)
-                    };
-                    if let Some(target_s) = sentences.get(target_idx).or_else(|| sentences.first()) {
-                        let init_text = match target_s.status {
-                            SentenceStatus::Completed if !target_s.trans.is_empty() => {
-                                target_s.trans.clone()
-                            }
-                            _ => target_s.orig_display.clone(),
+
+                let now_time = ui.ctx().input(|i| i.time);
+                let mut handle_right_click = |rect: Rect, resp: &egui::Response| {
+                    if resp.secondary_clicked() {
+                        let click_pos = resp.interact_pointer_pos().unwrap_or(rect.center());
+                        let target_idx = {
+                            let cursor = galley.cursor_from_pos(click_pos - rect.min);
+                            resolve_sentence_idx_at_char(&sent_ranges, cursor.ccursor.index)
                         };
-                        state.context_menu = Some(ReaderContextMenu {
-                            pos: click_pos,
-                            chapter_filename: chapter_filename.clone(),
-                            sent_id: target_s.sent_id.clone(),
-                            current_text: init_text,
+                        if let Some(target_s) =
+                            sentences.get(target_idx).or_else(|| sentences.first())
+                        {
+                            let init_text = match target_s.status {
+                                SentenceStatus::Completed if !target_s.trans.is_empty() => {
+                                    target_s.trans.clone()
+                                }
+                                _ => target_s.orig_display.clone(),
+                            };
+                            let copy_text = sentences
+                                .iter()
+                                .map(|s| {
+                                    if s.status == SentenceStatus::Completed && !s.trans.is_empty()
+                                    {
+                                        s.trans.as_str()
+                                    } else {
+                                        s.orig_display.as_str()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            state.image_menu = None;
+                            state.context_menu = Some(ReaderContextMenu {
+                                pos: click_pos,
+                                opened_time: now_time,
+                                chapter_filename: chapter_filename.clone(),
+                                para_tag_id: para_tag_id.clone(),
+                                para_id: *para_id,
+                                para_key,
+                                sent_id: target_s.sent_id.clone(),
+                                orig_text: target_s.orig_display.clone(),
+                                current_text: init_text,
+                                copy_text,
+                                work_id: work_id.map(|s| s.to_string()),
+                            });
+                        }
+                    }
+                };
+
+                if split_here {
+                    let orig_w = (col_w - 20.0) * 0.48;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 20.0;
+                        let (rect, lbl_resp) = ui.allocate_exact_size(
+                            Vec2::new(main_w, galley.size().y),
+                            Sense::click(),
+                        );
+                        ui.painter().galley(rect.min, galley.clone(), pal.text);
+                        handle_right_click(rect, &lbl_resp);
+
+                        let mut orig_job = LayoutJob::default();
+                        orig_job.wrap.max_width = orig_w;
+                        orig_job.append(
+                            orig_display,
+                            0.0,
+                            TextFormat {
+                                font_id: font_jp(state.font_size * 0.84),
+                                color: pal.muted,
+                                line_height: Some(
+                                    state.font_size * (state.line_height * 0.86).max(1.24),
+                                ),
+                                ..Default::default()
+                            },
+                        );
+                        ui.allocate_ui(Vec2::new(orig_w, 0.0), |ui| {
+                            ui.add(egui::Label::new(orig_job).wrap());
                         });
+                    });
+                } else {
+                    let alloc_w = col_w.max(galley.size().x);
+                    let (rect, lbl_resp) =
+                        ui.allocate_exact_size(Vec2::new(alloc_w, galley.size().y), Sense::click());
+                    ui.painter().galley(rect.min, galley.clone(), pal.text);
+                    handle_right_click(rect, &lbl_resp);
+
+                    if show_orig {
+                        ui.add_space(4.0);
+                        let mut orig_job = LayoutJob::default();
+                        orig_job.wrap.max_width = col_w;
+                        orig_job.append(
+                            orig_display,
+                            0.0,
+                            TextFormat {
+                                font_id: font_jp(state.font_size * 0.84),
+                                color: pal.muted,
+                                line_height: Some(
+                                    state.font_size * (state.line_height * 0.84).max(1.22),
+                                ),
+                                ..Default::default()
+                            },
+                        );
+                        ui.add(egui::Label::new(orig_job).wrap());
                     }
                 }
 
@@ -2323,30 +3190,7 @@ fn render_flat_item_column(
                 });
                 if is_retranslating_here {
                     ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("재번역 중...")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                }
-
-                if state.show_bilingual && !orig_display.trim().is_empty() {
-                    ui.add_space(4.0);
-                    let mut orig_job = LayoutJob::default();
-                    orig_job.wrap.max_width = col_w;
-                    orig_job.append(
-                        orig_display,
-                        0.0,
-                        TextFormat {
-                            font_id: font_jp(state.font_size * 0.84),
-                            color: TEXT_MUTED,
-                            line_height: Some(
-                                state.font_size * (state.line_height * 0.84).max(1.22),
-                            ),
-                            ..Default::default()
-                        },
-                    );
-                    ui.add(egui::Label::new(orig_job).wrap());
+                    ui.label(RichText::new("재번역 중...").size(11.0).color(pal.dim));
                 }
             }
             ui.add_space(state.paragraph_spacing);
@@ -2360,27 +3204,72 @@ fn measure_page_item_height(
     col_w: f32,
     max_img_h: f32,
     state: &ReaderState,
+    pal: ReaderPalette,
 ) -> f32 {
     match item {
         FlatItem::ChapterDivider { .. } => 0.0,
-        FlatItem::Image { dims, .. } => {
-            scaled_reader_image_size(*dims, col_w, Some(max_img_h)).y + state.paragraph_spacing
+        FlatItem::BlankSeparator { .. } => state.paragraph_spacing * 0.9,
+        FlatItem::Image {
+            dims,
+            ocr_translation,
+            ..
+        } => {
+            let cap_h = if ocr_translation.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                44.0
+            } else {
+                0.0
+            };
+            scaled_reader_image_size(*dims, col_w, Some(max_img_h)).y
+                + cap_h
+                + state.paragraph_spacing
         }
         FlatItem::Paragraph {
+            chapter_idx,
             chapter_filename,
+            item_idx,
+            is_heading,
             orig_display,
             sentences,
             ..
         } => {
             let is_editing = sentences.iter().any(|s| {
-                state.editing_sent_id.as_ref().map(|(ch, sid)| {
-                    ch == chapter_filename && sid == &s.sent_id
-                }) == Some(true)
+                state
+                    .editing_sent_id
+                    .as_ref()
+                    .is_some_and(|(ch, sid)| ch == chapter_filename && sid == &s.sent_id)
             });
-            let job = build_paragraph_job(sentences, state.font_size, state.line_height, col_w);
+            let eff_font = if *is_heading {
+                state.font_size * 1.18
+            } else {
+                state.font_size
+            };
+            let indent = if state.first_line_indent && !*is_heading {
+                state.font_size
+            } else {
+                0.0
+            };
+            let show_orig = (state.show_bilingual
+                || state.revealed_orig_paras.contains(&(*chapter_idx, *item_idx)))
+                && !orig_display.trim().is_empty();
+            let split_here =
+                show_orig && state.bilingual_layout == BilingualLayout::Split && col_w >= 540.0;
+            let main_w = if split_here {
+                (col_w - 20.0) * 0.52
+            } else {
+                col_w
+            };
+            let (job, _) = build_paragraph_job_with_opts(
+                sentences,
+                eff_font,
+                state.line_height,
+                main_w,
+                pal,
+                indent,
+                *is_heading,
+            );
             let main_h = ui.fonts(|f| f.layout_job(job).size().y);
             let mut total = main_h + state.paragraph_spacing;
-            if state.show_bilingual && !orig_display.trim().is_empty() {
+            if show_orig && !split_here {
                 let mut orig_job = LayoutJob::default();
                 orig_job.wrap.max_width = col_w;
                 orig_job.append(
@@ -2388,7 +3277,7 @@ fn measure_page_item_height(
                     0.0,
                     TextFormat {
                         font_id: font_jp(state.font_size * 0.84),
-                        color: TEXT_MUTED,
+                        color: pal.muted,
                         line_height: Some(state.font_size * (state.line_height * 0.84).max(1.22)),
                         ..Default::default()
                     },
@@ -2406,7 +3295,7 @@ fn measure_page_item_height(
 fn scaled_reader_image_size(dims: (u32, u32), col_w: f32, max_h_opt: Option<f32>) -> Vec2 {
     let w = dims.0.max(1) as f32;
     let h = dims.1.max(1) as f32;
-    let max_w = col_w.min(480.0);
+    let max_w = col_w.min(520.0);
     let mut scale = if w > max_w { max_w / w } else { 1.0 };
     if let Some(max_h) = max_h_opt {
         if h * scale > max_h && max_h > 0.0 {
@@ -2425,12 +3314,21 @@ fn estimate_flat_item_height(
     show_bilingual: bool,
 ) -> f32 {
     match item {
+        FlatItem::BlankSeparator { .. } => paragraph_spacing * 0.9,
         FlatItem::ChapterDivider { chapter_idx, .. } => {
-            let base = if *chapter_idx > 0 { 52.0 } else { 22.0 };
-            base + paragraph_spacing
+            (if *chapter_idx > 0 { 56.0 } else { 26.0 }) + paragraph_spacing
         }
-        FlatItem::Image { dims, .. } => {
-            scaled_reader_image_size(*dims, col_w, None).y + paragraph_spacing
+        FlatItem::Image {
+            dims,
+            ocr_translation,
+            ..
+        } => {
+            let cap_h = if ocr_translation.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                44.0
+            } else {
+                0.0
+            };
+            scaled_reader_image_size(*dims, col_w, None).y + cap_h + paragraph_spacing
         }
         FlatItem::Paragraph {
             orig_display,
@@ -2501,18 +3399,12 @@ pub(crate) fn compute_spread_pair(
         } else {
             let a = spread_idx * 2 - 1;
             let b = spread_idx * 2;
-            (
-                (a < total_pages).then_some(a),
-                (b < total_pages).then_some(b),
-            )
+            ((a < total_pages).then_some(a), (b < total_pages).then_some(b))
         }
     } else {
         let a = spread_idx * 2;
         let b = a + 1;
-        (
-            (a < total_pages).then_some(a),
-            (b < total_pages).then_some(b),
-        )
+        ((a < total_pages).then_some(a), (b < total_pages).then_some(b))
     };
     if rtl {
         (second, first)
@@ -2555,39 +3447,39 @@ fn find_chapter_at_scroll_y(
     Some(flat_items[chosen].chapter_idx())
 }
 
-fn build_paragraph_job(
+fn build_paragraph_job_with_opts(
     sentences: &[ReaderSentence],
     font_size: f32,
     line_height_mult: f32,
     max_width: f32,
-) -> LayoutJob {
-    build_paragraph_job_with_ranges(sentences, font_size, line_height_mult, max_width).0
-}
-
-fn build_paragraph_job_with_ranges(
-    sentences: &[ReaderSentence],
-    font_size: f32,
-    line_height_mult: f32,
-    max_width: f32,
+    pal: ReaderPalette,
+    indent_px: f32,
+    is_heading: bool,
 ) -> (LayoutJob, Vec<Range<usize>>) {
     let mut job = LayoutJob::default();
     job.wrap.max_width = max_width;
+    job.first_row_min_height = 0.0;
     let line_height = Some(font_size * line_height_mult);
+    let main_font = if is_heading {
+        font_medium(font_size)
+    } else {
+        font_reader(font_size)
+    };
     let completed_fmt = TextFormat {
-        font_id: FontId::proportional(font_size),
-        color: TEXT_PRIMARY,
+        font_id: main_font,
+        color: pal.text,
         line_height,
         ..Default::default()
     };
     let pending_fmt = TextFormat {
         font_id: font_jp(font_size * 0.94),
-        color: Color32::from_rgb(0x66, 0x66, 0x66),
+        color: pal.dim,
         line_height,
         ..Default::default()
     };
     let pending_tag_fmt = TextFormat {
         font_id: FontId::proportional(font_size * 0.72),
-        color: ACCENT,
+        color: pal.muted,
         line_height,
         ..Default::default()
     };
@@ -2600,6 +3492,10 @@ fn build_paragraph_job_with_ranges(
 
     let mut ranges = Vec::with_capacity(sentences.len());
     let mut char_pos = 0usize;
+    if indent_px > 0.0 {
+        job.append("　", 0.0, completed_fmt.clone());
+        char_pos += 1;
+    }
     for (idx, s) in sentences.iter().enumerate() {
         if idx > 0 {
             job.append(" ", 0.0, completed_fmt.clone());
@@ -2617,13 +3513,13 @@ fn build_paragraph_job_with_ranges(
                 job.append(txt, 0.0, completed_fmt.clone());
             }
             SentenceStatus::Pending => {
-                let tag = "  번역 중";
+                let tag = "  대기";
                 char_pos += s.orig_display.chars().count() + tag.chars().count();
                 job.append(&s.orig_display, 0.0, pending_fmt.clone());
                 job.append(tag, 0.0, pending_tag_fmt.clone());
             }
             SentenceStatus::Failed => {
-                let tag = "  [실패 · 클릭하여 입력]";
+                let tag = "  [실패]";
                 char_pos += s.orig_display.chars().count() + tag.chars().count();
                 job.append(&s.orig_display, 0.0, failed_fmt.clone());
                 job.append(tag, 0.0, pending_tag_fmt.clone());
@@ -2688,7 +3584,10 @@ mod tests {
             FlatItem::Paragraph {
                 chapter_idx: 0,
                 chapter_filename: "c0.xhtml".to_string(),
+                para_tag_id: String::new(),
+                para_id: 0,
                 item_idx: 0,
+                is_heading: false,
                 orig_display: "a".to_string(),
                 sentences: Vec::new(),
             },
@@ -2699,7 +3598,10 @@ mod tests {
             FlatItem::Paragraph {
                 chapter_idx: 1,
                 chapter_filename: "c1.xhtml".to_string(),
+                para_tag_id: String::new(),
+                para_id: 0,
                 item_idx: 0,
+                is_heading: false,
                 orig_display: "b".to_string(),
                 sentences: Vec::new(),
             },
@@ -2713,24 +3615,20 @@ mod tests {
 
     #[test]
     fn test_spread_pair_zero_one_and_rtl() {
-        // 1-2 pairing, 5 pages: (0,1), (2,3), (4, None)
         assert_eq!(total_spreads(5, false), 3);
         assert_eq!(compute_spread_pair(0, 5, false, false), (Some(0), Some(1)));
         assert_eq!(compute_spread_pair(1, 5, false, false), (Some(2), Some(3)));
         assert_eq!(compute_spread_pair(2, 5, false, false), (Some(4), None));
 
-        // 0-1 pairing (cover solo), 5 pages: (None, 0), (1, 2), (3, 4)
         assert_eq!(total_spreads(5, true), 3);
         assert_eq!(compute_spread_pair(0, 5, true, false), (None, Some(0)));
         assert_eq!(compute_spread_pair(1, 5, true, false), (Some(1), Some(2)));
         assert_eq!(compute_spread_pair(2, 5, true, false), (Some(3), Some(4)));
 
-        // RTL swaps left/right slots
         assert_eq!(compute_spread_pair(0, 5, false, true), (Some(1), Some(0)));
         assert_eq!(compute_spread_pair(0, 5, true, true), (Some(0), None));
         assert_eq!(compute_spread_pair(1, 5, true, true), (Some(2), Some(1)));
 
-        // Page <-> Spread index mapping
         assert_eq!(page_to_spread_idx(0, true), 0);
         assert_eq!(page_to_spread_idx(1, true), 1);
         assert_eq!(page_to_spread_idx(2, true), 1);
@@ -2744,23 +3642,24 @@ mod tests {
             ReaderSentence {
                 sent_id: "s0".to_string(),
                 orig_display: "一".to_string(),
-                trans: "첫번째".to_string(), // chars 0..3
+                trans: "첫번째".to_string(),
                 status: SentenceStatus::Completed,
             },
             ReaderSentence {
                 sent_id: "s1".to_string(),
                 orig_display: "二".to_string(),
-                trans: "두번째문장".to_string(), // space at 3, chars 4..9
+                trans: "두번째문장".to_string(),
                 status: SentenceStatus::Completed,
             },
             ReaderSentence {
                 sent_id: "s2".to_string(),
                 orig_display: "三".to_string(),
-                trans: "셋".to_string(), // space at 9, chars 10..11
+                trans: "셋".to_string(),
                 status: SentenceStatus::Completed,
             },
         ];
-        let (_job, ranges) = build_paragraph_job_with_ranges(&sentences, 16.0, 1.6, 500.0);
+        let pal = reader_palette(ReaderTheme::OledDark);
+        let (_job, ranges) = build_paragraph_job_with_opts(&sentences, 16.0, 1.6, 500.0, pal, 0.0, false);
         assert_eq!(ranges, vec![0..3, 4..9, 10..11]);
         assert_eq!(resolve_sentence_idx_at_char(&ranges, 0), 0);
         assert_eq!(resolve_sentence_idx_at_char(&ranges, 2), 0);

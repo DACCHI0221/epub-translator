@@ -3,10 +3,13 @@
 mod ai;
 mod config;
 mod epub;
+mod library;
 mod models;
 mod session;
+mod text_loader;
 mod ui;
 mod updater;
+mod web;
 
 use std::sync::Arc;
 use ui::app::EpubTranslatorApp;

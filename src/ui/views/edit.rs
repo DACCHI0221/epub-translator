@@ -172,7 +172,11 @@ pub fn render_edit_view(ui: &mut Ui, state: EditViewState<'_>) -> Vec<EditAction
         ui.add_space(16.0);
     } else {
         let mut remove_idx = None;
-        ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("ed_rules_scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .max_height(220.0)
+            .show(ui, |ui| {
             for (idx, (find_s, rep_s)) in state.replace_rules.iter().enumerate() {
                 if idx > 0 {
                     hairline_divider(ui);

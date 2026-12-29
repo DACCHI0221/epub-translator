@@ -204,9 +204,11 @@ fn build_chat_body(
     messages: &[PromptMessage],
     stream: bool,
     temperature: Option<f32>,
+    top_p: Option<f32>,
     max_tokens: usize,
     use_max_completion_tokens: bool,
     include_temperature: bool,
+    include_top_p: bool,
     disable_thinking: bool,
 ) -> Value {
     let msg_vals: Vec<Value> = messages
@@ -229,6 +231,11 @@ fn build_chat_body(
             }
         }
     }
+    if include_top_p {
+        if let Some(tp) = top_p {
+            obj.insert("top_p".to_string(), json!(tp.clamp(0.05, 1.0)));
+        }
+    }
     if disable_thinking {
         obj.insert(
             "chat_template_kwargs".to_string(),
@@ -247,6 +254,7 @@ pub async fn call_openai_compat_stream<F, L>(
     messages: &[PromptMessage],
     stream: bool,
     temperature: Option<f32>,
+    top_p: Option<f32>,
     max_tokens: usize,
     disable_thinking: bool,
     ttft_timeout: Option<Duration>,
@@ -265,6 +273,7 @@ where
     let url = format!("{}/chat/completions", normalize_base_url(base_url));
     let mut use_completion_tokens = false;
     let mut include_temp = true;
+    let mut include_top_p = top_p.is_some();
     let mut send_disable_thinking = disable_thinking;
     let mut resp_opt = None;
 
@@ -274,9 +283,11 @@ where
             messages,
             stream,
             temperature,
+            top_p,
             max_tokens,
             use_completion_tokens,
             include_temp,
+            include_top_p,
             send_disable_thinking,
         );
         let mut req = client
@@ -321,6 +332,10 @@ where
             }
             if low.contains("temperature") && include_temp {
                 include_temp = false;
+                adjusted = true;
+            }
+            if low.contains("top_p") && include_top_p {
+                include_top_p = false;
                 adjusted = true;
             }
             if (low.contains("chat_template_kwargs") || low.contains("enable_thinking"))
@@ -495,6 +510,7 @@ pub async fn generate_openai_compat_text(
         &msgs,
         false,
         Some(temperature),
+        None,
         max_tokens.max(64),
         disable_thinking,
         None,
@@ -513,6 +529,115 @@ pub async fn generate_openai_compat_text(
         Err(GeminiCallError::TtftTimeout) => Err("응답 시간 초과".to_string()),
         Err(GeminiCallError::Cancelled) => Err("취소됨".to_string()),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn call_openai_vision(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    system_instruction: &str,
+    user_prompt: &str,
+    jpeg_base64: &str,
+    disable_thinking: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, GeminiCallError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(GeminiCallError::Cancelled);
+    }
+
+    let url = format!("{}/chat/completions", normalize_base_url(base_url));
+    let data_url = format!("data:image/jpeg;base64,{jpeg_base64}");
+    let mut use_completion_tokens = false;
+    let mut include_temp = true;
+    let mut send_disable_thinking = disable_thinking;
+    let mut resp_opt = None;
+
+    for attempt in 0..4 {
+        let mut obj = serde_json::Map::new();
+        obj.insert("model".to_string(), json!(model));
+        obj.insert(
+            "messages".to_string(),
+            json!([
+                { "role": "system", "content": system_instruction },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": user_prompt },
+                        { "type": "image_url", "image_url": { "url": data_url } }
+                    ]
+                }
+            ]),
+        );
+        obj.insert("stream".to_string(), json!(false));
+        if use_completion_tokens {
+            obj.insert("max_completion_tokens".to_string(), json!(2048));
+        } else {
+            obj.insert("max_tokens".to_string(), json!(2048));
+        }
+        if include_temp {
+            obj.insert("temperature".to_string(), json!(0.2));
+        }
+        if send_disable_thinking {
+            obj.insert(
+                "chat_template_kwargs".to_string(),
+                json!({ "enable_thinking": false }),
+            );
+        }
+        let body = Value::Object(obj);
+
+        let mut req = client.post(&url).timeout(Duration::from_secs(120)).json(&body);
+        if let Some(key) = api_key {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                req = req.bearer_auth(trimmed);
+            }
+        }
+        let resp = tokio::select! {
+            _ = wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+            r = req.send() => r.map_err(|e| GeminiCallError::Transient(format!("비전 API 연결 오류: {e}")))?,
+        };
+        if resp.status().is_success() {
+            resp_opt = Some(resp);
+            break;
+        }
+        let status = resp.status();
+        let err_text = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 400 && attempt < 3 {
+            let low = err_text.to_ascii_lowercase();
+            let mut adjusted = false;
+            if low.contains("max_tokens") && !use_completion_tokens {
+                use_completion_tokens = true;
+                adjusted = true;
+            }
+            if low.contains("temperature") && include_temp {
+                include_temp = false;
+                adjusted = true;
+            }
+            if (low.contains("chat_template_kwargs") || low.contains("enable_thinking"))
+                && send_disable_thinking
+            {
+                send_disable_thinking = false;
+                adjusted = true;
+            }
+            if adjusted {
+                continue;
+            }
+        }
+        return Err(classify_http_error(status, &err_text));
+    }
+
+    let resp = resp_opt.ok_or_else(|| GeminiCallError::Transient("응답 없음".to_string()))?;
+    let val: Value = tokio::select! {
+        _ = wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+        r = resp.json() => r.map_err(|e| GeminiCallError::Transient(format!("비전 응답 JSON 파싱 실패: {e}")))?,
+    };
+    let (raw, _) = extract_delta_content(&val);
+    let mut filter = ThoughtTagFilter::default();
+    let mut text = filter.push(&raw);
+    text.push_str(&filter.flush());
+    Ok(text)
 }
 
 #[cfg(test)]

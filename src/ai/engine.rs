@@ -327,6 +327,34 @@ pub fn apply_quote_style(text: &str, convert_quotes: bool) -> String {
     }
 }
 
+pub fn format_glossary_note(
+    glossary: &[&crate::models::GlossaryEntry],
+    extra_note: &str,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for entry in glossary {
+        let src = entry.source_jp.trim();
+        let dst = entry.target_ko.trim();
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        let note = entry.note.trim();
+        if note.is_empty() {
+            lines.push(format!("{src} -> {dst} ({})", entry.category.label()));
+        } else {
+            lines.push(format!(
+                "{src} -> {dst} ({} · {note})",
+                entry.category.label()
+            ));
+        }
+    }
+    let extra = extra_note.trim();
+    if !extra.is_empty() {
+        lines.push(extra.to_string());
+    }
+    lines.join("\n")
+}
+
 pub fn build_translation_prompt(
     user_note: &str,
     style: &TranslationStyleConfig,

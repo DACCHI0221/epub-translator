@@ -9,8 +9,8 @@ use crate::ai::local_llm::{
 use crate::models::{
     default_model_profiles, default_openai_models, ApiProvider, AppConfig, BilingualMode,
     CliModelCatalog, CliSessionTokens, CliTool, CliToolStatusInfo, LocalModelFamily, LocalQuant,
-    LocalServerStatus, ModelProfile, NarrationTone, OpenAiModelPreset, ScannedGgufModel,
-    ScannedModelKind, StylePreset, TranslationProvider,
+    LocalServerStatus, ModelProfile, NarrationTone, OpenAiModelPreset, QualityPreset,
+    ScannedGgufModel, ScannedModelKind, StylePreset, TranslationProvider,
 };
 use crate::ui::theme::{
     action_button, action_button_icon, action_button_sized, font_jp, font_medium,
@@ -99,6 +99,8 @@ pub enum SettingsAction {
     InstallLlamaRuntime,
     PickLlamaServerBinary,
     OpenPromptPreview,
+    ExportLibraryBackup,
+    ImportLibraryBackup,
 }
 
 pub fn render_settings_view(ui: &mut Ui, mut state: SettingsViewState<'_>) -> Vec<SettingsAction> {
@@ -442,6 +444,46 @@ fn render_general_tab(
     ) {
         *changed = true;
     }
+    ui.add_space(8.0);
+    if toggle_switch(
+        ui,
+        "set_illus_toggle",
+        !locked,
+        &mut cfg.translate_illustrations,
+        "삽화 내 일본어 텍스트 자동 번역 (Gemini · ChatGPT · 비전 로컬)",
+    ) {
+        *changed = true;
+    }
+
+    ui.add_space(20.0);
+    hairline_divider(ui);
+    ui.add_space(20.0);
+
+    section_header(ui, "서재 데이터");
+    ui.horizontal(|ui| {
+        if action_button(
+            ui,
+            "set_export_backup",
+            true,
+            ButtonVariant::Secondary,
+            "백업 내보내기",
+        )
+        .clicked()
+        {
+            actions.push(SettingsAction::ExportLibraryBackup);
+        }
+        if action_button(
+            ui,
+            "set_import_backup",
+            true,
+            ButtonVariant::Secondary,
+            "백업 불러오기",
+        )
+        .clicked()
+        {
+            actions.push(SettingsAction::ImportLibraryBackup);
+        }
+    });
 }
 
 fn render_backend_tab(
@@ -1661,20 +1703,67 @@ fn render_local_generation_controls(
         });
     }
     ui.add_space(6.0);
+    inline_row(ui, "품질 프리셋", |ui| {
+        for (preset, lbl) in [
+            (QualityPreset::Recommended, "추천"),
+            (QualityPreset::Custom, "커스텀"),
+        ] {
+            let active = cfg.local.quality_preset == preset;
+            let resp = ui.add(
+                egui::Label::new(
+                    RichText::new(lbl)
+                        .font(if active {
+                            font_medium(12.0)
+                        } else {
+                            egui::FontId::proportional(12.0)
+                        })
+                        .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .sense(if locked { Sense::hover() } else { Sense::click() }),
+            );
+            if !locked && resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if active {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(resp.rect.left(), resp.rect.bottom()),
+                        Pos2::new(resp.rect.right(), resp.rect.bottom()),
+                    ],
+                    Stroke::new(1.5_f32, ACCENT),
+                );
+            }
+            if !locked && resp.clicked() {
+                cfg.local.quality_preset = preset;
+                if preset == QualityPreset::Recommended {
+                    cfg.local.max_chunk_tokens = 900;
+                    cfg.local.prev_context_lines = 6;
+                    cfg.local.next_context_lines = 4;
+                    cfg.local.temperature = 0.60;
+                    cfg.local.top_p = 0.90;
+                    cfg.local.max_output_tokens = 4096;
+                }
+                *changed = true;
+            }
+            ui.add_space(12.0);
+        }
+    });
+    ui.add_space(6.0);
     inline_row(ui, "본문 청크", |ui| {
         if ui
             .add_enabled(
                 !locked,
                 egui::DragValue::new(&mut cfg.local.max_chunk_tokens)
                     .range(512..=65535)
-                    .speed(256)
+                    .speed(128)
                     .suffix("t"),
             )
             .changed()
         {
+            cfg.local.quality_preset = QualityPreset::Custom;
             *changed = true;
         }
-        ui.add_space(18.0);
+        ui.add_space(14.0);
         ui.label(RichText::new("온도").size(12.5).color(TEXT_SECONDARY));
         ui.add_space(4.0);
         if ui
@@ -1687,6 +1776,39 @@ fn render_local_generation_controls(
             )
             .changed()
         {
+            cfg.local.quality_preset = QualityPreset::Custom;
+            *changed = true;
+        }
+        ui.add_space(14.0);
+        ui.label(RichText::new("Top-P").size(12.5).color(TEXT_SECONDARY));
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.local.top_p)
+                    .range(0.50..=1.00)
+                    .speed(0.02)
+                    .fixed_decimals(2),
+            )
+            .changed()
+        {
+            cfg.local.quality_preset = QualityPreset::Custom;
+            *changed = true;
+        }
+    });
+    ui.add_space(6.0);
+    inline_row(ui, "최대 출력", |ui| {
+        if ui
+            .add_enabled(
+                !locked,
+                egui::DragValue::new(&mut cfg.local.max_output_tokens)
+                    .range(1024..=16384)
+                    .speed(256)
+                    .suffix("t"),
+            )
+            .changed()
+        {
+            cfg.local.quality_preset = QualityPreset::Custom;
             *changed = true;
         }
     });
@@ -2295,6 +2417,7 @@ fn render_api_key_list(
         let mut remove_idx: Option<usize> = None;
         ScrollArea::vertical()
             .id_salt((id_salt, "scroll"))
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .max_height(120.0)
             .show(ui, |ui| {
                 for idx in 0..keys.len() {

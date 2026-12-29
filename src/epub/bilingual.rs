@@ -4,6 +4,7 @@ pub const BILINGUAL_CSS_FILENAME: &str = "et_bilingual.css";
 pub const BILINGUAL_CSS_OPF_ID: &str = "et-bilingual-css";
 pub const CLASS_TRANS: &str = "et-bilingual-trans";
 pub const CLASS_ORIG: &str = "et-bilingual-orig";
+pub const CLASS_IMG_CAPTION: &str = "et-img-caption";
 
 /// Generates a Kobo (RMSDK/KePub) and Kindle (KFX/KF8) safe stylesheet.
 /// Uses strictly supported block-level CSS without flexbox, grid, opacity, or rgba().
@@ -48,6 +49,25 @@ pub fn generate_bilingual_css(cfg: &BilingualConfig) -> String {
   text-indent: 0;
   {orig_margins}
   {orig_break}
+}}
+
+.{CLASS_IMG_CAPTION} {{
+  display: block;
+  writing-mode: horizontal-tb;
+  -epub-writing-mode: horizontal-tb;
+  -webkit-writing-mode: horizontal-tb;
+  margin-top: 0.40em;
+  margin-bottom: 0.85em;
+  padding: 0.35em 0.65em;
+  border-left: 2px solid {color};
+  font-size: 0.90em;
+  line-height: 1.50;
+  text-indent: 0;
+}}
+
+.{CLASS_IMG_CAPTION} p {{
+  margin: 0.15em 0;
+  text-indent: 0;
 }}
 "#
     )

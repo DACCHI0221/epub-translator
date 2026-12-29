@@ -12,31 +12,39 @@ use crate::ai::local_llm::{
 use crate::ai::noun_extractor::run_noun_extraction;
 use crate::ai::openai_compat::verify_openai_compatible;
 use crate::ai::translator::{
-    derive_edited_path, retranslate_single_sentence, run_translation_pipeline, save_doc_checkpoint,
-    ManualAction,
+    derive_edited_path, extract_novel_glossary, retranslate_epub_paragraph,
+    retranslate_novel_paragraph, retranslate_novel_sentence, retranslate_single_illustration,
+    retranslate_single_sentence, run_batch_episodes_pipeline, run_novel_translation_pipeline,
+    run_translation_pipeline, save_doc_checkpoint, ManualAction,
 };
 use crate::config::{load_config, resolve_portable_root, save_config};
 use crate::epub::{load_epub, save_epub};
+use crate::library;
 use crate::models::{
     default_cli_model_catalog, default_model_profiles, default_openai_models, ApiProvider,
     AppConfig, BilingualConfig, BilingualSaveMode, ChapterElement, CliModelCatalog,
     CliSessionTokens, CliTool, CliToolStatusInfo, EpubDocument, LocalServerStatus, LogEntry,
-    LogLevel, ModelProfile, OpenAiModelPreset, ReleaseInfo, ScannedGgufModel, TranslationProvider,
-    WorkerEvent, APP_VERSION,
+    LogLevel, ModelProfile, NovelDocument, OpenAiModelPreset, ReleaseInfo, ScannedGgufModel,
+    TranslationProvider, WebSiteKind, WorkProfile, WorkerEvent, APP_VERSION,
 };
 use crate::session::{delete_checkpoint, load_checkpoint, SessionCheckpoint};
+use crate::text_loader;
 use crate::ui::direct_edit::{show_direct_edit_viewport, DirectEditSource, DirectEditState};
 use crate::ui::theme::{
     action_button, ease_out_cubic, font_jp, font_medium, icon_button, install_fonts_and_theme,
-    lerp_color, nav_item, paint_svg_in_rect, singleline_input, status_dot_label, underline_tabs,
-    ButtonVariant, IconKind, ACCENT, ACCENT_SOFT, BG_BASE, BG_CARD, BG_CHROME, BG_INPUT, BG_RAISED,
-    BORDER_STRONG, CONTROL_HEIGHT, ERROR, HAIRLINE_SOLID, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
-    SUCCESS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    lerp_color, nav_item, paint_svg_in_rect, show_oled_modal, singleline_input, status_dot_label,
+    underline_tabs, ButtonVariant, IconKind, ACCENT, ACCENT_SOFT, BG_BASE, BG_CARD, BG_CHROME,
+    BG_INPUT, BG_RAISED, BORDER_STRONG, CONTROL_HEIGHT, ERROR, HAIRLINE_SOLID, RADIUS_CONTROL,
+    RADIUS_PILL, SUCCESS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 use crate::ui::views::changelog::{render_changelog_view, ChangelogAction, ChangelogViewState};
 use crate::ui::views::edit::{render_edit_view, EditAction, EditOutputChoice, EditViewState};
 use crate::ui::views::guide::render_guide_view;
-use crate::ui::views::reader::{render_reader_view, ReaderAction, ReaderState};
+use crate::ui::views::library::{
+    render_library_view, LibraryAction, LibraryUiState, WorkDetailTab,
+};
+use crate::ui::views::reader::{render_reader_view, ActiveReaderDoc, ReaderAction, ReaderState};
+use crate::web;
 use crate::ui::views::settings::{
     render_settings_view, LocalDownloadState, SettingsAction, SettingsTab, SettingsViewState,
 };
@@ -63,6 +71,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainView {
+    Library,
     Translate,
     Reader,
     Edit,
@@ -177,6 +186,34 @@ pub struct EpubTranslatorApp {
     notice_modal: Option<(String, String)>,
     prompt_preview_open: bool,
     prompt_preview_tab: u8,
+    prompt_preview_work_id: Option<String>,
+
+    // Unified Library / Web / TXT
+    works: Vec<WorkProfile>,
+    library_ui: LibraryUiState,
+    active_novel_doc: Option<Arc<RwLock<NovelDocument>>>,
+    novel_is_translating: bool,
+    novel_cancel: Option<Arc<AtomicBool>>,
+    batch_progress: Option<(String, usize, usize, String)>,
+    batch_cancel: Option<Arc<AtomicBool>>,
+    is_extracting_glossary: bool,
+    is_refreshing_toc: bool,
+    translating_image: Option<(String, usize)>,
+    add_work_modal_open: bool,
+    add_work_tab: u8,
+    add_work_url: String,
+    add_work_ko_title: String,
+    add_work_jp_title: String,
+    add_work_preview: Option<WorkProfile>,
+    add_work_busy: bool,
+    add_work_error: Option<String>,
+    quick_modal_open: bool,
+    quick_modal_tab: u8,
+    quick_text_title: String,
+    quick_text_body: String,
+    quick_ep_url: String,
+    quick_busy: bool,
+    quick_error: Option<String>,
 }
 
 impl EpubTranslatorApp {
@@ -222,13 +259,8 @@ impl EpubTranslatorApp {
         let edit_bilingual_cfg = config.bilingual.clone();
         let log_open_on_translate = config.show_log_panel;
         let mut reader_state = ReaderState::default();
-        reader_state.apply_saved_prefs(
-            config.reader_font_size,
-            config.reader_line_height,
-            config.reader_paragraph_spacing,
-            config.reader_spread_zero_one,
-            config.reader_spread_rtl,
-        );
+        reader_state.apply_saved_config(&config);
+        let works = library::load_works();
 
         let log_file_path = resolve_portable_root().join("logs").join(format!(
             "translation_log_{}.txt",
@@ -275,7 +307,7 @@ impl EpubTranslatorApp {
             current_tok_per_sec: None,
             retranslating_sent: None,
             manual_retrying: false,
-            active_tab: MainView::Translate,
+            active_tab: MainView::Library,
             tab_changed_at: None,
             log_open_on_translate,
             log_open_on_other: false,
@@ -327,6 +359,32 @@ impl EpubTranslatorApp {
             notice_modal: None,
             prompt_preview_open: false,
             prompt_preview_tab: 0,
+            prompt_preview_work_id: None,
+            works,
+            library_ui: LibraryUiState::default(),
+            active_novel_doc: None,
+            novel_is_translating: false,
+            novel_cancel: None,
+            batch_progress: None,
+            batch_cancel: None,
+            is_extracting_glossary: false,
+            is_refreshing_toc: false,
+            translating_image: None,
+            add_work_modal_open: false,
+            add_work_tab: 0,
+            add_work_url: String::new(),
+            add_work_ko_title: String::new(),
+            add_work_jp_title: String::new(),
+            add_work_preview: None,
+            add_work_busy: false,
+            add_work_error: None,
+            quick_modal_open: false,
+            quick_modal_tab: 0,
+            quick_text_title: String::new(),
+            quick_text_body: String::new(),
+            quick_ep_url: String::new(),
+            quick_busy: false,
+            quick_error: None,
         }
     }
 
@@ -833,6 +891,13 @@ impl EpubTranslatorApp {
         self.checkpoint = load_checkpoint(&path);
         self.selected_file = Some(path.clone());
         self.last_translated_pos = None;
+        let (done, total) = self
+            .checkpoint
+            .as_ref()
+            .map(|c| (c.completed.len(), c.total_sentences))
+            .unwrap_or((0, 0));
+        library::upsert_epub_work(&mut self.works, &path, done, total);
+        let _ = library::save_works(&self.works);
         if let Some(cp) = &self.checkpoint {
             self.progress = cp.progress_ratio();
             self.push_log(
@@ -852,6 +917,11 @@ impl EpubTranslatorApp {
     fn open_reader_file(&mut self, path: PathBuf) {
         match load_epub(&path, true) {
             Ok(doc) => {
+                let done = doc.completed_sentences();
+                let total = doc.total_sentences();
+                library::upsert_epub_work(&mut self.works, &path, done, total);
+                let _ = library::save_works(&self.works);
+                self.active_novel_doc = None;
                 self.reader_standalone_doc = Some(Arc::new(RwLock::new(doc)));
                 self.reader_state.reset_for_new_doc();
             }
@@ -1086,6 +1156,21 @@ impl EpubTranslatorApp {
             };
             if let Some(cp) = &self.checkpoint {
                 doc.apply_checkpoint(&cp.completed, &cp.failed_ids);
+                for ch in &mut doc.chapters {
+                    for el in &mut ch.elements {
+                        if let ChapterElement::Image {
+                            src_path,
+                            ocr_translation,
+                            ..
+                        } = el
+                        {
+                            let key = format!("{}::{}", ch.filename, src_path);
+                            if let Some(tr) = cp.image_translations.get(&key) {
+                                *ocr_translation = Some(tr.clone());
+                            }
+                        }
+                    }
+                }
                 self.push_log(
                     LogLevel::Info,
                     format!(
@@ -1094,6 +1179,7 @@ impl EpubTranslatorApp {
                     ),
                 );
             }
+            self.active_novel_doc = None;
             let arc = Arc::new(RwLock::new(doc));
             self.translate_doc = Some(arc.clone());
             self.last_translated_pos = None;
@@ -1250,37 +1336,46 @@ impl EpubTranslatorApp {
                     }
                     match result {
                         Ok(text) => {
-                            let active_doc = self
-                                .translate_doc
-                                .clone()
-                                .or_else(|| self.reader_standalone_doc.clone())
-                                .or_else(|| self.edit_doc.clone());
-                            if let Some(doc_lock) = &active_doc {
-                                doc_lock.write().unwrap().update_sentence(
-                                    &filename,
-                                    &sent_id,
-                                    text.clone(),
-                                    false,
-                                );
-                                if let Some(ch_idx) = doc_lock
-                                    .read()
-                                    .unwrap()
-                                    .chapters
-                                    .iter()
-                                    .position(|c| c.filename == filename)
-                                {
-                                    self.reader_state.invalidate_chapter_heights(ch_idx);
+                            let is_active_novel = self
+                                .active_novel_doc
+                                .as_ref()
+                                .is_some_and(|nl| nl.read().unwrap().id == filename);
+                            if is_active_novel {
+                                self.reader_state.invalidate_chapter_heights(0);
+                                self.push_log(LogLevel::Success, format!("[재번역] {text}"));
+                            } else {
+                                let active_doc = self
+                                    .translate_doc
+                                    .clone()
+                                    .or_else(|| self.reader_standalone_doc.clone())
+                                    .or_else(|| self.edit_doc.clone());
+                                if let Some(doc_lock) = &active_doc {
+                                    doc_lock.write().unwrap().update_sentence(
+                                        &filename,
+                                        &sent_id,
+                                        text.clone(),
+                                        false,
+                                    );
+                                    if let Some(ch_idx) = doc_lock
+                                        .read()
+                                        .unwrap()
+                                        .chapters
+                                        .iter()
+                                        .position(|c| c.filename == filename)
+                                    {
+                                        self.reader_state.invalidate_chapter_heights(ch_idx);
+                                    }
                                 }
-                            }
-                            if self.translate_doc.is_some() {
-                                if let (Some(doc_lock), Some(src)) =
-                                    (&self.translate_doc, &self.selected_file)
-                                {
-                                    save_doc_checkpoint(doc_lock, src);
+                                if self.translate_doc.is_some() {
+                                    if let (Some(doc_lock), Some(src)) =
+                                        (&self.translate_doc, &self.selected_file)
+                                    {
+                                        save_doc_checkpoint(doc_lock, src);
+                                    }
                                 }
+                                self.direct_edit.row_heights.retain(|(ch, _), _| ch != &filename);
+                                self.push_log(LogLevel::Success, format!("[재번역] {text}"));
                             }
-                            self.direct_edit.row_heights.retain(|(ch, _), _| ch != &filename);
-                            self.push_log(LogLevel::Success, format!("[재번역] {text}"));
                         }
                         Err(err) => {
                             self.push_log(LogLevel::Error, format!("[재번역 실패] {err}"));
@@ -1377,6 +1472,16 @@ impl EpubTranslatorApp {
                         self.refresh_after_cancel = false;
                         self.start_translation(ctx, true);
                         continue;
+                    }
+
+                    if let (Some(src), Some(doc_lock)) = (&self.selected_file, &self.translate_doc)
+                    {
+                        let (done, total) = {
+                            let d = doc_lock.read().unwrap();
+                            (d.completed_sentences(), d.total_sentences())
+                        };
+                        library::upsert_epub_work(&mut self.works, src, done, total);
+                        let _ = library::save_works(&self.works);
                     }
 
                     if let Some(err) = error {
@@ -1665,6 +1770,281 @@ impl EpubTranslatorApp {
                     self.is_checking_external = false;
                     self.external_server_status = Some(if ok { Ok(detail) } else { Err(detail) });
                 }
+                WorkerEvent::IllustrationTranslated {
+                    filename,
+                    el_idx,
+                    result,
+                } => {
+                    if self
+                        .translating_image
+                        .as_ref()
+                        .is_some_and(|(f, idx)| f == &filename && *idx == el_idx)
+                    {
+                        self.translating_image = None;
+                    }
+                    match result {
+                        Ok(cap_opt) => {
+                            if let Some(doc_lock) = self
+                                .translate_doc
+                                .as_ref()
+                                .or(self.reader_standalone_doc.as_ref())
+                                .or(self.edit_doc.as_ref())
+                            {
+                                let mut doc = doc_lock.write().unwrap();
+                                if let Some(ch) =
+                                    doc.chapters.iter_mut().find(|c| c.filename == filename)
+                                {
+                                    if let Some(ChapterElement::Image {
+                                        ocr_translation, ..
+                                    }) = ch.elements.get_mut(el_idx)
+                                    {
+                                        *ocr_translation = cap_opt.clone();
+                                    }
+                                }
+                            }
+                            self.reader_state.row_heights.clear();
+                            self.reader_state.content_version =
+                                self.reader_state.content_version.wrapping_add(1);
+                            if cap_opt.is_none() {
+                                self.push_log(
+                                    LogLevel::Info,
+                                    "[삽화] 번역할 일본어 텍스트가 감지되지 않았습니다.".to_string(),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.push_log(LogLevel::Warning, format!("[삽화] 실패: {e}"));
+                        }
+                    }
+                }
+                WorkerEvent::ParagraphRetranslateFinished { filename, result } => {
+                    self.reader_state.row_heights.clear();
+                    self.reader_state.content_version =
+                        self.reader_state.content_version.wrapping_add(1);
+                    match result {
+                        Ok(cnt) => self.push_log(
+                            LogLevel::Success,
+                            format!("[문단 재번역] {cnt}문장 업데이트 ({filename})"),
+                        ),
+                        Err(e) => self.push_log(
+                            LogLevel::Warning,
+                            format!("[문단 재번역 실패] {e}"),
+                        ),
+                    }
+                }
+                WorkerEvent::WebWorkPreviewed { result } => {
+                    self.add_work_busy = false;
+                    match result {
+                        Ok(work) => {
+                            self.add_work_error = None;
+                            if self.add_work_jp_title.trim().is_empty() {
+                                self.add_work_jp_title = work.jp_title.clone();
+                            }
+                            if self.add_work_ko_title.trim().is_empty() {
+                                self.add_work_ko_title = work.jp_title.clone();
+                            }
+                            self.add_work_preview = Some(work);
+                        }
+                        Err(e) => {
+                            self.add_work_error = Some(e);
+                        }
+                    }
+                }
+                WorkerEvent::WebWorkFetched {
+                    result,
+                    ko_title,
+                    jp_title,
+                } => {
+                    self.add_work_busy = false;
+                    match result {
+                        Ok(mut work) => {
+                            if !ko_title.trim().is_empty() {
+                                work.ko_title = ko_title.trim().to_string();
+                            }
+                            if !jp_title.trim().is_empty() {
+                                work.jp_title = jp_title.trim().to_string();
+                            }
+                            let work_id = if let Some(ref home) = work.home_url {
+                                if let Some(idx) = library::find_matching_work_idx(&self.works, home)
+                                {
+                                    library::merge_work_toc(&mut self.works[idx], work);
+                                    self.works[idx].id.clone()
+                                } else {
+                                    let id = work.id.clone();
+                                    self.works.insert(0, work);
+                                    id
+                                }
+                            } else {
+                                let id = work.id.clone();
+                                self.works.insert(0, work);
+                                id
+                            };
+                            let _ = library::save_works(&self.works);
+                            self.add_work_modal_open = false;
+                            self.add_work_preview = None;
+                            self.add_work_url.clear();
+                            self.add_work_ko_title.clear();
+                            self.add_work_jp_title.clear();
+                            self.add_work_error = None;
+                            self.library_ui.selected_work_id = Some(work_id);
+                            self.library_ui.detail_tab = WorkDetailTab::Episodes;
+                            self.switch_tab(MainView::Library);
+                        }
+                        Err(e) => {
+                            self.add_work_error = Some(e);
+                        }
+                    }
+                }
+                WorkerEvent::WebTocRefreshed { work_id, result } => {
+                    self.is_refreshing_toc = false;
+                    match result {
+                        Ok(incoming) => {
+                            let ep_count = if let Some(existing) =
+                                self.works.iter_mut().find(|w| w.id == work_id)
+                            {
+                                library::merge_work_toc(existing, incoming);
+                                Some(existing.episodes.len())
+                            } else {
+                                None
+                            };
+                            if let Some(cnt) = ep_count {
+                                let _ = library::save_works(&self.works);
+                                self.push_log(
+                                    LogLevel::Success,
+                                    format!("[목차 갱신] 총 {cnt}화"),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.notice_modal = Some(("목차 갱신 실패".to_string(), e));
+                        }
+                    }
+                }
+                WorkerEvent::NovelEpisodeOpened { result, quick_mode } => {
+                    self.quick_busy = false;
+                    match result {
+                        Ok((mut doc, discovered)) => {
+                            if quick_mode {
+                                self.quick_modal_open = false;
+                                self.quick_error = None;
+                            }
+                            if let Some(mut disc) = discovered {
+                                if let Some(ref home) = disc.home_url {
+                                    if let Some(idx) =
+                                        library::find_matching_work_idx(&self.works, home)
+                                    {
+                                        library::merge_work_toc(&mut self.works[idx], disc);
+                                        doc.work_id = Some(self.works[idx].id.clone());
+                                        library::upsert_episode_into_work(
+                                            &mut self.works[idx],
+                                            &doc,
+                                        );
+                                    } else if !quick_mode {
+                                        doc.work_id = Some(disc.id.clone());
+                                        library::upsert_episode_into_work(&mut disc, &doc);
+                                        self.works.insert(0, disc);
+                                    }
+                                }
+                            } else if let Some(wid) = doc.work_id.clone() {
+                                if let Some(w) = self.works.iter_mut().find(|w| w.id == wid) {
+                                    library::upsert_episode_into_work(w, &doc);
+                                }
+                            }
+                            let _ = library::save_cached_episode(&doc);
+                            let _ = library::save_works(&self.works);
+                            self.active_novel_doc = Some(Arc::new(RwLock::new(doc)));
+                            self.reader_state.reset_for_new_doc();
+                            self.switch_tab(MainView::Reader);
+                        }
+                        Err(e) => {
+                            if quick_mode {
+                                self.quick_error = Some(e);
+                            } else {
+                                self.notice_modal = Some(("회차 열기 실패".to_string(), e));
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::NovelSentenceUpdated { .. } => {
+                    self.reader_state.row_heights.clear();
+                    self.reader_state.content_version =
+                        self.reader_state.content_version.wrapping_add(1);
+                }
+                WorkerEvent::NovelTranslationFinished {
+                    cancelled, error, ..
+                } => {
+                    self.novel_is_translating = false;
+                    self.novel_cancel = None;
+                    self.current_tok_per_sec = None;
+                    if let Some(ref novel_lock) = self.active_novel_doc {
+                        let snap = novel_lock.read().unwrap().clone();
+                        let _ = library::save_cached_episode(&snap);
+                        if let Some(ref wid) = snap.work_id {
+                            if let Some(w) = self.works.iter_mut().find(|w| &w.id == wid) {
+                                library::upsert_episode_into_work(w, &snap);
+                                let _ = library::save_works(&self.works);
+                            }
+                        }
+                    }
+                    if let Some(e) = error {
+                        self.push_log(LogLevel::Warning, format!("[웹/TXT 번역] 오류: {e}"));
+                    } else if cancelled {
+                        self.push_log(LogLevel::Warning, "[웹/TXT 번역] 중단됨".to_string());
+                    } else {
+                        self.push_log(LogLevel::Success, "[웹/TXT 번역] 완료".to_string());
+                    }
+                }
+                WorkerEvent::NovelBatchProgress {
+                    work_id,
+                    index,
+                    total,
+                    title,
+                } => {
+                    self.batch_progress = Some((work_id, index, total, title));
+                }
+                WorkerEvent::NovelBatchFinished {
+                    work_id,
+                    completed,
+                    total,
+                    cancelled,
+                    error,
+                } => {
+                    self.batch_progress = None;
+                    self.batch_cancel = None;
+                    if let Some(w) = self.works.iter_mut().find(|w| w.id == work_id) {
+                        library::refresh_work_episode_stats(w);
+                        let _ = library::save_works(&self.works);
+                    }
+                    let summary = if cancelled {
+                        format!("일괄 번역 중단 ({completed}/{total} 완료)")
+                    } else {
+                        format!("일괄 번역 완료 ({completed}/{total})")
+                    };
+                    if let Some(e) = error {
+                        self.push_log(LogLevel::Warning, format!("[서재] {summary}: {e}"));
+                    } else {
+                        self.push_log(LogLevel::Success, format!("[서재] {summary}"));
+                    }
+                }
+                WorkerEvent::NovelGlossaryExtracted {
+                    work_id,
+                    entries,
+                    error,
+                } => {
+                    self.is_extracting_glossary = false;
+                    if !entries.is_empty() {
+                        if let Some(w) = self.works.iter_mut().find(|w| w.id == work_id) {
+                            let added = library::merge_glossary_entries(&mut w.glossary, entries);
+                            let _ = library::save_works(&self.works);
+                            self.push_log(
+                                LogLevel::Success,
+                                format!("[용어집] {added}개 항목 추가됨"),
+                            );
+                        }
+                    } else if let Some(e) = error {
+                        self.notice_modal = Some(("용어집 추출".to_string(), e));
+                    }
+                }
             }
         }
     }
@@ -1745,7 +2125,11 @@ impl EpubTranslatorApp {
     }
 
     fn request_app_close(&mut self, ctx: &egui::Context) {
-        if self.is_translating || self.is_extracting_nouns {
+        if self.is_translating
+            || self.is_extracting_nouns
+            || self.novel_is_translating
+            || self.batch_progress.is_some()
+        {
             self.close_confirm_open = true;
         } else {
             if let Some(c) = self.local_download_cancel.take() {
@@ -1758,6 +2142,599 @@ impl EpubTranslatorApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
+
+    fn stop_all_background_work(&mut self) {
+        if let Some(c) = &self.translate_cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.noun_extract_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(h) = self.noun_extract_handle.take() {
+            h.abort();
+        }
+        if let Some(c) = self.novel_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.batch_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.is_translating = false;
+        self.is_extracting_nouns = false;
+        self.novel_is_translating = false;
+        self.batch_progress = None;
+    }
+
+    fn start_preview_web_work(&mut self, ctx: &egui::Context) {
+        let url = self.add_work_url.trim().to_string();
+        if url.is_empty() {
+            self.add_work_error = Some("URL을 입력하세요.".to_string());
+            return;
+        }
+        self.add_work_busy = true;
+        self.add_work_error = None;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let result = match web::build_web_client() {
+                Ok(client) => web::fetch_work_profile(&client, &url).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(WorkerEvent::WebWorkPreviewed { result });
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_add_web_work(&mut self, ctx: &egui::Context) {
+        if let Some(preview) = self.add_work_preview.clone() {
+            let _ = self.tx.send(WorkerEvent::WebWorkFetched {
+                result: Ok(preview),
+                ko_title: self.add_work_ko_title.clone(),
+                jp_title: self.add_work_jp_title.clone(),
+            });
+            return;
+        }
+        let url = self.add_work_url.trim().to_string();
+        if url.is_empty() {
+            self.add_work_error = Some("URL을 입력하세요.".to_string());
+            return;
+        }
+        self.add_work_busy = true;
+        self.add_work_error = None;
+        let ko_title = self.add_work_ko_title.clone();
+        let jp_title = self.add_work_jp_title.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let result = match web::build_web_client() {
+                Ok(client) => web::fetch_work_profile(&client, &url).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(WorkerEvent::WebWorkFetched {
+                result,
+                ko_title,
+                jp_title,
+            });
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_open_web_episode(
+        &mut self,
+        ctx: &egui::Context,
+        url: String,
+        work_id: Option<String>,
+        episode_id: Option<String>,
+        quick_mode: bool,
+    ) {
+        if let (Some(ref wid), Some(ref eid)) = (&work_id, &episode_id) {
+            if let Some(cached) = library::load_cached_episode(wid, eid) {
+                if let Some(w) = self.works.iter_mut().find(|w| &w.id == wid) {
+                    library::upsert_episode_into_work(w, &cached);
+                    let _ = library::save_works(&self.works);
+                }
+                self.active_novel_doc = Some(Arc::new(RwLock::new(cached)));
+                self.reader_state.reset_for_new_doc();
+                self.switch_tab(MainView::Reader);
+                return;
+            }
+        }
+        if quick_mode {
+            self.quick_busy = true;
+            self.quick_error = None;
+        }
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let result = match web::build_web_client() {
+                Ok(client) => {
+                    web::fetch_episode(&client, &url, work_id.as_deref())
+                        .await
+                        .map(|mut fetched| {
+                            if let Some(wid) = work_id {
+                                fetched.doc.work_id = Some(wid);
+                            }
+                            if let Some(eid) = episode_id {
+                                fetched.doc.episode_id = Some(eid);
+                            }
+                            (fetched.doc, fetched.discovered_work)
+                        })
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(WorkerEvent::NovelEpisodeOpened { result, quick_mode });
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_refresh_toc(&mut self, ctx: &egui::Context, work_id: String) {
+        let Some(home) = self
+            .works
+            .iter()
+            .find(|w| w.id == work_id)
+            .and_then(|w| w.home_url.clone())
+        else {
+            return;
+        };
+        self.is_refreshing_toc = true;
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let result = match web::build_web_client() {
+                Ok(client) => web::fetch_work_profile(&client, &home).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(WorkerEvent::WebTocRefreshed { work_id, result });
+            repaint.request_repaint();
+        });
+    }
+
+    fn open_local_txt_file(&mut self, path: PathBuf, target_work_id: Option<String>) {
+        match text_loader::load_txt_file(&path, target_work_id.clone()) {
+            Ok(mut doc) => {
+                let wid = if let Some(existing_id) = target_work_id {
+                    existing_id
+                } else {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("TXT 작품")
+                        .to_string();
+                    let w = library::create_local_txt_work(stem.clone(), stem);
+                    let id = w.id.clone();
+                    self.works.insert(0, w);
+                    id
+                };
+                doc.work_id = Some(wid.clone());
+                let _ = library::save_cached_episode(&doc);
+                if let Some(w) = self.works.iter_mut().find(|w| w.id == wid) {
+                    library::upsert_episode_into_work(w, &doc);
+                }
+                let _ = library::save_works(&self.works);
+                self.active_novel_doc = Some(Arc::new(RwLock::new(doc)));
+                self.reader_state.reset_for_new_doc();
+                self.switch_tab(MainView::Reader);
+            }
+            Err(e) => {
+                self.notice_modal = Some(("TXT 열기 실패".to_string(), e));
+            }
+        }
+    }
+
+    fn continue_reading_work(&mut self, ctx: &egui::Context, work_id: &str) {
+        let Some(work) = self.works.iter().find(|w| w.id == work_id).cloned() else {
+            return;
+        };
+        if work.site_kind == WebSiteKind::Epub {
+            if let Some(p) = work.epub_path {
+                let translated_path = crate::ai::translator::derive_translated_path(&p);
+                if translated_path.is_file() {
+                    self.open_reader_file(translated_path);
+                } else if let Some(cp) = load_checkpoint(&p) {
+                    match load_epub(&p, false) {
+                        Ok(mut doc) => {
+                            doc.apply_checkpoint(&cp.completed, &cp.failed_ids);
+                            for ch in &mut doc.chapters {
+                                for el in &mut ch.elements {
+                                    if let ChapterElement::Image {
+                                        src_path,
+                                        ocr_translation,
+                                        ..
+                                    } = el
+                                    {
+                                        let key = format!("{}::{}", ch.filename, src_path);
+                                        if let Some(tr) = cp.image_translations.get(&key) {
+                                            *ocr_translation = Some(tr.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            let done = doc.completed_sentences();
+                            let total = doc.total_sentences();
+                            library::upsert_epub_work(&mut self.works, &p, done, total);
+                            let _ = library::save_works(&self.works);
+                            self.active_novel_doc = None;
+                            self.reader_standalone_doc = Some(Arc::new(RwLock::new(doc)));
+                            self.reader_state.reset_for_new_doc();
+                        }
+                        Err(e) => {
+                            self.notice_modal =
+                                Some(("열기 실패".to_string(), format!("EPUB 로드 실패: {e}")));
+                            return;
+                        }
+                    }
+                } else {
+                    self.open_reader_file(p);
+                }
+                self.switch_tab(MainView::Reader);
+            }
+            return;
+        }
+        let target_ep = work
+            .last_episode_id
+            .as_deref()
+            .and_then(|eid| work.episodes.iter().find(|e| e.episode_id == eid))
+            .or_else(|| work.episodes.first());
+        if let Some(ep) = target_ep {
+            self.start_open_web_episode(
+                ctx,
+                ep.url.clone(),
+                Some(work.id),
+                Some(ep.episode_id.clone()),
+                false,
+            );
+        }
+    }
+
+    fn start_novel_translation(&mut self, ctx: &egui::Context) {
+        let Some(doc_lock) = self.active_novel_doc.clone() else {
+            return;
+        };
+        if self.novel_is_translating {
+            return;
+        }
+        self.persist_config();
+        let work_opt = doc_lock
+            .read()
+            .unwrap()
+            .work_id
+            .clone()
+            .and_then(|wid| self.works.iter().find(|w| w.id == wid).cloned());
+        let glossary = work_opt.as_ref().map(|w| w.glossary.clone()).unwrap_or_default();
+        let style_override = work_opt.map(|w| w.style);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.novel_cancel = Some(cancel.clone());
+        self.novel_is_translating = true;
+        let cfg = self.config.clone();
+        let local_server = self.local_server.clone();
+        let hw = self.hardware_info.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            run_novel_translation_pipeline(
+                cfg,
+                doc_lock,
+                glossary,
+                style_override,
+                local_server,
+                hw,
+                cancel,
+                tx,
+                repaint,
+            )
+            .await;
+        });
+    }
+
+    fn start_batch_translation(&mut self, ctx: &egui::Context, work_id: String) {
+        let Some(work) = self.works.iter().find(|w| w.id == work_id).cloned() else {
+            return;
+        };
+        let ep_ids: Vec<String> = work
+            .episodes
+            .iter()
+            .filter(|e| e.total_count == 0 || e.translated_count < e.total_count)
+            .map(|e| e.episode_id.clone())
+            .collect();
+        if ep_ids.is_empty() {
+            self.notice_modal = Some(("일괄 번역".to_string(), "미번역 회차가 없습니다.".to_string()));
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.batch_cancel = Some(cancel.clone());
+        self.batch_progress = Some((work.id.clone(), 0, ep_ids.len(), String::new()));
+        let cfg = self.config.clone();
+        let local_server = self.local_server.clone();
+        let hw = self.hardware_info.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            run_batch_episodes_pipeline(
+                cfg,
+                work,
+                ep_ids,
+                local_server,
+                hw,
+                cancel,
+                tx,
+                repaint,
+            )
+            .await;
+        });
+    }
+
+    fn start_extract_novel_glossary(&mut self, ctx: &egui::Context, work_id: String) {
+        let Some(work) = self.works.iter().find(|w| w.id == work_id).cloned() else {
+            return;
+        };
+        self.is_extracting_glossary = true;
+        let cfg = self.config.clone();
+        let local_server = self.local_server.clone();
+        let hw = self.hardware_info.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let _ = extract_novel_glossary(cfg, work, local_server, hw, tx, repaint).await;
+        });
+    }
+
+    fn export_active_novel_txt(&mut self) {
+        let Some(doc_lock) = &self.active_novel_doc else {
+            return;
+        };
+        let doc = doc_lock.read().unwrap().clone();
+        let default_name = format!("{}.txt", library::sanitize_filename(&doc.title));
+        if let Some(dest) = rfd::FileDialog::new()
+            .add_filter("Text Files", &["txt"])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            let content = library::format_document_as_txt(&doc, self.reader_state.show_bilingual);
+            match fs::write(&dest, content) {
+                Ok(()) => self.push_log(LogLevel::Success, format!("[TXT 저장] {}", dest.display())),
+                Err(e) => self.notice_modal = Some(("저장 실패".to_string(), e.to_string())),
+            }
+        }
+    }
+
+    fn render_add_work_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.add_work_modal_open;
+        let mut pick_epub = false;
+        let mut pick_txt = false;
+        let mut do_preview = false;
+        let mut do_add = false;
+
+        show_oled_modal(ctx, "add_work_modal", "작품 추가", 480.0, &mut open, |ui| {
+            let tab_idx = self.add_work_tab as usize;
+            if let Some(nt) =
+                underline_tabs(ui, "add_work_tabs", !self.add_work_busy, tab_idx, &["웹소설 URL", "EPUB", "TXT"])
+            {
+                self.add_work_tab = nt as u8;
+                self.add_work_error = None;
+            }
+            ui.add_space(14.0);
+            match self.add_work_tab {
+                0 => {
+                    ui.label(
+                        RichText::new("카쿠요무 · 소설가가 되자 · 하멜른 · 일반 웹페이지 URL")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        singleline_input(
+                            ui,
+                            !self.add_work_busy,
+                            &mut self.add_work_url,
+                            "https://kakuyomu.jp/works/...",
+                            340.0,
+                        );
+                        if action_button(
+                            ui,
+                            "aw_preview",
+                            !self.add_work_busy,
+                            ButtonVariant::Secondary,
+                            if self.add_work_busy { "조회 중" } else { "미리보기" },
+                        )
+                        .clicked()
+                        {
+                            do_preview = true;
+                        }
+                    });
+                    if let Some(ref prev) = self.add_work_preview {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {}화",
+                                prev.site_kind.badge(),
+                                prev.author,
+                                prev.episodes.len()
+                            ))
+                            .size(12.0)
+                            .color(SUCCESS),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("한국어 제목").size(12.0).color(TEXT_SECONDARY));
+                        singleline_input(ui, !self.add_work_busy, &mut self.add_work_ko_title, "자동", 320.0);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("원문 제목　").size(12.0).color(TEXT_SECONDARY));
+                        singleline_input(ui, !self.add_work_busy, &mut self.add_work_jp_title, "자동", 320.0);
+                    });
+                    if let Some(ref err) = self.add_work_error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(err).size(12.0).color(ERROR));
+                    }
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_button(
+                            ui,
+                            "aw_submit",
+                            !self.add_work_busy && !self.add_work_url.trim().is_empty(),
+                            ButtonVariant::Primary,
+                            "서재에 추가",
+                        )
+                        .clicked()
+                        {
+                            do_add = true;
+                        }
+                    });
+                }
+                1 => {
+                    ui.label(
+                        RichText::new("EPUB 파일을 서재에 등록하고 번역·읽기로 바로 연결합니다.")
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(14.0);
+                    if action_button(ui, "aw_pick_epub", true, ButtonVariant::Primary, "EPUB 파일 선택")
+                        .clicked()
+                    {
+                        pick_epub = true;
+                    }
+                }
+                _ => {
+                    ui.label(
+                        RichText::new("UTF-8 · Shift-JIS · EUC-KR TXT 파일을 자동 감지로 불러옵니다.")
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(14.0);
+                    if action_button(ui, "aw_pick_txt", true, ButtonVariant::Primary, "TXT 파일 선택")
+                        .clicked()
+                    {
+                        pick_txt = true;
+                    }
+                }
+            }
+        });
+        self.add_work_modal_open = open;
+
+        if do_preview {
+            self.start_preview_web_work(ctx);
+        }
+        if do_add {
+            self.start_add_web_work(ctx);
+        }
+        if pick_epub {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("EPUB Files", &["epub"])
+                .pick_file()
+            {
+                self.add_work_modal_open = false;
+                self.select_translate_file(p);
+                self.switch_tab(MainView::Translate);
+            }
+        }
+        if pick_txt {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("Text Files", &["txt"])
+                .pick_file()
+            {
+                self.add_work_modal_open = false;
+                self.open_local_txt_file(p, None);
+            }
+        }
+    }
+
+    fn render_quick_translate_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.quick_modal_open;
+        let mut open_url = false;
+        let mut open_paste = false;
+
+        show_oled_modal(ctx, "quick_tr_modal", "빠른 번역", 520.0, &mut open, |ui| {
+            let tab_idx = self.quick_modal_tab as usize;
+            if let Some(nt) =
+                underline_tabs(ui, "quick_tr_tabs", !self.quick_busy, tab_idx, &["텍스트 붙여넣기", "에피소드 URL"])
+            {
+                self.quick_modal_tab = nt as u8;
+                self.quick_error = None;
+            }
+            ui.add_space(14.0);
+            if self.quick_modal_tab == 0 {
+                singleline_input(ui, true, &mut self.quick_text_title, "제목 (선택)", 460.0);
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.quick_text_body)
+                                .frame(false)
+                                .hint_text("번역할 일본어 본문을 붙여넣으세요.")
+                                .desired_rows(8)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(
+                        ui,
+                        "qt_open_paste",
+                        !self.quick_text_body.trim().is_empty(),
+                        ButtonVariant::Primary,
+                        "읽기·번역 열기",
+                    )
+                    .clicked()
+                    {
+                        open_paste = true;
+                    }
+                });
+            } else {
+                singleline_input(
+                    ui,
+                    !self.quick_busy,
+                    &mut self.quick_ep_url,
+                    "https://ncode.syosetu.com/...",
+                    460.0,
+                );
+                if let Some(ref err) = self.quick_error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(err).size(12.0).color(ERROR));
+                }
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(
+                        ui,
+                        "qt_open_url",
+                        !self.quick_busy && !self.quick_ep_url.trim().is_empty(),
+                        ButtonVariant::Primary,
+                        if self.quick_busy { "불러오는 중" } else { "열기" },
+                    )
+                    .clicked()
+                    {
+                        open_url = true;
+                    }
+                });
+            }
+        });
+        self.quick_modal_open = open;
+
+        if open_paste {
+            let title = if self.quick_text_title.trim().is_empty() {
+                "빠른 번역".to_string()
+            } else {
+                self.quick_text_title.trim().to_string()
+            };
+            let doc = text_loader::build_pasted_document(&title, &self.quick_text_body, None);
+            self.quick_modal_open = false;
+            self.quick_text_body.clear();
+            self.quick_text_title.clear();
+            self.active_novel_doc = Some(Arc::new(RwLock::new(doc)));
+            self.reader_state.reset_for_new_doc();
+            self.switch_tab(MainView::Reader);
+        }
+        if open_url {
+            let u = self.quick_ep_url.trim().to_string();
+            self.start_open_web_episode(ctx, u, None, None, true);
+        }
+    }
 }
 
 impl eframe::App for EpubTranslatorApp {
@@ -1766,6 +2743,12 @@ impl eframe::App for EpubTranslatorApp {
             c.store(true, Ordering::Relaxed);
         }
         if let Some(c) = self.local_load_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.novel_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.batch_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
         self.local_server.shutdown_now();
@@ -1802,12 +2785,12 @@ impl eframe::App for EpubTranslatorApp {
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         for df in dropped_files {
             if let Some(path) = df.path {
-                if path
+                let ext = path
                     .extension()
                     .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("epub"))
-                    .unwrap_or(false)
-                {
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if ext == "epub" {
                     if self.active_tab == MainView::Reader {
                         self.open_reader_file(path);
                     } else if self.active_tab == MainView::Edit
@@ -1819,12 +2802,17 @@ impl eframe::App for EpubTranslatorApp {
                         self.select_translate_file(path);
                         self.switch_tab(MainView::Translate);
                     }
+                } else if ext == "txt" {
+                    self.open_local_txt_file(path, None);
                 }
             }
         }
 
         if ctx.input(|i| i.viewport().close_requested())
-            && (self.is_translating || self.is_extracting_nouns)
+            && (self.is_translating
+                || self.is_extracting_nouns
+                || self.novel_is_translating
+                || self.batch_progress.is_some())
             && !self.close_confirm_open
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -2047,7 +3035,8 @@ impl eframe::App for EpubTranslatorApp {
                 ui.add_space(6.0);
 
                 let nav_items = [
-                    (MainView::Translate, IconKind::NavTranslate, "번역", false),
+                    (MainView::Library, IconKind::NavLibrary, "서재", false),
+                    (MainView::Translate, IconKind::NavTranslate, "EPUB", false),
                     (MainView::Reader, IconKind::NavReader, "읽기", false),
                     (MainView::Edit, IconKind::NavEdit, "수정", false),
                     (MainView::Settings, IconKind::NavSettings, "설정", false),
@@ -2288,7 +3277,7 @@ impl eframe::App for EpubTranslatorApp {
                                 .stick_to_bottom(true)
                                 .auto_shrink([false, false])
                                 .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                                 )
                                 .show_viewport(ui, |ui, viewport| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -2756,37 +3745,57 @@ impl eframe::App for EpubTranslatorApp {
                         }
                     }
                     MainView::Reader => {
-                        let active_doc = self
+                        let epub_doc = self
                             .translate_doc
                             .clone()
                             .or_else(|| self.reader_standalone_doc.clone())
                             .or_else(|| self.edit_doc.clone());
-                        let cp_src = if self.translate_doc.is_some() {
+                        let novel_doc = self.active_novel_doc.clone();
+                        let novel_work = novel_doc.as_ref().and_then(|nl| {
+                            let wid = nl.read().unwrap().work_id.clone()?;
+                            self.works.iter().find(|w| w.id == wid)
+                        });
+                        let active_reader = if let Some(ref nl) = novel_doc {
+                            Some(ActiveReaderDoc::Novel {
+                                doc: nl,
+                                work: novel_work,
+                            })
+                        } else {
+                            epub_doc.as_ref().map(ActiveReaderDoc::Epub)
+                        };
+                        let cp_src = if novel_doc.is_none() && self.translate_doc.is_some() {
                             self.selected_file.as_ref()
                         } else {
                             None
                         };
-                        let rd_last_pos = if self.translate_doc.is_some() {
+                        let rd_last_pos = if novel_doc.is_none() && self.translate_doc.is_some() {
                             self.last_translated_pos.as_ref()
                         } else {
                             None
                         };
-                        let rd_manual_pos_owned = if self.translate_doc.is_some() {
-                            self.pending_manual
-                                .as_ref()
-                                .map(|(sid, fname, _)| (fname.clone(), sid.clone()))
-                        } else {
-                            None
-                        };
+                        let rd_manual_pos_owned =
+                            if novel_doc.is_none() && self.translate_doc.is_some() {
+                                self.pending_manual
+                                    .as_ref()
+                                    .map(|(sid, fname, _)| (fname.clone(), sid.clone()))
+                            } else {
+                                None
+                            };
                         let (backend_ready, _) = self.is_active_backend_ready();
+                        let rd_busy = if novel_doc.is_some() {
+                            self.novel_is_translating
+                        } else {
+                            self.is_translating
+                        };
                         let actions = render_reader_view(
                             ui,
                             &mut self.reader_state,
-                            active_doc.as_ref(),
+                            active_reader,
                             cp_src,
-                            self.is_translating,
+                            rd_busy,
                             self.current_tok_per_sec,
                             self.retranslating_sent.as_ref(),
+                            self.translating_image.as_ref(),
                             backend_ready,
                             rd_last_pos,
                             rd_manual_pos_owned.as_ref(),
@@ -2801,29 +3810,341 @@ impl eframe::App for EpubTranslatorApp {
                                         self.open_reader_file(p);
                                     }
                                 }
+                                ReaderAction::BackToLibrary(wid_opt) => {
+                                    self.library_ui.selected_work_id = wid_opt;
+                                    self.switch_tab(MainView::Library);
+                                }
                                 ReaderAction::ToggleFullscreen => {
                                     let target = !self.reader_state.is_fullscreen;
                                     self.set_reader_fullscreen(ctx, target);
                                 }
                                 ReaderAction::PreferencesChanged => {
-                                    self.config.reader_font_size = self.reader_state.font_size;
-                                    self.config.reader_line_height = self.reader_state.line_height;
-                                    self.config.reader_paragraph_spacing =
-                                        self.reader_state.paragraph_spacing;
-                                    self.config.reader_spread_zero_one =
-                                        self.reader_state.spread_zero_one;
-                                    self.config.reader_spread_rtl = self.reader_state.spread_rtl;
+                                    self.reader_state.write_back_config(&mut self.config);
                                     self.persist_config();
                                 }
                                 ReaderAction::RetranslateSentence { filename, sent_id } => {
-                                    if let Some(doc_lock) = active_doc.clone() {
+                                    if let Some(nl) = novel_doc.clone() {
+                                        if self.retranslating_sent.is_some() {
+                                            continue;
+                                        }
+                                        self.retranslating_sent =
+                                            Some((filename.clone(), sent_id.clone()));
+                                        let work_opt = nl
+                                            .read()
+                                            .unwrap()
+                                            .work_id
+                                            .clone()
+                                            .and_then(|wid| {
+                                                self.works.iter().find(|w| w.id == wid).cloned()
+                                            });
+                                        let glossary = work_opt
+                                            .as_ref()
+                                            .map(|w| w.glossary.clone())
+                                            .unwrap_or_default();
+                                        let style_ov = work_opt.map(|w| w.style);
+                                        let cfg = self.config.clone();
+                                        let srv = self.local_server.clone();
+                                        let hw = self.hardware_info.clone();
+                                        let tx = self.tx.clone();
+                                        let rep = ctx.clone();
+                                        self.rt.spawn(async move {
+                                            let result = retranslate_novel_sentence(
+                                                cfg,
+                                                nl,
+                                                glossary,
+                                                style_ov,
+                                                srv,
+                                                hw,
+                                                sent_id.clone(),
+                                                0.0,
+                                                tx.clone(),
+                                                rep.clone(),
+                                            )
+                                            .await;
+                                            let _ = tx.send(
+                                                WorkerEvent::SingleRetranslateFinished {
+                                                    filename,
+                                                    sent_id,
+                                                    result,
+                                                },
+                                            );
+                                            rep.request_repaint();
+                                        });
+                                    } else if let Some(doc_lock) = epub_doc.clone() {
                                         self.start_single_retranslate(
-                                            ctx,
-                                            doc_lock,
-                                            filename,
-                                            sent_id,
+                                            ctx, doc_lock, filename, sent_id,
                                         );
                                     }
+                                }
+                                ReaderAction::RetranslateParagraph {
+                                    filename,
+                                    tag_id,
+                                    para_id,
+                                } => {
+                                    if let Some(nl) = novel_doc.clone() {
+                                        let work_opt = nl
+                                            .read()
+                                            .unwrap()
+                                            .work_id
+                                            .clone()
+                                            .and_then(|wid| {
+                                                self.works.iter().find(|w| w.id == wid).cloned()
+                                            });
+                                        let glossary = work_opt
+                                            .as_ref()
+                                            .map(|w| w.glossary.clone())
+                                            .unwrap_or_default();
+                                        let style_ov = work_opt.map(|w| w.style);
+                                        let cfg = self.config.clone();
+                                        let srv = self.local_server.clone();
+                                        let hw = self.hardware_info.clone();
+                                        let tx = self.tx.clone();
+                                        let rep = ctx.clone();
+                                        self.rt.spawn(async move {
+                                            retranslate_novel_paragraph(
+                                                cfg, nl, glossary, style_ov, srv, hw, para_id, tx,
+                                                rep,
+                                            )
+                                            .await;
+                                        });
+                                    } else if let Some(doc_lock) = epub_doc.clone() {
+                                        let src_p = self.selected_file.clone();
+                                        let cfg = self.config.clone();
+                                        let srv = self.local_server.clone();
+                                        let hw = self.hardware_info.clone();
+                                        let tx = self.tx.clone();
+                                        let rep = ctx.clone();
+                                        self.rt.spawn(async move {
+                                            retranslate_epub_paragraph(
+                                                cfg, doc_lock, src_p, srv, hw, filename, tag_id,
+                                                tx, rep,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                                ReaderAction::TranslateIllustration { filename, el_idx } => {
+                                    if let Some(doc_lock) = epub_doc.clone() {
+                                        let src_p = doc_lock.read().unwrap().source_path.clone();
+                                        self.translating_image =
+                                            Some((filename.clone(), el_idx));
+                                        let cfg = self.config.clone();
+                                        let srv = self.local_server.clone();
+                                        let hw = self.hardware_info.clone();
+                                        let tx = self.tx.clone();
+                                        let rep = ctx.clone();
+                                        self.rt.spawn(async move {
+                                            retranslate_single_illustration(
+                                                cfg, doc_lock, src_p, srv, hw, filename, el_idx,
+                                                tx, rep,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                                ReaderAction::SaveIllustrationCaption {
+                                    filename,
+                                    el_idx,
+                                    caption,
+                                } => {
+                                    if let Some(doc_lock) = epub_doc.clone() {
+                                        let src_p = {
+                                            let mut doc = doc_lock.write().unwrap();
+                                            if let Some(ch) = doc
+                                                .chapters
+                                                .iter_mut()
+                                                .find(|c| c.filename == filename)
+                                            {
+                                                if let Some(ChapterElement::Image {
+                                                    ocr_translation,
+                                                    ..
+                                                }) = ch.elements.get_mut(el_idx)
+                                                {
+                                                    *ocr_translation = caption;
+                                                }
+                                            }
+                                            doc.source_path.clone()
+                                        };
+                                        save_doc_checkpoint(&doc_lock, &src_p);
+                                        self.reader_state.row_heights.clear();
+                                    }
+                                }
+                                ReaderAction::StartNovelTranslation => {
+                                    self.start_novel_translation(ctx);
+                                }
+                                ReaderAction::StopNovelTranslation => {
+                                    if let Some(c) = &self.novel_cancel {
+                                        c.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                ReaderAction::OpenWebEpisodeUrl(url) => {
+                                    let wid = novel_doc
+                                        .as_ref()
+                                        .and_then(|nl| nl.read().unwrap().work_id.clone());
+                                    let eid = wid.as_deref().and_then(|w_id| {
+                                        self.works
+                                            .iter()
+                                            .find(|w| w.id == w_id)
+                                            .and_then(|w| {
+                                                w.episodes
+                                                    .iter()
+                                                    .find(|e| e.url == url)
+                                                    .map(|e| e.episode_id.clone())
+                                            })
+                                    });
+                                    self.start_open_web_episode(ctx, url, wid, eid, false);
+                                }
+                                ReaderAction::ExportNovelTxt => {
+                                    self.export_active_novel_txt();
+                                }
+                                ReaderAction::AddToGlossary { work_id, source_jp } => {
+                                    self.library_ui.selected_work_id = Some(work_id);
+                                    self.library_ui.detail_tab = WorkDetailTab::Glossary;
+                                    self.library_ui.new_gloss_jp = source_jp;
+                                    self.switch_tab(MainView::Library);
+                                }
+                            }
+                        }
+                    }
+                    MainView::Library => {
+                        let (backend_ready, _) = self.is_active_backend_ready();
+                        let actions = render_library_view(
+                            ui,
+                            &mut self.library_ui,
+                            &self.works,
+                            self.batch_progress.as_ref(),
+                            self.is_extracting_glossary,
+                            self.is_refreshing_toc,
+                            backend_ready,
+                        );
+                        for act in actions {
+                            match act {
+                                LibraryAction::OpenAddWorkModal => {
+                                    self.add_work_modal_open = true;
+                                    self.add_work_error = None;
+                                    self.add_work_preview = None;
+                                }
+                                LibraryAction::OpenQuickTranslateModal => {
+                                    self.quick_modal_open = true;
+                                    self.quick_error = None;
+                                }
+                                LibraryAction::OpenWork(wid) => {
+                                    self.library_ui.selected_work_id = Some(wid);
+                                    self.library_ui.detail_tab = WorkDetailTab::Episodes;
+                                }
+                                LibraryAction::BackToHome => {
+                                    self.library_ui.selected_work_id = None;
+                                }
+                                LibraryAction::ContinueReading(wid) => {
+                                    self.continue_reading_work(ctx, &wid);
+                                }
+                                LibraryAction::OpenEpisode {
+                                    work_id,
+                                    episode_id,
+                                } => {
+                                    if let Some(url) = self
+                                        .works
+                                        .iter()
+                                        .find(|w| w.id == work_id)
+                                        .and_then(|w| {
+                                            w.episodes
+                                                .iter()
+                                                .find(|e| e.episode_id == episode_id)
+                                                .map(|e| e.url.clone())
+                                        })
+                                    {
+                                        self.start_open_web_episode(
+                                            ctx,
+                                            url,
+                                            Some(work_id),
+                                            Some(episode_id),
+                                            false,
+                                        );
+                                    }
+                                }
+                                LibraryAction::ResetEpisode {
+                                    work_id,
+                                    episode_id,
+                                } => {
+                                    let _ = library::reset_cached_episode_translations(
+                                        &work_id,
+                                        &episode_id,
+                                    );
+                                    if let Some(w) =
+                                        self.works.iter_mut().find(|w| w.id == work_id)
+                                    {
+                                        library::refresh_work_episode_stats(w);
+                                        let _ = library::save_works(&self.works);
+                                    }
+                                }
+                                LibraryAction::StartBatchTranslate(wid) => {
+                                    self.start_batch_translation(ctx, wid);
+                                }
+                                LibraryAction::StopBatchTranslate => {
+                                    if let Some(c) = &self.batch_cancel {
+                                        c.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                LibraryAction::RefreshWorkToc(wid) => {
+                                    self.start_refresh_toc(ctx, wid);
+                                }
+                                LibraryAction::AddTxtEpisodeToWork(wid) => {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("Text Files", &["txt"])
+                                        .pick_file()
+                                    {
+                                        self.open_local_txt_file(p, Some(wid));
+                                    }
+                                }
+                                LibraryAction::ExtractGlossary(wid) => {
+                                    self.start_extract_novel_glossary(ctx, wid);
+                                }
+                                LibraryAction::SaveWork(updated) => {
+                                    if let Some(slot) =
+                                        self.works.iter_mut().find(|w| w.id == updated.id)
+                                    {
+                                        *slot = updated;
+                                        let _ = library::save_works(&self.works);
+                                    }
+                                }
+                                LibraryAction::DeleteWork(wid) => {
+                                    self.works.retain(|w| w.id != wid);
+                                    let _ = library::save_works(&self.works);
+                                    self.library_ui.selected_work_id = None;
+                                }
+                                LibraryAction::ExportWorkTxt { work_id, bilingual } => {
+                                    if let Some(w) = self.works.iter().find(|w| w.id == work_id) {
+                                        match library::format_work_as_txt(w, None, bilingual) {
+                                            Ok(txt) => {
+                                                let name = format!(
+                                                    "{}.txt",
+                                                    library::sanitize_filename(w.display_title())
+                                                );
+                                                if let Some(dest) = rfd::FileDialog::new()
+                                                    .add_filter("Text Files", &["txt"])
+                                                    .set_file_name(name)
+                                                    .save_file()
+                                                {
+                                                    let _ = fs::write(&dest, txt);
+                                                    self.push_log(
+                                                        LogLevel::Success,
+                                                        format!(
+                                                            "[TXT 내보내기] {}",
+                                                            dest.display()
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                self.notice_modal =
+                                                    Some(("내보내기 실패".to_string(), e));
+                                            }
+                                        }
+                                    }
+                                }
+                                LibraryAction::OpenPromptPreviewForWork(wid) => {
+                                    self.prompt_preview_work_id = Some(wid);
+                                    self.prompt_preview_open = true;
                                 }
                             }
                         }
@@ -2831,9 +4152,12 @@ impl eframe::App for EpubTranslatorApp {
                     _ => {
                         ScrollArea::vertical()
                             .id_salt(("main_content_scroll", self.active_tab as u8))
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
                             .auto_shrink([false, false])
                             .show(ui, |ui| match self.active_tab {
-                                MainView::Translate | MainView::Reader => {}
+                                MainView::Library | MainView::Translate | MainView::Reader => {}
                                 MainView::Edit => {
                                     let detected_bi = self
                                         .edit_doc
@@ -3023,7 +4347,60 @@ impl eframe::App for EpubTranslatorApp {
                                                 }
                                             }
                                             SettingsAction::OpenPromptPreview => {
+                                                self.prompt_preview_work_id = None;
                                                 self.prompt_preview_open = true;
+                                            }
+                                            SettingsAction::ExportLibraryBackup => {
+                                                if let Some(dest) = rfd::FileDialog::new()
+                                                    .add_filter("JSON Files", &["json"])
+                                                    .set_file_name("epub_translator_backup.json")
+                                                    .save_file()
+                                                {
+                                                    match library::export_library_backup(
+                                                        &self.works,
+                                                        &self.config,
+                                                        &dest,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            self.notice_modal = Some((
+                                                                "백업 완료".to_string(),
+                                                                dest.display().to_string(),
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            self.notice_modal = Some((
+                                                                "백업 실패".to_string(),
+                                                                e,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            SettingsAction::ImportLibraryBackup => {
+                                                if let Some(src) = rfd::FileDialog::new()
+                                                    .add_filter("JSON Files", &["json"])
+                                                    .pick_file()
+                                                {
+                                                    match library::import_library_backup(
+                                                        &mut self.works,
+                                                        &src,
+                                                    ) {
+                                                        Ok(cnt) => {
+                                                            self.notice_modal = Some((
+                                                                "복원 완료".to_string(),
+                                                                format!(
+                                                                    "{cnt}개 작품 데이터를 불러왔습니다."
+                                                                ),
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            self.notice_modal = Some((
+                                                                "복원 실패".to_string(),
+                                                                e,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -3114,43 +4491,30 @@ impl eframe::App for EpubTranslatorApp {
             }
         }
 
-        // 6. Notice Modal
+        // 6. Notice Modal (frameless OLED)
         if let Some((title, msg)) = self.notice_modal.clone() {
-            egui::Window::new(title)
-                .collapsible(false)
-                .resizable(false)
-                .auto_sized()
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .frame(
-                    Frame::new()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                        .corner_radius(CornerRadius::same(RADIUS_CARD))
-                        .inner_margin(Margin::same(18)),
-                )
-                .show(ctx, |ui| {
-                    ui.set_min_width(300.0);
-                    ui.set_max_width(420.0);
-                    ui.add(egui::Label::new(RichText::new(msg).color(TEXT_PRIMARY)).wrap());
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        ui.set_height(CONTROL_HEIGHT);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_button(ui, "modal_ok", true, ButtonVariant::Primary, "확인")
-                                .clicked()
-                            {
-                                self.notice_modal = None;
-                            }
-                        });
+            let mut open = true;
+            show_oled_modal(ctx, "notice_modal", &title, 380.0, &mut open, |ui| {
+                ui.add(egui::Label::new(RichText::new(msg).color(TEXT_PRIMARY)).wrap());
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.set_height(CONTROL_HEIGHT);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_button(ui, "modal_ok", true, ButtonVariant::Primary, "확인")
+                            .clicked()
+                        {
+                            self.notice_modal = None;
+                        }
                     });
                 });
+            });
+            if !open {
+                self.notice_modal = None;
+            }
         }
 
-        // 6b. Actual Prompt Preview Modal
+        // 6b. Actual Prompt Preview Modal (frameless OLED)
         if self.prompt_preview_open {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.prompt_preview_open = false;
-            }
             let sample_lines: Vec<String> = self
                 .translate_doc
                 .as_ref()
@@ -3181,14 +4545,20 @@ impl eframe::App for EpubTranslatorApp {
                         "『まだ足りない』と心の中でつぶやいた。".to_string(),
                     ]
                 });
-            let (msgs, _) = build_translation_prompt(
-                &self.config.user_note,
-                &self.config.style,
-                &[],
-                &sample_lines,
-                &[],
-                false,
-            );
+            let (style_ref, note_text) = if let Some(wid) = self.prompt_preview_work_id.as_deref() {
+                if let Some(w) = self.works.iter().find(|w| w.id == wid) {
+                    let all_g: Vec<_> = w.glossary.iter().take(20).collect();
+                    let g_note =
+                        crate::ai::engine::format_glossary_note(&all_g, &self.config.user_note);
+                    (&w.style, g_note)
+                } else {
+                    (&self.config.style, self.config.user_note.clone())
+                }
+            } else {
+                (&self.config.style, self.config.user_note.clone())
+            };
+            let (msgs, _) =
+                build_translation_prompt(&note_text, style_ref, &[], &sample_lines, &[], false);
             let sys_txt = msgs.first().map(|m| m.content.as_str()).unwrap_or("");
             let user_txt = msgs.get(1).map(|m| m.content.as_str()).unwrap_or("");
             let active_txt = if self.prompt_preview_tab == 1 {
@@ -3197,19 +4567,14 @@ impl eframe::App for EpubTranslatorApp {
                 sys_txt
             };
 
-            egui::Window::new("실제 번역 프롬프트")
-                .collapsible(false)
-                .resizable(false)
-                .fixed_size(Vec2::new(680.0, 480.0))
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .frame(
-                    Frame::new()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                        .corner_radius(CornerRadius::same(RADIUS_CARD))
-                        .inner_margin(Margin::same(16)),
-                )
-                .show(ctx, |ui| {
+            let mut open = self.prompt_preview_open;
+            show_oled_modal(
+                ctx,
+                "prompt_preview_modal",
+                "실제 번역 프롬프트",
+                680.0,
+                &mut open,
+                |ui| {
                     ui.horizontal(|ui| {
                         ui.set_height(CONTROL_HEIGHT);
                         if let Some(new_tab) = underline_tabs(
@@ -3222,17 +4587,6 @@ impl eframe::App for EpubTranslatorApp {
                             self.prompt_preview_tab = new_tab as u8;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_button(
-                                ui,
-                                "prompt_preview_close",
-                                true,
-                                ButtonVariant::Ghost,
-                                "닫기",
-                            )
-                            .clicked()
-                            {
-                                self.prompt_preview_open = false;
-                            }
                             if action_button(
                                 ui,
                                 "prompt_preview_copy",
@@ -3255,7 +4609,10 @@ impl eframe::App for EpubTranslatorApp {
                         .show(ui, |ui| {
                             ScrollArea::vertical()
                                 .id_salt("prompt_preview_scroll")
-                                .max_height(390.0)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .max_height(380.0)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.add(
@@ -3270,77 +4627,61 @@ impl eframe::App for EpubTranslatorApp {
                                     );
                                 });
                         });
-                });
+                },
+            );
+            self.prompt_preview_open = open;
         }
 
-        // 7. Close Confirmation Modal
+        // 6c. Add Work & Quick Translate Modals
+        if self.add_work_modal_open {
+            self.render_add_work_modal(ctx);
+        }
+        if self.quick_modal_open {
+            self.render_quick_translate_modal(ctx);
+        }
+
+        // 7. Close Confirmation Modal (frameless OLED)
         if self.close_confirm_open {
-            egui::Window::new("종료 확인")
-                .collapsible(false)
-                .resizable(false)
-                .auto_sized()
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .frame(
-                    Frame::new()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                        .corner_radius(CornerRadius::same(RADIUS_CARD))
-                        .inner_margin(Margin::same(18)),
-                )
-                .show(ctx, |ui| {
-                    ui.set_min_width(300.0);
-                    ui.set_max_width(380.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "현재 백그라운드에서 작업이 진행 중입니다.\n종료할까요?",
-                            )
+            let mut open = self.close_confirm_open;
+            let mut do_close = false;
+            show_oled_modal(ctx, "close_confirm_modal", "종료 확인", 360.0, &mut open, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("현재 백그라운드에서 작업이 진행 중입니다.\n종료할까요?")
                             .color(TEXT_PRIMARY),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        ui.set_height(CONTROL_HEIGHT);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_button(ui, "close_yes", true, ButtonVariant::Danger, "종료")
-                                .clicked()
-                            {
-                                if let Some(c) = &self.translate_cancel {
-                                    c.store(true, Ordering::Relaxed);
-                                }
-                                if let Some(c) = self.noun_extract_cancel.take() {
-                                    c.store(true, Ordering::Relaxed);
-                                }
-                                if let Some(h) = self.noun_extract_handle.take() {
-                                    h.abort();
-                                }
-                                self.is_translating = false;
-                                self.is_extracting_nouns = false;
-                                self.close_confirm_open = false;
-                                if let Some(c) = self.local_download_cancel.take() {
-                                    c.store(true, Ordering::Relaxed);
-                                }
-                                if let Some(c) = self.local_load_cancel.take() {
-                                    c.store(true, Ordering::Relaxed);
-                                }
-                                self.local_server.shutdown_now();
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
-                            if action_button(
-                                ui,
-                                "close_no",
-                                true,
-                                ButtonVariant::Secondary,
-                                "취소",
-                            )
+                    )
+                    .wrap(),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.set_height(CONTROL_HEIGHT);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_button(ui, "close_yes", true, ButtonVariant::Danger, "종료")
                             .clicked()
-                            {
-                                self.close_confirm_open = false;
-                            }
-                        });
+                        {
+                            do_close = true;
+                        }
+                        if action_button(ui, "close_no", true, ButtonVariant::Secondary, "취소")
+                            .clicked()
+                        {
+                            self.close_confirm_open = false;
+                        }
                     });
                 });
+            });
+            self.close_confirm_open = open;
+            if do_close {
+                self.stop_all_background_work();
+                self.close_confirm_open = false;
+                if let Some(c) = self.local_download_cancel.take() {
+                    c.store(true, Ordering::Relaxed);
+                }
+                if let Some(c) = self.local_load_cancel.take() {
+                    c.store(true, Ordering::Relaxed);
+                }
+                self.local_server.shutdown_now();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         }
     }
 }
@@ -3351,6 +4692,12 @@ impl Drop for EpubTranslatorApp {
             c.store(true, Ordering::Relaxed);
         }
         if let Some(c) = self.local_load_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.novel_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.batch_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
         self.local_server.shutdown_now();

@@ -233,7 +233,7 @@ pub fn show_direct_edit_viewport(
                 let q = state.search_query.trim().to_ascii_lowercase();
                 for (el_idx, el) in ch.elements.iter().enumerate() {
                     match el {
-                        ChapterElement::Image { src_path, bytes } => {
+                        ChapterElement::Image { src_path, bytes, .. } => {
                             if !state.only_failures && q.is_empty() {
                                 let cache_key = format!("{}:{}:{}", ch.filename, el_idx, src_path);
                                 let dims = *state
@@ -544,6 +544,7 @@ pub fn show_direct_edit_viewport(
                     .show_inside(ui, |ui| {
                         ScrollArea::vertical()
                             .id_salt("de_chapter_scroll")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 for (idx, (fname, fail_cnt)) in chapters_meta.iter().enumerate() {
@@ -719,6 +720,7 @@ pub fn show_direct_edit_viewport(
                 let avail_scroll_h = ui.available_height().max(120.0);
                 let mut scroll_area = ScrollArea::vertical()
                     .id_salt(("de_content_scroll", state.selected_chapter_idx))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .auto_shrink([false, false]);
                 if let Some(target_idx) = state.scroll_to_row_idx.take() {
                     if target_idx < rows.len() {

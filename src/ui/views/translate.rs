@@ -518,6 +518,7 @@ pub fn render_translate_view(
                     ui.set_width(ui.available_width());
                     ScrollArea::vertical()
                         .id_salt("tr_note_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .max_height(editor_h)
                         .min_scrolled_height(editor_h)
                         .auto_shrink([false, false])

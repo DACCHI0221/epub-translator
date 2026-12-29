@@ -448,4 +448,145 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn test_illustration_caption_roundtrip_and_strict_xml() {
+        let tmp_dir = std::env::temp_dir().join("epub_translator_img_caption_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let epub_in = tmp_dir.join("illus.epub");
+
+        {
+            use std::io::Write;
+            use zip::write::SimpleFileOptions;
+            use zip::ZipWriter;
+            let f = std::fs::File::create(&epub_in).unwrap();
+            let mut w = ZipWriter::new(f);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            w.start_file("mimetype", stored).unwrap();
+            w.write_all(b"application/epub+zip").unwrap();
+            w.start_file("META-INF/container.xml", deflated).unwrap();
+            w.write_all(
+                br#"<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+            )
+            .unwrap();
+            w.start_file("content.opf", deflated).unwrap();
+            w.write_all(
+                br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uuid_id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:language>ja</dc:language></metadata>
+  <manifest>
+    <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="img1" href="img1.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#,
+            )
+            .unwrap();
+            w.start_file("img1.png", deflated).unwrap();
+            w.write_all(&[137, 80, 78, 71, 13, 10, 26, 10]).unwrap();
+            w.start_file("c1.xhtml", deflated).unwrap();
+            w.write_all(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:xlink="http://www.w3.org/1999/xlink">
+<head><title>Illus</title></head>
+<body>
+  <p><img src="img1.png" alt="ill"/></p>
+  <div class="svg_wrap"><svg viewBox="0 0 100 100"><image xlink:href="img1.png" width="100" height="100"/></svg></div>
+  <p>本文です。</p>
+</body>
+</html>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+
+        let mut doc = load_epub(&epub_in, false).expect("load illus epub");
+        let mut img_idx = 0usize;
+        for el in &mut doc.chapters[0].elements {
+            match el {
+                ChapterElement::Image { ocr_translation, .. } => {
+                    *ocr_translation = Some(if img_idx == 0 {
+                        "첫번째 삽화 번역\n둘째 줄".to_string()
+                    } else {
+                        "SVG 삽화 번역".to_string()
+                    });
+                    img_idx += 1;
+                }
+                ChapterElement::Text(p) => {
+                    for s in &mut p.sentences {
+                        s.trans = "본문입니다.".to_string();
+                        s.status = SentenceStatus::Completed;
+                    }
+                }
+            }
+        }
+        assert_eq!(img_idx, 2);
+
+        let out1 = tmp_dir.join("illus_out1.epub");
+        save_epub(
+            &doc,
+            &out1,
+            &BilingualSaveMode::ApplyConfig(BilingualConfig::default()),
+            &[],
+        )
+        .expect("save illus 1");
+
+        let f = std::fs::File::open(&out1).unwrap();
+        let mut archive = ZipArchive::new(f).unwrap();
+        let mut xhtml = String::new();
+        archive.by_name("c1.xhtml").unwrap().read_to_string(&mut xhtml).unwrap();
+        let parsed_xml = roxmltree::Document::parse(&xhtml).expect("strict XML valid");
+        for node in parsed_xml.descendants() {
+            if node.attribute("class").is_some_and(|c| c == crate::epub::bilingual::CLASS_IMG_CAPTION)
+            {
+                let parent = node.parent().unwrap();
+                assert_ne!(parent.tag_name().name(), "svg", "caption must not be inside <svg>");
+                assert_ne!(parent.tag_name().name(), "p", "caption must not be inside <p>");
+            }
+        }
+        assert_eq!(xhtml.matches(crate::epub::bilingual::CLASS_IMG_CAPTION).count(), 2);
+
+        // Reload and verify ocr_translation is preserved and not treated as text block
+        let reloaded = load_epub(&out1, true).expect("reload illus");
+        let caps: Vec<Option<String>> = reloaded.chapters[0]
+            .elements
+            .iter()
+            .filter_map(|el| match el {
+                ChapterElement::Image { ocr_translation, .. } => Some(ocr_translation.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            caps,
+            vec![
+                Some("첫번째 삽화 번역\n둘째 줄".to_string()),
+                Some("SVG 삽화 번역".to_string()),
+            ]
+        );
+        let text_count = reloaded.chapters[0]
+            .elements
+            .iter()
+            .filter(|el| matches!(el, ChapterElement::Text(_)))
+            .count();
+        assert_eq!(text_count, 1, "captions must not be collected as text blocks");
+
+        // Save again and confirm idempotency (still exactly 2 captions)
+        let out2 = tmp_dir.join("illus_out2.epub");
+        save_epub(&reloaded, &out2, &BilingualSaveMode::StripOriginal, &[])
+            .expect("save illus 2");
+        let f2 = std::fs::File::open(&out2).unwrap();
+        let mut archive2 = ZipArchive::new(f2).unwrap();
+        let mut xhtml2 = String::new();
+        archive2.by_name("c1.xhtml").unwrap().read_to_string(&mut xhtml2).unwrap();
+        roxmltree::Document::parse(&xhtml2).expect("strict XML valid on re-save");
+        assert_eq!(xhtml2.matches(crate::epub::bilingual::CLASS_IMG_CAPTION).count(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
