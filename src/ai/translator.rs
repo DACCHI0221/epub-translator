@@ -86,6 +86,7 @@ impl TokenSpeedMeter {
 pub async fn retranslate_single_sentence(
     cfg: AppConfig,
     doc_lock: Arc<RwLock<EpubDocument>>,
+    work_glossary: Vec<GlossaryEntry>,
     local_server: LocalServerManager,
     hw: HardwareInfo,
     filename: String,
@@ -149,8 +150,14 @@ pub async fn retranslate_single_sentence(
     };
 
     let compressed_orig = compress_repetition(&original);
+    let note_text = if !work_glossary.is_empty() {
+        let rel = library::select_relevant_glossary(&work_glossary, &compressed_orig, 24);
+        format_glossary_note(&rel, "")
+    } else {
+        cfg.user_note.clone()
+    };
     let (messages, ctx_cnt) = build_translation_prompt(
-        &cfg.user_note,
+        &note_text,
         &cfg.style,
         &prev_pairs,
         &[compressed_orig],
@@ -529,9 +536,11 @@ fn select_next_model_and_key(
 pub async fn run_translation_pipeline(
     cfg: AppConfig,
     doc_lock: Arc<RwLock<EpubDocument>>,
+    work_glossary: Vec<GlossaryEntry>,
     local_server: LocalServerManager,
     hw: HardwareInfo,
     cancel: Arc<AtomicBool>,
+    pause_for_priority: Arc<AtomicBool>,
     manual_rx: &mut UnboundedReceiver<ManualAction>,
     tx: UnboundedSender<WorkerEvent>,
     repaint: egui::Context,
@@ -542,9 +551,11 @@ pub async fn run_translation_pipeline(
         run_generic_backend_pipeline(
             cfg,
             doc_lock,
+            work_glossary,
             local_server,
             hw,
             cancel,
+            pause_for_priority,
             manual_rx,
             tx,
             repaint,
@@ -766,8 +777,24 @@ pub async fn run_translation_pipeline(
             Some(profile.thinking_level.as_str())
         };
         let use_prefill = should_use_prefill(&profile.id, thinking_opt);
+        let note_text = if !work_glossary.is_empty() {
+            let combined_ctx = format!(
+                "{}\n{}\n{}",
+                context_pairs
+                    .iter()
+                    .map(|(o, _)| o.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                batch_lines.join("\n"),
+                lookahead_lines.join("\n")
+            );
+            let rel = library::select_relevant_glossary(&work_glossary, &combined_ctx, 36);
+            format_glossary_note(&rel, "")
+        } else {
+            cfg.user_note.clone()
+        };
         let (messages, ctx_cnt) = build_translation_prompt(
-            &cfg.user_note,
+            &note_text,
             &cfg.style,
             &context_pairs,
             &batch_lines,
@@ -1119,7 +1146,23 @@ pub async fn run_translation_pipeline(
         }
     }
 
+    if pause_for_priority.load(Ordering::Relaxed) {
+        save_doc_checkpoint(&doc_lock, &source_path);
+        let _ = tx.send(WorkerEvent::TokenSpeed(None));
+        let _ = tx.send(WorkerEvent::TranslationPausedForPriority);
+        repaint.request_repaint();
+        return;
+    }
+
     // Any still-pending items (e.g. if all keys were exhausted) go to deferred_retry unless cancelled
+    if pause_for_priority.load(Ordering::Relaxed) {
+        save_doc_checkpoint(&doc_lock, &source_path);
+        let _ = tx.send(WorkerEvent::TokenSpeed(None));
+        let _ = tx.send(WorkerEvent::TranslationPausedForPriority);
+        repaint.request_repaint();
+        return;
+    }
+
     if !cancel.load(Ordering::Relaxed) {
         while let Some(idx) = skip.first_pending() {
             let it = &all_items[idx];
@@ -1239,6 +1282,7 @@ pub async fn run_translation_pipeline(
                         match retranslate_single_sentence(
                             cfg.clone(),
                             doc_lock.clone(),
+                            work_glossary.clone(),
                             local_server.clone(),
                             hw.clone(),
                             req.filename.clone(),
@@ -1369,9 +1413,11 @@ pub async fn run_translation_pipeline(
 async fn run_generic_backend_pipeline(
     cfg: AppConfig,
     doc_lock: Arc<RwLock<EpubDocument>>,
+    work_glossary: Vec<GlossaryEntry>,
     local_server: LocalServerManager,
     hw: HardwareInfo,
     cancel: Arc<AtomicBool>,
+    pause_for_priority: Arc<AtomicBool>,
     manual_rx: &mut UnboundedReceiver<ManualAction>,
     tx: UnboundedSender<WorkerEvent>,
     repaint: egui::Context,
@@ -1616,8 +1662,24 @@ async fn run_generic_backend_pipeline(
             collect_lookahead_lines(&preprocessed_originals, last_idx, next_ctx_limit);
 
         let batch_lines: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
+        let note_text = if !work_glossary.is_empty() {
+            let combined_ctx = format!(
+                "{}\n{}\n{}",
+                context_pairs
+                    .iter()
+                    .map(|(o, _)| o.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                batch_lines.join("\n"),
+                lookahead_lines.join("\n")
+            );
+            let rel = library::select_relevant_glossary(&work_glossary, &combined_ctx, 36);
+            format_glossary_note(&rel, "")
+        } else {
+            cfg.user_note.clone()
+        };
         let (messages, ctx_cnt) = build_translation_prompt(
-            &cfg.user_note,
+            &note_text,
             &cfg.style,
             &context_pairs,
             &batch_lines,
@@ -1964,6 +2026,14 @@ async fn run_generic_backend_pipeline(
         }
     }
 
+    if pause_for_priority.load(Ordering::Relaxed) {
+        save_doc_checkpoint(&doc_lock, &source_path);
+        let _ = tx.send(WorkerEvent::TokenSpeed(None));
+        let _ = tx.send(WorkerEvent::TranslationPausedForPriority);
+        repaint.request_repaint();
+        return;
+    }
+
     if !cancel.load(Ordering::Relaxed) {
         while let Some(idx) = skip.first_pending() {
             let it = &all_items[idx];
@@ -2176,6 +2246,7 @@ async fn run_generic_backend_pipeline(
                         match retranslate_single_sentence(
                             cfg.clone(),
                             doc_lock.clone(),
+                            work_glossary.clone(),
                             local_server.clone(),
                             hw.clone(),
                             req.filename.clone(),
@@ -3198,6 +3269,7 @@ fn active_chunk_and_context(cfg: &AppConfig) -> (usize, usize, usize) {
 pub async fn retranslate_epub_paragraph(
     cfg: AppConfig,
     doc_lock: Arc<RwLock<EpubDocument>>,
+    work_glossary: Vec<GlossaryEntry>,
     source_path: Option<PathBuf>,
     local_server: LocalServerManager,
     hw: HardwareInfo,
@@ -3280,8 +3352,14 @@ pub async fn retranslate_epub_paragraph(
         }
     };
     let batch_lines: Vec<String> = targets.iter().map(|(_, o)| compress_repetition(o)).collect();
+    let note_text = if !work_glossary.is_empty() {
+        let rel = library::select_relevant_glossary(&work_glossary, &batch_lines.join("\n"), 24);
+        format_glossary_note(&rel, "")
+    } else {
+        cfg.user_note.clone()
+    };
     let (messages, ctx_cnt) =
-        build_translation_prompt(&cfg.user_note, &cfg.style, &prev, &batch_lines, &next, false);
+        build_translation_prompt(&note_text, &cfg.style, &prev, &batch_lines, &next, false);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut parser = XmlLineStreamParser::new(ctx_cnt);
     let mut results: Vec<(Option<usize>, String)> = Vec::new();
@@ -4415,26 +4493,36 @@ pub async fn extract_novel_glossary(
     work: WorkProfile,
     local_server: LocalServerManager,
     hw: HardwareInfo,
+    cancel: Arc<AtomicBool>,
     tx: UnboundedSender<WorkerEvent>,
     repaint: egui::Context,
 ) {
     let mut sample = String::new();
-    for ep in work.episodes.iter().take(5) {
+    for ep in work.episodes.iter().take(8) {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(WorkerEvent::NovelGlossaryExtracted {
+                work_id: work.id,
+                entries: Vec::new(),
+                error: None,
+            });
+            repaint.request_repaint();
+            return;
+        }
         if let Some(doc) = library::load_cached_episode(&work.id, &ep.episode_id) {
             for p in &doc.paragraphs {
                 for s in &p.sentences {
                     sample.push_str(&s.orig_raw);
                     sample.push('\n');
-                    if sample.chars().count() >= 10_000 {
+                    if sample.chars().count() >= 18_000 {
                         break;
                     }
                 }
-                if sample.chars().count() >= 10_000 {
+                if sample.chars().count() >= 18_000 {
                     break;
                 }
             }
         }
-        if sample.chars().count() >= 10_000 {
+        if sample.chars().count() >= 18_000 {
             break;
         }
     }
@@ -4448,7 +4536,7 @@ pub async fn extract_novel_glossary(
                         for s in &p.sentences {
                             sample.push_str(&s.orig_raw);
                             sample.push('\n');
-                            if sample.chars().count() >= 10_000 {
+                            if sample.chars().count() >= 18_000 {
                                 break;
                             }
                         }
@@ -4467,22 +4555,6 @@ pub async fn extract_novel_glossary(
         return;
     }
 
-    let prompt = format!(
-        "Extract important proper nouns (characters, places, unique terms) from this Japanese web novel excerpt.\n\
-Output ONLY a JSON array with objects: {{\"source_jp\":\"...\",\"target_ko\":\"...\",\"category\":\"character|place|term|other\",\"note\":\"short Korean note\"}}.\n\
-No markdown or extra text.\n\n{}",
-        sample.chars().take(10_000).collect::<String>()
-    );
-    let messages = vec![
-        crate::ai::engine::PromptMessage {
-            role: "system".to_string(),
-            content: "You are a JP->KR glossary extractor. Return strict JSON array only.".to_string(),
-        },
-        crate::ai::engine::PromptMessage {
-            role: "user".to_string(),
-            content: prompt,
-        },
-    ];
     let client = match build_http_client() {
         Ok(c) => c,
         Err(e) => {
@@ -4495,7 +4567,99 @@ No markdown or extra text.\n\n{}",
             return;
         }
     };
-    let cancel = Arc::new(AtomicBool::new(false));
+
+    if cfg.translation_provider == TranslationProvider::Local {
+        let candidates = crate::ai::noun_extractor::mine_local_noun_candidates(&sample);
+        if candidates.is_empty() {
+            let _ = tx.send(WorkerEvent::NovelGlossaryExtracted {
+                work_id: work.id,
+                entries: Vec::new(),
+                error: Some("추출된 고유명사 후보가 없습니다.".to_string()),
+            });
+            repaint.request_repaint();
+            return;
+        }
+        let mut all_lines = Vec::new();
+        for batch in candidates.chunks(35) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let prompt = format!(
+                "Translate each Japanese proper noun into natural Korean.\nOutput ONLY lines in the exact format: original -> Korean\nNo bullets, explanations, or blank lines.\n\n{}",
+                batch.join("\n")
+            );
+            let messages = vec![
+                crate::ai::engine::PromptMessage {
+                    role: "system".to_string(),
+                    content: "You are a JP->KR proper noun translator. Output strictly 'JP -> KO' lines.".to_string(),
+                },
+                crate::ai::engine::PromptMessage {
+                    role: "user".to_string(),
+                    content: prompt,
+                },
+            ];
+            match call_active_backend_once(
+                &cfg,
+                &client,
+                &local_server,
+                &hw,
+                &messages,
+                false,
+                0.0,
+                2048,
+                &cancel,
+                &tx,
+                &repaint,
+                |_| true,
+            )
+            .await
+            {
+                Ok(raw) => {
+                    all_lines.extend(crate::ai::noun_extractor::parse_noun_translation_lines(&raw));
+                }
+                Err(GeminiCallError::Cancelled) => break,
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::NovelGlossaryExtracted {
+                        work_id: work.id,
+                        entries: library::parse_note_lines_to_glossary(&all_lines.join("\n")),
+                        error: Some(format!("{e:?}")),
+                    });
+                    repaint.request_repaint();
+                    return;
+                }
+            }
+        }
+        let entries = library::parse_note_lines_to_glossary(&all_lines.join("\n"));
+        let err = if entries.is_empty() && !cancel.load(Ordering::Relaxed) {
+            Some("추출된 용어가 없습니다.".to_string())
+        } else {
+            None
+        };
+        let _ = tx.send(WorkerEvent::NovelGlossaryExtracted {
+            work_id: work.id,
+            entries,
+            error: err,
+        });
+        repaint.request_repaint();
+        return;
+    }
+
+    let prompt = format!(
+        "Extract important proper nouns (characters, places, unique terms) from this Japanese web novel excerpt.\n\
+Output ONLY a JSON array with objects: {{\"source_jp\":\"...\",\"target_ko\":\"...\",\"category\":\"character|place|term|other\",\"note\":\"short Korean note\"}}.\n\
+No markdown or extra text.\n\n{}",
+        sample.chars().take(12_000).collect::<String>()
+    );
+    let messages = vec![
+        crate::ai::engine::PromptMessage {
+            role: "system".to_string(),
+            content: "You are a JP->KR glossary extractor. Return strict JSON array only.".to_string(),
+        },
+        crate::ai::engine::PromptMessage {
+            role: "user".to_string(),
+            content: prompt,
+        },
+    ];
     let res = call_active_backend_once(
         &cfg,
         &client,
@@ -4513,7 +4677,10 @@ No markdown or extra text.\n\n{}",
     .await;
     match res {
         Ok(raw) => {
-            let entries = parse_glossary_json_array(&raw);
+            let mut entries = parse_glossary_json_array(&raw);
+            if entries.is_empty() {
+                entries = library::parse_note_lines_to_glossary(&raw);
+            }
             let err = if entries.is_empty() {
                 Some("추출된 용어가 없습니다.".to_string())
             } else {
@@ -4523,6 +4690,13 @@ No markdown or extra text.\n\n{}",
                 work_id: work.id,
                 entries,
                 error: err,
+            });
+        }
+        Err(GeminiCallError::Cancelled) => {
+            let _ = tx.send(WorkerEvent::NovelGlossaryExtracted {
+                work_id: work.id,
+                entries: Vec::new(),
+                error: None,
             });
         }
         Err(e) => {

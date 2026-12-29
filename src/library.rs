@@ -612,6 +612,59 @@ pub fn format_work_as_txt(
     Ok(out)
 }
 
+pub fn parse_note_lines_to_glossary(text: &str) -> Vec<GlossaryEntry> {
+    use crate::models::GlossaryCategory;
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        // Strip leading bullets or numbering ("- ", "* ", "• ", "1. ")
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+        {
+            line = rest.trim();
+        } else if let Some(dot_pos) = line.find(". ") {
+            if dot_pos > 0
+                && dot_pos <= 4
+                && line[..dot_pos].chars().all(|c| c.is_ascii_digit())
+            {
+                line = line[dot_pos + 2..].trim();
+            }
+        }
+        let pair = line
+            .split_once("->")
+            .or_else(|| line.split_once('→'))
+            .or_else(|| line.split_once("=>"))
+            .or_else(|| line.split_once(':'));
+        let Some((left, right)) = pair else {
+            continue;
+        };
+        let src = left.trim();
+        let dst = right.trim();
+        if src.is_empty() || dst.is_empty() || src.chars().count() > 60 || dst.chars().count() > 80
+        {
+            continue;
+        }
+        let key = src.to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(GlossaryEntry {
+            source_jp: src.to_string(),
+            target_ko: dst.to_string(),
+            category: GlossaryCategory::Term,
+            note: String::new(),
+            always_include: false,
+        });
+    }
+    out
+}
+
 pub fn export_library_backup(
     works: &[WorkProfile],
     cfg: &AppConfig,
@@ -693,5 +746,26 @@ mod tests {
         assert_eq!(id1, id2);
         assert_eq!(works.len(), 1);
         assert_eq!(works[0].epub_done_sentences, 50);
+    }
+
+    #[test]
+    fn test_parse_note_lines_to_glossary() {
+        let raw = "\
+# comment
+// another comment
+- 桜羽エマ -> 사쿠라바 에마
+1. 氷上メルル → 히카미 메루루
+城ケ崎ノア => 죠가사키 노아
+ゴクチョー: 교도소장
+桜羽エマ -> 중복무시
+설명 줄입니다
+";
+        let entries = parse_note_lines_to_glossary(raw);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].source_jp, "桜羽エマ");
+        assert_eq!(entries[0].target_ko, "사쿠라바 에마");
+        assert_eq!(entries[1].source_jp, "氷上メルル");
+        assert_eq!(entries[2].target_ko, "죠가사키 노아");
+        assert_eq!(entries[3].source_jp, "ゴクチョー");
     }
 }

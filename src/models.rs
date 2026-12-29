@@ -1477,6 +1477,7 @@ pub enum WorkerEvent {
         cancelled: bool,
         error: Option<String>,
     },
+    TranslationPausedForPriority,
     EditLoaded {
         doc: EpubDocument,
     },

@@ -80,7 +80,10 @@ fn reader_palette(theme: ReaderTheme) -> ReaderPalette {
 }
 
 pub enum ActiveReaderDoc<'a> {
-    Epub(&'a Arc<RwLock<EpubDocument>>),
+    Epub {
+        doc: &'a Arc<RwLock<EpubDocument>>,
+        work_id: Option<String>,
+    },
     Novel {
         doc: &'a Arc<RwLock<NovelDocument>>,
         work: Option<&'a WorkProfile>,
@@ -572,7 +575,10 @@ pub fn render_reader_view(
         done_cnt,
         total_cnt,
     ) = match &active {
-        ActiveReaderDoc::Epub(doc_lock) => {
+        ActiveReaderDoc::Epub {
+            doc: doc_lock,
+            work_id,
+        } => {
             let doc = doc_lock.read().unwrap();
             let title = doc
                 .source_path
@@ -651,7 +657,17 @@ pub fn render_reader_view(
                     }
                 }
             }
-            (false, None, None, None, title, names, flat, done_cnt, total_cnt)
+            (
+                false,
+                work_id.clone(),
+                None,
+                None,
+                title,
+                names,
+                flat,
+                done_cnt,
+                total_cnt,
+            )
         }
         ActiveReaderDoc::Novel { doc: novel_lock, work } => {
             let doc = novel_lock.read().unwrap();
@@ -862,15 +878,18 @@ pub fn render_reader_view(
             .hover_pos()
             .is_some_and(|p| p.y <= ui.min_rect().top() + 56.0)
     });
-    let show_top_bar = !state.is_fullscreen
-        && (!state.auto_hide_bar
-            || !state.top_bar_hidden
-            || state.settings_popover_open
-            || state.mode == ReaderMode::PageFlip
-            || hover_top_zone);
+    let show_top_bar = !state.auto_hide_bar
+        || !state.top_bar_hidden
+        || state.settings_popover_open
+        || state.fs_settings_open
+        || (state.is_fullscreen && is_translating)
+        || state.mode == ReaderMode::PageFlip
+        || hover_top_zone;
 
     let mut pending_save: Option<(String, String, String)> = None;
     let mut pending_caption_save: Option<(String, usize, Option<String>)> = None;
+    let mut fs_provider_btn_rect: Option<Rect> = None;
+    let mut fs_hud_rect: Option<Rect> = None;
 
     Frame::new().fill(pal.bg).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
@@ -883,6 +902,7 @@ pub fn render_reader_view(
                     let bar_w = ui.available_width();
                     ui.set_width(bar_w);
                     let compact_bar = bar_w < 820.0;
+                    let fs_hud_inline = state.is_fullscreen && bar_w >= 860.0;
                     let progress_text = match (is_translating, compact_bar, tok_per_sec) {
                         (true, false, Some(tps)) => {
                             format!("번역 중 · {done_cnt}/{total_cnt} · {tps:.1} tok/s")
@@ -892,8 +912,9 @@ pub fn render_reader_view(
                         _ => format!("{done_cnt}/{total_cnt}"),
                     };
 
-                    ui.horizontal(|ui| {
+                    let bar_resp = ui.horizontal(|ui| {
                         ui.set_height(CONTROL_HEIGHT);
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
                         if action_button(ui, "rd_back_lib", true, ButtonVariant::Ghost, "← 서재")
                             .clicked()
@@ -930,7 +951,11 @@ pub fn render_reader_view(
                                 }
                                 _ => None,
                             };
-                            let combo_w = (bar_w * 0.24).clamp(110.0, 220.0);
+                            let combo_w = if fs_hud_inline {
+                                (bar_w * 0.15).clamp(100.0, 170.0)
+                            } else {
+                                (bar_w * 0.24).clamp(110.0, 220.0)
+                            };
                             if let Some(w) = work_for_combo {
                                 let mut chosen_eid: Option<String> = None;
                                 ui.scope(|ui| {
@@ -957,14 +982,20 @@ pub fn render_reader_view(
                                     });
                                 }
                             } else {
-                                ui.add_sized(
-                                    [combo_w.min(200.0), CONTROL_HEIGHT],
-                                    egui::Label::new(
-                                        RichText::new(&book_title)
-                                            .font(font_medium(13.0))
-                                            .color(pal.text),
-                                    )
-                                    .truncate(),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(combo_w.min(180.0), CONTROL_HEIGHT),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(combo_w.min(180.0));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&book_title)
+                                                    .font(font_medium(13.0))
+                                                    .color(pal.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
                                 );
                             }
                             if let Some(ref nu) = next_ep_url {
@@ -1009,7 +1040,11 @@ pub fn render_reader_view(
                                 .get(state.selected_chapter_idx)
                                 .map(|f| f.rsplit('/').next().unwrap_or(f.as_str()))
                                 .unwrap_or("챕터 없음");
-                            let combo_w = (bar_w * 0.24).clamp(100.0, 220.0);
+                            let combo_w = if fs_hud_inline {
+                                (bar_w * 0.15).clamp(96.0, 165.0)
+                            } else {
+                                (bar_w * 0.24).clamp(100.0, 220.0)
+                            };
                             let combo_text = if combo_w < 165.0 {
                                 cur_short.to_string()
                             } else {
@@ -1068,10 +1103,11 @@ pub fn render_reader_view(
                             }
                         }
 
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(progress_text).size(11.5).color(pal.muted));
+                        if !fs_hud_inline {
+                            ui.label(RichText::new(progress_text).size(11.5).color(pal.muted));
+                        }
 
-                        if !is_novel && !compact_bar {
+                        if !is_novel && !compact_bar && (!fs_hud_inline || bar_w >= 1120.0) {
                             if action_button(
                                 ui,
                                 "rd_goto_translating",
@@ -1099,7 +1135,8 @@ pub fn render_reader_view(
                             }
                         }
 
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             if icon_button(
                                 ui,
                                 "rd_fullscreen",
@@ -1109,7 +1146,7 @@ pub fn render_reader_view(
                                 } else {
                                     IconKind::Fullscreen
                                 },
-                                Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
+                                Vec2::splat(ICON_BTN_SIZE),
                                 if state.is_fullscreen {
                                     "전체화면 종료 (Esc / F11)"
                                 } else {
@@ -1121,7 +1158,6 @@ pub fn render_reader_view(
                                 actions.push(ReaderAction::ToggleFullscreen);
                             }
 
-                            ui.add_space(4.0);
                             let aa_btn = action_button_sized(
                                 ui,
                                 "rd_aa_btn",
@@ -1132,64 +1168,66 @@ pub fn render_reader_view(
                                     ButtonVariant::Secondary
                                 },
                                 "Aa",
-                                40.0,
+                                38.0,
                             );
                             settings_btn_rect = Some(aa_btn.rect);
                             if aa_btn.on_hover_text("읽기 설정").clicked() {
                                 state.settings_popover_open = !state.settings_popover_open;
+                                if state.settings_popover_open {
+                                    state.fs_settings_open = false;
+                                }
                             }
 
-                            if is_novel {
-                                ui.add_space(4.0);
-                                if icon_button(
+                            if is_novel
+                                && icon_button(
                                     ui,
                                     "rd_export_txt",
                                     true,
                                     IconKind::Download,
-                                    Vec2::new(ICON_BTN_SIZE, CONTROL_HEIGHT),
+                                    Vec2::splat(ICON_BTN_SIZE),
                                     "TXT 저장",
                                 )
                                 .clicked()
-                                {
-                                    actions.push(ReaderAction::ExportNovelTxt);
-                                }
+                            {
+                                actions.push(ReaderAction::ExportNovelTxt);
                             }
-                            ui.add_space(4.0);
-                            if is_translating {
-                                if action_button(
-                                    ui,
-                                    "rd_active_stop",
-                                    true,
-                                    ButtonVariant::Danger,
-                                    "중지",
-                                )
-                                .clicked()
-                                {
-                                    actions.push(ReaderAction::StopActiveTranslation);
-                                }
-                            } else if is_novel || done_cnt < total_cnt {
-                                let btn = action_button(
-                                    ui,
-                                    "rd_active_start",
-                                    backend_ready,
-                                    ButtonVariant::Primary,
-                                    if done_cnt > 0 && done_cnt < total_cnt {
-                                        "이어서 번역"
+
+                            if !fs_hud_inline {
+                                if is_translating {
+                                    if action_button(
+                                        ui,
+                                        "rd_active_stop",
+                                        true,
+                                        ButtonVariant::Danger,
+                                        "중지",
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(ReaderAction::StopActiveTranslation);
+                                    }
+                                } else if is_novel || done_cnt < total_cnt {
+                                    let btn = action_button(
+                                        ui,
+                                        "rd_active_start",
+                                        backend_ready,
+                                        ButtonVariant::Primary,
+                                        if done_cnt > 0 && done_cnt < total_cnt {
+                                            "이어서 번역"
+                                        } else {
+                                            "번역 시작"
+                                        },
+                                    );
+                                    let btn = if !backend_ready && !backend_ready_hint.is_empty() {
+                                        btn.on_hover_text(backend_ready_hint)
                                     } else {
-                                        "번역 시작"
-                                    },
-                                );
-                                let btn = if !backend_ready && !backend_ready_hint.is_empty() {
-                                    btn.on_hover_text(backend_ready_hint)
-                                } else {
-                                    btn
-                                };
-                                if btn.clicked() {
-                                    actions.push(ReaderAction::StartActiveTranslation);
+                                        btn
+                                    };
+                                    if btn.clicked() {
+                                        actions.push(ReaderAction::StartActiveTranslation);
+                                    }
                                 }
                             }
 
-                            ui.add_space(4.0);
                             let mode_idx = match state.mode {
                                 ReaderMode::ContinuousScroll => 0,
                                 ReaderMode::PageFlip => 1,
@@ -1214,6 +1252,128 @@ pub fn render_reader_view(
                             }
                         });
                     });
+
+                    // True-center translation HUD inside fullscreen top header bar
+                    if fs_hud_inline {
+                        let bar_rect = bar_resp.response.rect;
+                        let ratio = if total_cnt > 0 {
+                            (done_cnt as f32 / total_cnt as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pct = ratio * 100.0;
+                        let hud_w = (bar_w - 500.0).clamp(360.0, 440.0);
+                        let hud_rect = Rect::from_center_size(
+                            Pos2::new(bar_rect.center().x, bar_rect.center().y),
+                            Vec2::new(hud_w, CONTROL_HEIGHT),
+                        );
+                        fs_hud_rect = Some(hud_rect);
+                        ui.scope_builder(UiBuilder::new().max_rect(hud_rect), |ui| {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let dot_color = if is_translating {
+                                    ACCENT
+                                } else if total_cnt > 0 && done_cnt >= total_cnt {
+                                    SUCCESS
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 3.2, dot_color);
+
+                                let status_lbl = match (is_translating, tok_per_sec) {
+                                    (true, Some(tps)) => format!("번역 중 · {tps:.1} t/s"),
+                                    (true, None) => "번역 중".to_string(),
+                                    (false, _) => format!("{done_cnt}/{total_cnt}"),
+                                };
+                                ui.label(RichText::new(status_lbl).size(11.5).color(TEXT_SECONDARY));
+
+                                let track_w = (ui.available_width() - 180.0).clamp(54.0, 108.0);
+                                let (tr, _) =
+                                    ui.allocate_exact_size(Vec2::new(track_w, 4.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    tr,
+                                    CornerRadius::same(2),
+                                    Color32::from_rgb(0x28, 0x28, 0x32),
+                                );
+                                if ratio > 0.002 {
+                                    let fw = (track_w * ratio).max(2.0).min(track_w);
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(tr.min, Vec2::new(fw, 4.0)),
+                                        CornerRadius::same(2),
+                                        if ratio >= 0.999 { SUCCESS } else { TEXT_PRIMARY },
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(format!("{pct:.0}%"))
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                );
+
+                                let prov_lbl = match active_provider {
+                                    TranslationProvider::Local => "로컬",
+                                    TranslationProvider::Cli => "CLI",
+                                    TranslationProvider::Api => "API",
+                                };
+                                let pbtn = action_button_sized(
+                                    ui,
+                                    "rd_fs_prov_btn",
+                                    true,
+                                    if state.fs_settings_open {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                    prov_lbl,
+                                    46.0,
+                                );
+                                fs_provider_btn_rect = Some(pbtn.rect);
+                                if pbtn.on_hover_text("번역 설정").clicked() {
+                                    state.fs_settings_open = !state.fs_settings_open;
+                                    if state.fs_settings_open {
+                                        state.settings_popover_open = false;
+                                    }
+                                }
+
+                                if is_translating {
+                                    if action_button_sized(
+                                        ui,
+                                        "rd_fs_stop",
+                                        true,
+                                        ButtonVariant::Danger,
+                                        "중지",
+                                        48.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(ReaderAction::StopActiveTranslation);
+                                    }
+                                } else if is_novel || done_cnt < total_cnt {
+                                    let lbl = if done_cnt > 0 && done_cnt < total_cnt {
+                                        "이어서"
+                                    } else {
+                                        "번역"
+                                    };
+                                    let b = action_button_sized(
+                                        ui,
+                                        "rd_fs_start",
+                                        backend_ready,
+                                        ButtonVariant::Primary,
+                                        lbl,
+                                        50.0,
+                                    );
+                                    let b = if !backend_ready && !backend_ready_hint.is_empty() {
+                                        b.on_hover_text(backend_ready_hint)
+                                    } else {
+                                        b
+                                    };
+                                    if b.clicked() {
+                                        actions.push(ReaderAction::StartActiveTranslation);
+                                    }
+                                }
+                            });
+                        });
+                    }
                 });
 
             let w = ui.available_width();
@@ -1269,7 +1429,7 @@ pub fn render_reader_view(
             || state.image_menu.is_some();
 
         let epub_opt = match &active {
-            ActiveReaderDoc::Epub(d) => Some(*d),
+            ActiveReaderDoc::Epub { doc, .. } => Some(*doc),
             ActiveReaderDoc::Novel { .. } => None,
         };
         let _ = is_novel;
@@ -1314,26 +1474,20 @@ pub fn render_reader_view(
         }
     });
 
-    if state.is_fullscreen {
-        let hud_aa_rect = render_fullscreen_hud(
+    if state.is_fullscreen && state.fs_settings_open {
+        render_fs_settings_dropdown(
             ui.ctx(),
             state,
             is_novel,
             is_translating,
-            done_cnt,
-            total_cnt,
-            tok_per_sec,
             active_provider,
             backend_summary,
-            backend_ready,
-            backend_ready_hint,
             auto_translate_illustrations,
+            fs_provider_btn_rect,
+            fs_hud_rect,
             &mut actions,
         );
-        if hud_aa_rect.is_some() {
-            settings_btn_rect = hud_aa_rect;
-        }
-    } else {
+    } else if !state.is_fullscreen {
         state.fs_settings_open = false;
     }
 
@@ -1358,13 +1512,16 @@ pub fn render_reader_view(
                             1.0_f32,
                             if is_err { ERROR } else { BORDER_STRONG },
                         ))
-                        .corner_radius(CornerRadius::same(RADIUS_CARD))
-                        .inner_margin(Margin::symmetric(14, 7))
+                        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                        .inner_margin(Margin::symmetric(14, 8))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(msg)
-                                    .size(12.0)
-                                    .color(if is_err { ERROR } else { TEXT_PRIMARY }),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(msg)
+                                        .size(12.0)
+                                        .color(if is_err { ERROR } else { TEXT_PRIMARY }),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
                 });
@@ -1392,7 +1549,7 @@ pub fn render_reader_view(
     }
 
     if state.lightbox.is_some() {
-        if let ActiveReaderDoc::Epub(doc_lock) = &active {
+        if let ActiveReaderDoc::Epub { doc: doc_lock, .. } = &active {
             render_image_lightbox(ui.ctx(), state, doc_lock);
         } else {
             state.lightbox = None;
@@ -1402,7 +1559,7 @@ pub fn render_reader_view(
     if let Some((ch_fname, sent_id, new_text)) = pending_save {
         if !ch_fname.is_empty() {
             match &active {
-                ActiveReaderDoc::Epub(doc_lock) => {
+                ActiveReaderDoc::Epub { doc: doc_lock, .. } => {
                     {
                         let mut doc = doc_lock.write().unwrap();
                         doc.update_sentence(&ch_fname, &sent_id, new_text, true);
@@ -1694,339 +1851,143 @@ fn ctx_menu_row(ui: &mut Ui, row_w: f32, label: &str, enabled: bool) -> egui::Re
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_fullscreen_hud(
+fn render_fs_settings_dropdown(
     ctx: &egui::Context,
     state: &mut ReaderState,
     is_novel: bool,
     is_translating: bool,
-    done_cnt: usize,
-    total_cnt: usize,
-    tok_per_sec: Option<f32>,
     active_provider: TranslationProvider,
     backend_summary: &str,
-    backend_ready: bool,
-    backend_ready_hint: &str,
     auto_translate_illustrations: bool,
+    provider_btn_rect: Option<Rect>,
+    hud_rect: Option<Rect>,
     actions: &mut Vec<ReaderAction>,
-) -> Option<Rect> {
-    let screen = ctx.screen_rect();
-    let hover_top = ctx.input(|i| {
-        i.pointer
-            .hover_pos()
-            .is_some_and(|p| p.y <= screen.top() + 84.0)
-    });
-    let expanded =
-        is_translating || hover_top || state.fs_settings_open || state.settings_popover_open;
-    let ratio = if total_cnt > 0 {
-        (done_cnt as f32 / total_cnt as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let pct = ratio * 100.0;
-    let mut aa_rect: Option<Rect> = None;
-
-    if !expanded {
-        let resp = egui::Area::new(Id::new("rd_fs_top_hud_pill"))
-            .order(Order::Foreground)
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
-            .interactable(true)
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(12, 12, 14, 210))
-                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                    .corner_radius(CornerRadius::same(RADIUS_PILL))
-                    .inner_margin(Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (tr, _) = ui.allocate_exact_size(Vec2::new(72.0, 2.5), Sense::hover());
-                            ui.painter().rect_filled(
-                                tr,
-                                CornerRadius::same(1),
-                                Color32::from_rgb(0x28, 0x28, 0x30),
-                            );
-                            if ratio > 0.002 {
-                                ui.painter().rect_filled(
-                                    Rect::from_min_size(tr.min, Vec2::new((72.0 * ratio).max(2.0), 2.5)),
-                                    CornerRadius::same(1),
-                                    if ratio >= 0.999 { SUCCESS } else { TEXT_PRIMARY },
-                                );
-                            }
-                            ui.label(
-                                RichText::new(format!("{pct:.0}%"))
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                    })
-            });
-        if resp.response.interact(Sense::click()).clicked() {
-            state.fs_settings_open = true;
-        }
-        return None;
+) {
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        state.fs_settings_open = false;
+        return;
     }
+    let screen = ctx.screen_rect();
+    let drop_w = 276.0_f32;
+    let anchor_x = provider_btn_rect
+        .map(|r| r.center().x - drop_w * 0.5)
+        .or_else(|| hud_rect.map(|r| r.center().x - drop_w * 0.5))
+        .unwrap_or(screen.center().x - drop_w * 0.5)
+        .clamp(12.0, (screen.right() - drop_w - 12.0).max(12.0));
+    let anchor_y = hud_rect.map(|r| r.bottom() + 10.0).unwrap_or(50.0);
 
-    let mut provider_btn_rect: Option<Rect> = None;
-    let area_resp = egui::Area::new(Id::new("rd_fs_top_hud"))
+    let pop_resp = egui::Area::new(Id::new("rd_fs_settings_drop"))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
+        .fixed_pos(Pos2::new(anchor_x, anchor_y))
         .constrain(true)
         .interactable(true)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(15, 15, 18, 240))
+                .fill(BG_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                 .corner_radius(CornerRadius::same(RADIUS_CARD))
-                .inner_margin(Margin::symmetric(12, 6))
+                .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
+                    let iw = drop_w - 24.0;
+                    ui.set_width(iw);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                    let p_idx = match active_provider {
+                        TranslationProvider::Local => 0,
+                        TranslationProvider::Cli => 1,
+                        TranslationProvider::Api => 2,
+                    };
+                    if let Some(np) = pill_segmented(
+                        ui,
+                        "rd_fs_prov_seg",
+                        !is_translating,
+                        p_idx,
+                        &["로컬", "CLI", "API"],
+                    ) {
+                        let next = match np {
+                            0 => TranslationProvider::Local,
+                            1 => TranslationProvider::Cli,
+                            _ => TranslationProvider::Api,
+                        };
+                        actions.push(ReaderAction::QuickProviderChanged(next));
+                    }
+
                     ui.horizontal(|ui| {
-                        ui.set_height(26.0);
-                        ui.spacing_mut().item_spacing.x = 8.0;
-
-                        let dot_color = if is_translating {
-                            ACCENT
-                        } else if total_cnt > 0 && done_cnt >= total_cnt {
-                            SUCCESS
-                        } else {
-                            TEXT_MUTED
-                        };
-                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                        ui.painter().circle_filled(dr.center(), 3.2, dot_color);
-
-                        let status_lbl = match (is_translating, tok_per_sec) {
-                            (true, Some(tps)) => format!("번역 중 · {tps:.1} t/s"),
-                            (true, None) => "번역 중".to_string(),
-                            (false, _) => format!("{done_cnt}/{total_cnt}"),
-                        };
-                        ui.label(RichText::new(status_lbl).size(11.5).color(TEXT_SECONDARY));
-
-                        // Inline progress bar
-                        let (tr, _) = ui.allocate_exact_size(Vec2::new(108.0, 4.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            tr,
-                            CornerRadius::same(2),
-                            Color32::from_rgb(0x28, 0x28, 0x32),
-                        );
-                        if ratio > 0.002 {
-                            let fw = (108.0 * ratio).max(2.0).min(108.0);
-                            ui.painter().rect_filled(
-                                Rect::from_min_size(tr.min, Vec2::new(fw, 4.0)),
-                                CornerRadius::same(2),
-                                if ratio >= 0.999 { SUCCESS } else { TEXT_PRIMARY },
-                            );
-                        }
-                        ui.label(RichText::new(format!("{pct:.0}%")).size(11.0).color(TEXT_MUTED));
-
-                        let prov_lbl = match active_provider {
-                            TranslationProvider::Local => "로컬",
-                            TranslationProvider::Cli => "CLI",
-                            TranslationProvider::Api => "API",
-                        };
-                        let pbtn = action_button_sized(
-                            ui,
-                            "rd_fs_prov_btn",
-                            true,
-                            if state.fs_settings_open {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Ghost
+                        ui.set_height(CONTROL_HEIGHT);
+                        let lbl_w = (iw - 78.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(lbl_w, CONTROL_HEIGHT),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(lbl_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(backend_summary)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                );
                             },
-                            prov_lbl,
-                            42.0,
                         );
-                        provider_btn_rect = Some(pbtn.rect);
-                        if pbtn.on_hover_text("번역 설정").clicked() {
-                            state.fs_settings_open = !state.fs_settings_open;
-                            if state.fs_settings_open {
-                                state.settings_popover_open = false;
-                            }
-                        }
-
-                        if is_translating {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if action_button_sized(
                                 ui,
-                                "rd_fs_stop",
-                                true,
-                                ButtonVariant::Danger,
-                                "중지",
-                                46.0,
+                                "rd_fs_open_cfg",
+                                !is_translating,
+                                ButtonVariant::Ghost,
+                                "세부 설정",
+                                68.0,
                             )
                             .clicked()
                             {
-                                actions.push(ReaderAction::StopActiveTranslation);
-                            }
-                        } else if is_novel || done_cnt < total_cnt {
-                            let lbl = if done_cnt > 0 && done_cnt < total_cnt {
-                                "이어서"
-                            } else {
-                                "번역"
-                            };
-                            let b = action_button_sized(
-                                ui,
-                                "rd_fs_start",
-                                backend_ready,
-                                ButtonVariant::Primary,
-                                lbl,
-                                48.0,
-                            );
-                            let b = if !backend_ready && !backend_ready_hint.is_empty() {
-                                b.on_hover_text(backend_ready_hint)
-                            } else {
-                                b
-                            };
-                            if b.clicked() {
-                                actions.push(ReaderAction::StartActiveTranslation);
-                            }
-                        }
-
-                        let abtn = action_button_sized(
-                            ui,
-                            "rd_fs_aa_btn",
-                            true,
-                            if state.settings_popover_open {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            },
-                            "Aa",
-                            36.0,
-                        );
-                        aa_rect = Some(abtn.rect);
-                        if abtn.clicked() {
-                            state.settings_popover_open = !state.settings_popover_open;
-                            if state.settings_popover_open {
                                 state.fs_settings_open = false;
+                                actions.push(ReaderAction::OpenBackendSettings);
                             }
-                        }
-
-                        if icon_button(
-                            ui,
-                            "rd_fs_exit",
-                            true,
-                            IconKind::ExitFullscreen,
-                            Vec2::splat(26.0),
-                            "전체화면 종료 (Esc / F11)",
-                        )
-                        .clicked()
-                        {
-                            actions.push(ReaderAction::ToggleFullscreen);
-                        }
-                    });
-                });
-        });
-    let hud_rect = Some(area_resp.response.rect);
-
-    if state.fs_settings_open {
-        let drop_w = 272.0_f32;
-        let anchor_x = provider_btn_rect
-            .map(|r| r.center().x - drop_w * 0.5)
-            .or_else(|| hud_rect.map(|r| r.center().x - drop_w * 0.5))
-            .unwrap_or(screen.center().x - drop_w * 0.5)
-            .clamp(12.0, (screen.right() - drop_w - 12.0).max(12.0));
-        let anchor_y = hud_rect.map(|r| r.bottom() + 6.0).unwrap_or(52.0);
-        let pop_resp = egui::Area::new(Id::new("rd_fs_settings_drop"))
-            .order(Order::Foreground)
-            .fixed_pos(Pos2::new(anchor_x, anchor_y))
-            .constrain(true)
-            .interactable(true)
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                    .corner_radius(CornerRadius::same(RADIUS_CARD))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        let iw = drop_w - 24.0;
-                        ui.set_width(iw);
-                        ui.spacing_mut().item_spacing.y = 8.0;
-
-                        let p_idx = match active_provider {
-                            TranslationProvider::Local => 0,
-                            TranslationProvider::Cli => 1,
-                            TranslationProvider::Api => 2,
-                        };
-                        if let Some(np) =
-                            pill_segmented(ui, "rd_fs_prov_seg", !is_translating, p_idx, &["로컬", "CLI", "API"])
-                        {
-                            let next = match np {
-                                0 => TranslationProvider::Local,
-                                1 => TranslationProvider::Cli,
-                                _ => TranslationProvider::Api,
-                            };
-                            actions.push(ReaderAction::QuickProviderChanged(next));
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [(iw - 76.0).max(80.0), 22.0],
-                                egui::Label::new(
-                                    RichText::new(backend_summary)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
-                                )
-                                .truncate(),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if action_button_sized(
-                                    ui,
-                                    "rd_fs_open_cfg",
-                                    !is_translating,
-                                    ButtonVariant::Ghost,
-                                    "세부 설정",
-                                    66.0,
-                                )
-                                .clicked()
-                                {
-                                    state.fs_settings_open = false;
-                                    actions.push(ReaderAction::OpenBackendSettings);
-                                }
-                            });
                         });
+                    });
 
-                        hairline_divider(ui);
+                    hairline_divider(ui);
 
+                    if toggle_switch(
+                        ui,
+                        "rd_fs_bilingual",
+                        true,
+                        &mut state.show_bilingual,
+                        "원문 병기 표시",
+                    ) {
+                        state.row_heights.clear();
+                        actions.push(ReaderAction::PreferencesChanged);
+                    }
+                    if !is_novel {
+                        let mut img_flag = auto_translate_illustrations;
                         if toggle_switch(
                             ui,
-                            "rd_fs_bilingual",
-                            true,
-                            &mut state.show_bilingual,
-                            "원문 병기 표시",
+                            "rd_fs_auto_img",
+                            !is_translating,
+                            &mut img_flag,
+                            "삽화 텍스트 자동 번역",
                         ) {
-                            state.row_heights.clear();
-                            actions.push(ReaderAction::PreferencesChanged);
+                            actions.push(ReaderAction::ToggleAutoTranslateIllustrations);
                         }
-                        if !is_novel {
-                            let mut img_flag = auto_translate_illustrations;
-                            if toggle_switch(
-                                ui,
-                                "rd_fs_auto_img",
-                                !is_translating,
-                                &mut img_flag,
-                                "삽화 텍스트 자동 번역",
-                            ) {
-                                actions.push(ReaderAction::ToggleAutoTranslateIllustrations);
-                            }
-                        }
-                    });
-            });
-
-        let clicked_outside = ctx.input(|i| {
-            if i.pointer.primary_pressed() || i.pointer.secondary_pressed() {
-                if let Some(pos) = i.pointer.interact_pos() {
-                    let in_pop = pop_resp.response.rect.contains(pos);
-                    let in_hud = hud_rect.is_some_and(|r| r.contains(pos));
-                    return !in_pop && !in_hud;
-                }
-            }
-            false
+                    }
+                });
         });
-        if clicked_outside {
-            state.fs_settings_open = false;
-        }
-    }
 
-    aa_rect
+    let clicked_outside = ctx.input(|i| {
+        if i.pointer.primary_pressed() || i.pointer.secondary_pressed() {
+            if let Some(pos) = i.pointer.interact_pos() {
+                let in_pop = pop_resp.response.rect.contains(pos);
+                let in_btn = provider_btn_rect.is_some_and(|r| r.contains(pos));
+                return !in_pop && !in_btn;
+            }
+        }
+        false
+    });
+    if clicked_outside {
+        state.fs_settings_open = false;
+    }
 }
 
 fn render_settings_popover(
@@ -2051,7 +2012,7 @@ fn render_settings_popover(
         Pos2::new((screen.right() - pop_w - 24.0).max(12.0), 56.0)
     };
 
-    let area_resp = egui::Area::new(Id::new(("rd_settings_popover_area", state.settings_tab)))
+    let area_resp = egui::Area::new(Id::new("rd_settings_popover_area"))
         .order(Order::Foreground)
         .fixed_pos(anchor_pos)
         .constrain(true)
@@ -2064,20 +2025,22 @@ fn render_settings_popover(
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
                     let inner_w = pop_w - 28.0;
-                    ui.set_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    let mut prefs_changed = false;
+                    ui.vertical(|ui| {
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.set_min_height(280.0);
+                        let mut prefs_changed = false;
 
-                    if let Some(nt) = pill_segmented(
-                        ui,
-                        "rd_aa_tabs",
-                        true,
-                        state.settings_tab as usize,
-                        &["화면", "보기"],
-                    ) {
-                        state.settings_tab = nt as u8;
-                    }
-                    ui.add_space(12.0);
+                        if let Some(nt) = pill_segmented(
+                            ui,
+                            "rd_aa_tabs",
+                            true,
+                            state.settings_tab as usize,
+                            &["화면", "보기"],
+                        ) {
+                            state.settings_tab = nt as u8;
+                        }
+                        ui.add_space(12.0);
 
                     if state.settings_tab == 0 {
                         let sw_gap = 6.0_f32;
@@ -2382,6 +2345,7 @@ fn render_settings_popover(
                         state.row_heights.clear();
                         actions.push(ReaderAction::PreferencesChanged);
                     }
+                    });
                 });
         });
 

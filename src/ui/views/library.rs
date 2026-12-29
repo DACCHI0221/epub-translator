@@ -6,10 +6,10 @@ use crate::session::SessionCheckpoint;
 use crate::ui::theme::{
     action_button, font_jp, font_medium, hairline_divider, icon_button, paint_svg_in_rect,
     pill_segmented, progress_track, singleline_input, status_dot_label, toggle_switch,
-    underline_tabs, ButtonVariant, IconKind, ACCENT, BG_CARD, BG_DISABLED, BG_HOVER, BG_INPUT,
-    BG_RAISED, BORDER_STRONG, BTN_PRIMARY_BG, BTN_PRIMARY_FG, BTN_PRIMARY_HOVER, HAIRLINE_SOLID,
-    RADIUS_CARD, RADIUS_CONTROL, SUCCESS, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    WARNING,
+    underline_tabs, ButtonVariant, IconKind, ACCENT, BG_CARD, BG_HOVER, BG_INPUT, BG_RAISED,
+    BORDER_STRONG, BTN_PRIMARY_BG, BTN_PRIMARY_FG, BTN_PRIMARY_HOVER, CONTROL_HEIGHT,
+    HAIRLINE_SOLID, ICON_BTN_SIZE, RADIUS_CARD, RADIUS_CONTROL, SUCCESS, TEXT_DISABLED, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{
@@ -100,6 +100,7 @@ pub enum LibraryAction {
     RefreshWorkToc(String),
     AddTxtEpisodeToWork(String),
     ExtractGlossary(String),
+    StopGlossaryExtraction,
     SaveWork(WorkProfile),
     DeleteWork(String),
     ExportWorkTxt { work_id: String, bilingual: bool },
@@ -110,8 +111,6 @@ pub enum LibraryAction {
     StopEpubTranslation,
     TranslateEpubIllustrations(String),
     ClearEpubCheckpoint(String),
-    ExtractEpubNouns(String),
-    StopEpubNounExtraction,
     OpenEpubDirectEdit(String),
     OpenBackendSettings,
     ConfigChanged,
@@ -181,16 +180,16 @@ fn render_bookshelf_home(
 
     ui.add_space(8.0);
 
-    // Compact filter tabs + search + sort + grid/list toggle
+    // Compact filter tabs + search + sort + grid/list toggle (uniform 30px height & 6px radius)
     ui.horizontal(|ui| {
-        ui.set_height(28.0);
+        ui.set_height(CONTROL_HEIGHT);
         let f_idx = match state.filter {
             LibraryFilter::All => 0,
             LibraryFilter::Epub => 1,
             LibraryFilter::Web => 2,
             LibraryFilter::Txt => 3,
         };
-        ui.allocate_ui(Vec2::new(224.0, 26.0), |ui| {
+        ui.allocate_ui(Vec2::new(224.0, CONTROL_HEIGHT), |ui| {
             if let Some(nf) = underline_tabs(
                 ui,
                 "lib_filter_tabs",
@@ -227,16 +226,19 @@ fn render_bookshelf_home(
                 LibrarySort::Title => "제목순",
                 LibrarySort::Progress => "진행률순",
             };
-            egui::ComboBox::from_id_salt("lib_sort_combo")
-                .selected_text(sort_label)
-                .width(76.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut state.sort, LibrarySort::Recent, "최근순");
-                    ui.selectable_value(&mut state.sort, LibrarySort::Title, "제목순");
-                    ui.selectable_value(&mut state.sort, LibrarySort::Progress, "진행률순");
-                });
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
+                egui::ComboBox::from_id_salt("lib_sort_combo")
+                    .selected_text(sort_label)
+                    .width(84.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.sort, LibrarySort::Recent, "최근순");
+                        ui.selectable_value(&mut state.sort, LibrarySort::Title, "제목순");
+                        ui.selectable_value(&mut state.sort, LibrarySort::Progress, "진행률순");
+                    });
+            });
 
-            singleline_input(ui, true, &mut state.search_query, "제목·작가 검색", 160.0);
+            singleline_input(ui, true, &mut state.search_query, "제목·작가 검색", 172.0);
         });
     });
 
@@ -328,10 +330,10 @@ fn render_bookshelf_home(
                 let cols = ((avail_w + gap) / 235.0).floor().clamp(2.0, 5.0) as usize;
                 let card_w = ((avail_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
                     .max(175.0);
-                let card_h = 104.0_f32;
+                let card_h = 108.0_f32;
 
                 for chunk in filtered.chunks(cols) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for w in chunk {
                             render_work_card(ui, w, card_w, card_h, actions);
@@ -358,7 +360,7 @@ fn compact_view_icon_btn(
     active: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(ICON_BTN_SIZE), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -381,7 +383,7 @@ fn compact_view_icon_btn(
         Stroke::new(1.0_f32, if active { BORDER_STRONG } else { Color32::TRANSPARENT }),
         StrokeKind::Inside,
     );
-    paint_svg_in_rect(ui, rect, icon, 13.0, fg);
+    paint_svg_in_rect(ui, rect, icon, 14.0, fg);
     if !tooltip.is_empty() {
         resp = resp.on_hover_text(tooltip);
     }
@@ -400,169 +402,170 @@ fn render_work_card(
     let mut open_reader = false;
     let mut open_card = false;
 
-    ui.allocate_ui_with_layout(
-        Vec2::new(card_w, card_h),
-        Layout::top_down(Align::Min),
-        |ui| {
-            let inner_w = (card_w - 24.0).max(80.0);
-            let card_rect = ui
-                .allocate_rect(Rect::from_min_size(ui.cursor().min, Vec2::new(card_w, card_h)), Sense::hover())
-                .rect;
-            let frame_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
-                Frame::new()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
-                    .corner_radius(CornerRadius::same(RADIUS_CARD))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.set_height(card_h - 24.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
+    let (card_rect, card_resp) =
+        ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    ui.painter().rect(
+        card_rect,
+        CornerRadius::same(RADIUS_CARD),
+        BG_CARD,
+        Stroke::new(1.0_f32, HAIRLINE_SOLID),
+        StrokeKind::Inside,
+    );
 
-                            // Top meta row: source badge + progress / episode count
-                            ui.horizontal(|ui| {
-                                ui.set_height(15.0);
-                                ui.label(
-                                    RichText::new(work.site_kind.badge())
-                                        .size(10.5)
-                                        .color(TEXT_MUTED),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let count_str = if work.site_kind == WebSiteKind::Epub {
-                                        if total > 0 {
-                                            format!("{:.0}%", ratio * 100.0)
-                                        } else {
-                                            String::new()
-                                        }
-                                    } else {
-                                        format!("{}화", work.episodes.len())
-                                    };
-                                    if !count_str.is_empty() {
-                                        ui.label(
-                                            RichText::new(count_str)
-                                                .size(10.5)
-                                                .color(if ratio >= 0.999 && total > 0 {
-                                                    SUCCESS
-                                                } else {
-                                                    TEXT_MUTED
-                                                }),
-                                        );
-                                    }
-                                });
-                            });
+    let inner_rect = card_rect.shrink(12.0);
+    let inner_w = inner_rect.width().max(60.0);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
 
-                            ui.add_space(6.0);
-
-                            // Title (1 line truncated)
-                            ui.add_sized(
-                                [inner_w, 18.0],
-                                egui::Label::new(
-                                    RichText::new(work.display_title())
-                                        .font(font_medium(13.0))
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .truncate(),
-                            );
-
-                            // Fixed subtitle row (author or JP title)
-                            let sub_text = if !work.jp_title.trim().is_empty()
-                                && work.jp_title.trim() != work.display_title()
-                            {
-                                work.jp_title.trim()
-                            } else if !work.author.trim().is_empty() {
-                                work.author.trim()
-                            } else {
-                                ""
-                            };
-                            ui.add_sized(
-                                [inner_w, 15.0],
-                                egui::Label::new(
-                                    RichText::new(sub_text)
-                                        .font(font_jp(11.0))
-                                        .color(TEXT_MUTED),
-                                )
-                                .truncate(),
-                            );
-
-                            ui.add_space(10.0);
-
-                            // Thin 2px progress track
-                            let (tr, _) = ui.allocate_exact_size(Vec2::new(inner_w, 2.0), Sense::hover());
-                            ui.painter().rect_filled(
-                                tr,
-                                CornerRadius::ZERO,
-                                Color32::from_rgb(0x20, 0x20, 0x26),
-                            );
-                            if ratio > 0.002 {
-                                let fw = (inner_w * ratio).max(2.0).min(inner_w);
-                                ui.painter().rect_filled(
-                                    Rect::from_min_size(tr.min, Vec2::new(fw, 2.0)),
-                                    CornerRadius::ZERO,
-                                    if ratio >= 0.999 { SUCCESS } else { TEXT_PRIMARY },
-                                );
-                            }
-
-                            ui.add_space(6.0);
-
-                            // Bottom row: count + compact 읽기 link
-                            ui.horizontal(|ui| {
-                                ui.set_height(18.0);
-                                if total > 0 {
-                                    ui.label(
-                                        RichText::new(format!("{done}/{total}"))
-                                            .size(10.5)
-                                            .color(TEXT_MUTED),
-                                    );
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let (lr, lresp) = ui.allocate_exact_size(
-                                        Vec2::new(34.0, 18.0),
-                                        Sense::click(),
-                                    );
-                                    if lresp.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    ui.painter().text(
-                                        lr.right_center(),
-                                        Align2::RIGHT_CENTER,
-                                        "읽기",
-                                        FontId::proportional(11.5),
-                                        if lresp.hovered() {
-                                            TEXT_PRIMARY
-                                        } else {
-                                            TEXT_SECONDARY
-                                        },
-                                    );
-                                    if lresp.clicked() {
-                                        open_reader = true;
-                                    }
-                                });
-                            });
-                        });
-                    })
-                    .response
+            // Top meta row: source badge + progress / episode count
+            ui.horizontal(|ui| {
+                ui.set_height(15.0);
+                ui.label(
+                    RichText::new(work.site_kind.badge())
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let count_str = if work.site_kind == WebSiteKind::Epub {
+                        if total > 0 {
+                            format!("{:.0}%", ratio * 100.0)
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        format!("{}화", work.episodes.len())
+                    };
+                    if !count_str.is_empty() {
+                        ui.label(
+                            RichText::new(count_str)
+                                .size(10.5)
+                                .color(if ratio >= 0.999 && total > 0 {
+                                    SUCCESS
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                        );
+                    }
+                });
             });
 
-            let click_resp = ui.interact(
-                frame_resp.inner.rect,
-                Id::new(("lib_card_click", &work.id)),
-                Sense::click(),
+            ui.add_space(7.0);
+
+            // Title (strictly left-aligned, 1 line truncated)
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_max_width(inner_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(work.display_title())
+                                .font(font_medium(13.0))
+                                .color(TEXT_PRIMARY),
+                        )
+                        .truncate(),
+                    );
+                },
             );
-            if click_resp.hovered() && !open_reader {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().rect_stroke(
-                    frame_resp.inner.rect,
-                    CornerRadius::same(RADIUS_CARD),
-                    Stroke::new(1.0_f32, BORDER_STRONG),
-                    StrokeKind::Inside,
+
+            // Fixed left-aligned subtitle row
+            let sub_text = if !work.jp_title.trim().is_empty()
+                && work.jp_title.trim() != work.display_title()
+            {
+                work.jp_title.trim()
+            } else if !work.author.trim().is_empty() {
+                work.author.trim()
+            } else {
+                ""
+            };
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 16.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_max_width(inner_w);
+                    if !sub_text.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(sub_text)
+                                    .font(font_jp(11.0))
+                                    .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    }
+                },
+            );
+
+            ui.add_space(10.0);
+
+            // Thin 2px progress track
+            let (tr, _) = ui.allocate_exact_size(Vec2::new(inner_w, 2.0), Sense::hover());
+            ui.painter().rect_filled(
+                tr,
+                CornerRadius::ZERO,
+                Color32::from_rgb(0x20, 0x20, 0x26),
+            );
+            if ratio > 0.002 {
+                let fw = (inner_w * ratio).max(2.0).min(inner_w);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(tr.min, Vec2::new(fw, 2.0)),
+                    CornerRadius::ZERO,
+                    if ratio >= 0.999 { SUCCESS } else { TEXT_PRIMARY },
                 );
             }
-            if click_resp.clicked() && !open_reader {
-                open_card = true;
-            }
-        },
-    );
+
+            ui.add_space(6.0);
+
+            // Bottom row: count + compact 읽기 link
+            ui.horizontal(|ui| {
+                ui.set_height(18.0);
+                if total > 0 {
+                    ui.label(
+                        RichText::new(format!("{done}/{total}"))
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (lr, lresp) = ui.allocate_exact_size(
+                        Vec2::new(34.0, 18.0),
+                        Sense::click(),
+                    );
+                    if lresp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    ui.painter().text(
+                        lr.right_center(),
+                        Align2::RIGHT_CENTER,
+                        "읽기",
+                        FontId::proportional(11.5),
+                        if lresp.hovered() {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_SECONDARY
+                        },
+                    );
+                    if lresp.clicked() {
+                        open_reader = true;
+                    }
+                });
+            });
+        });
+    });
+
+    if card_resp.hovered() && !open_reader {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter().rect_stroke(
+            card_rect,
+            CornerRadius::same(RADIUS_CARD),
+            Stroke::new(1.0_f32, BORDER_STRONG),
+            StrokeKind::Inside,
+        );
+    }
+    if card_resp.clicked() && !open_reader {
+        open_card = true;
+    }
 
     if open_reader {
         actions.push(LibraryAction::ContinueReading(work.id.clone()));
@@ -1008,7 +1011,7 @@ fn render_work_detail(
         WorkDetailTab::Settings => 2,
     };
     let tab_labels: &[&str] = if is_epub {
-        &["번역", "번역 노트", "작품 설정"]
+        &["번역", "용어집", "작품 설정"]
     } else {
         &["목차", "용어집", "작품 설정"]
     };
@@ -1039,12 +1042,12 @@ fn render_work_detail(
                         );
                     }
                     WorkDetailTab::Glossary => {
-                        render_epub_note_tab(
+                        render_glossary_tab(
                             ui,
+                            state,
                             work,
-                            is_this_epub_selected,
-                            epub_busy_here,
-                            &mut ctx,
+                            ctx.is_extracting_glossary || ctx.is_extracting_nouns,
+                            ctx.backend_ready,
                             actions,
                         );
                     }
@@ -1187,7 +1190,7 @@ fn render_epub_translate_tab(
         if busy_here {
             if action_button(ui, "lib_epub_stop", true, ButtonVariant::Danger, "중지").clicked() {
                 if ctx.is_extracting_nouns {
-                    actions.push(LibraryAction::StopEpubNounExtraction);
+                    actions.push(LibraryAction::StopGlossaryExtraction);
                 } else {
                     actions.push(LibraryAction::StopEpubTranslation);
                 }
@@ -1387,77 +1390,6 @@ fn render_epub_translate_tab(
     }
 }
 
-fn render_epub_note_tab(
-    ui: &mut Ui,
-    work: &WorkProfile,
-    _is_this_epub: bool,
-    busy_here: bool,
-    ctx: &mut LibraryViewContext<'_>,
-    actions: &mut Vec<LibraryAction>,
-) {
-    let any_busy = ctx.is_translating_epub
-        || ctx.is_translating_epub_images
-        || ctx.is_extracting_nouns;
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("고유명사 · 말투 규칙")
-                .font(font_medium(13.0))
-                .color(TEXT_PRIMARY),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if busy_here && ctx.is_extracting_nouns {
-                if action_button(
-                    ui,
-                    "lib_epub_extract_stop",
-                    true,
-                    ButtonVariant::Danger,
-                    "추출 중지",
-                )
-                .clicked()
-                {
-                    actions.push(LibraryAction::StopEpubNounExtraction);
-                }
-            } else if action_button(
-                ui,
-                "lib_epub_extract",
-                !any_busy && work.epub_path.is_some() && ctx.backend_ready,
-                ButtonVariant::Secondary,
-                "고유명사 추출",
-            )
-            .clicked()
-            {
-                actions.push(LibraryAction::ExtractEpubNouns(work.id.clone()));
-            }
-        });
-    });
-    ui.add_space(8.0);
-
-    let editor_h = (ui.available_height() - 16.0).clamp(140.0, 420.0);
-    Frame::new()
-        .fill(if !any_busy { BG_INPUT } else { BG_DISABLED })
-        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
-        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let inner_w = ui.available_width();
-            let resp = ui.add_enabled(
-                !any_busy,
-                TextEdit::multiline(&mut ctx.config.user_note)
-                    .frame(false)
-                    .hint_text("예) かぐや -> 가구야")
-                    .desired_width(f32::INFINITY)
-                    .min_size(Vec2::new(inner_w, editor_h)),
-            );
-            if resp.changed() {
-                let mut updated = work.clone();
-                updated.epub_note = ctx.config.user_note.clone();
-                actions.push(LibraryAction::SaveWork(updated));
-                actions.push(LibraryAction::ConfigChanged);
-            }
-        });
-}
-
 fn render_episodes_tab(ui: &mut Ui, work: &WorkProfile, actions: &mut Vec<LibraryAction>) {
     if work.episodes.is_empty() {
         ui.label(
@@ -1549,18 +1481,31 @@ fn render_glossary_tab(
     actions: &mut Vec<LibraryAction>,
 ) {
     ui.horizontal(|ui| {
+        ui.set_height(CONTROL_HEIGHT);
         ui.label(
             RichText::new(format!("용어집 ({})", work.glossary.len()))
                 .font(font_medium(13.0))
                 .color(TEXT_PRIMARY),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if action_button(
+            if is_extracting {
+                if action_button(
+                    ui,
+                    "lib_gl_extract_stop",
+                    true,
+                    ButtonVariant::Danger,
+                    "추출 중지",
+                )
+                .clicked()
+                {
+                    actions.push(LibraryAction::StopGlossaryExtraction);
+                }
+            } else if action_button(
                 ui,
                 "lib_gl_extract",
-                backend_ready && !is_extracting,
+                backend_ready,
                 ButtonVariant::Secondary,
-                if is_extracting { "추출 중..." } else { "AI 자동 추출" },
+                "고유명사 추출",
             )
             .clicked()
             {
@@ -1571,21 +1516,26 @@ fn render_glossary_tab(
     ui.add_space(8.0);
 
     ui.horizontal(|ui| {
+        ui.set_height(CONTROL_HEIGHT);
+        ui.spacing_mut().item_spacing.x = 6.0;
         singleline_input(ui, true, &mut state.new_gloss_jp, "원문 (JP)", 140.0);
         singleline_input(ui, true, &mut state.new_gloss_ko, "번역 (KO)", 140.0);
-        egui::ComboBox::from_id_salt("lib_gl_cat")
-            .selected_text(state.new_gloss_cat.label())
-            .width(80.0)
-            .show_ui(ui, |ui| {
-                for cat in [
-                    GlossaryCategory::Character,
-                    GlossaryCategory::Place,
-                    GlossaryCategory::Term,
-                    GlossaryCategory::Other,
-                ] {
-                    ui.selectable_value(&mut state.new_gloss_cat, cat, cat.label());
-                }
-            });
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
+            egui::ComboBox::from_id_salt("lib_gl_cat")
+                .selected_text(state.new_gloss_cat.label())
+                .width(84.0)
+                .show_ui(ui, |ui| {
+                    for cat in [
+                        GlossaryCategory::Character,
+                        GlossaryCategory::Place,
+                        GlossaryCategory::Term,
+                        GlossaryCategory::Other,
+                    ] {
+                        ui.selectable_value(&mut state.new_gloss_cat, cat, cat.label());
+                    }
+                });
+        });
         let note_w = (ui.available_width() - 68.0).max(80.0);
         singleline_input(ui, true, &mut state.new_gloss_note, "메모", note_w);
         if action_button(

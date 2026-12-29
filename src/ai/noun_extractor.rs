@@ -26,6 +26,43 @@ fn normalize_paren_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\(.*?\)|（.*?）|\s").expect("valid normalize regex"))
 }
 
+pub async fn run_epub_glossary_extraction(
+    cfg: AppConfig,
+    work_id: String,
+    epub_path: PathBuf,
+    local_server: LocalServerManager,
+    hw: HardwareInfo,
+    cancel: Arc<AtomicBool>,
+    tx: UnboundedSender<WorkerEvent>,
+    repaint: egui::Context,
+) {
+    let (inner_tx, mut inner_rx) = tokio::sync::mpsc::unbounded_channel();
+    let fwd_tx = tx.clone();
+    let wid = work_id.clone();
+    let fwd_handle = tokio::spawn(async move {
+        while let Some(ev) = inner_rx.recv().await {
+            match ev {
+                WorkerEvent::NounsExtracted { result, error } => {
+                    let entries = result
+                        .as_deref()
+                        .map(crate::library::parse_note_lines_to_glossary)
+                        .unwrap_or_default();
+                    let _ = fwd_tx.send(WorkerEvent::NovelGlossaryExtracted {
+                        work_id: wid.clone(),
+                        entries,
+                        error,
+                    });
+                }
+                other => {
+                    let _ = fwd_tx.send(other);
+                }
+            }
+        }
+    });
+    run_noun_extraction(cfg, epub_path, local_server, hw, cancel, inner_tx, repaint).await;
+    let _ = fwd_handle.await;
+}
+
 pub async fn run_noun_extraction(
     cfg: AppConfig,
     epub_path: PathBuf,

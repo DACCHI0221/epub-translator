@@ -45,8 +45,8 @@ pub const RADIUS_CARD: u8 = 8;
 pub const RADIUS_CONTROL: u8 = 6;
 pub const RADIUS_PILL: u8 = 6;
 pub const RADIUS_KEYCAP: u8 = 4;
-pub const CONTROL_HEIGHT: f32 = 32.0;
-pub const ICON_BTN_SIZE: f32 = 32.0;
+pub const CONTROL_HEIGHT: f32 = 30.0;
+pub const ICON_BTN_SIZE: f32 = 30.0;
 
 const PRETENDARD_JP_REGULAR: &[u8] =
     include_bytes!("../../assets/fonts/PretendardJP-Regular.ttf");
@@ -359,9 +359,9 @@ pub fn apply_reader_font(ctx: &egui::Context, family_name: &str) {
 pub fn apply_visuals(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 5.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.spacing.window_margin = Margin::same(16);
-    style.spacing.interact_size.y = 20.0;
+    style.spacing.interact_size.y = CONTROL_HEIGHT;
     style.spacing.combo_height = 280.0;
     style.spacing.scroll = egui::style::ScrollStyle {
         floating: true,
@@ -581,7 +581,7 @@ pub fn icon_button(
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(RADIUS_PILL),
+        CornerRadius::same(RADIUS_CONTROL),
         bg,
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
@@ -900,7 +900,7 @@ pub fn underline_tabs(
         return None;
     }
     let total_w = ui.available_width().max(1.0);
-    let height = 32.0_f32;
+    let height = CONTROL_HEIGHT;
     let gap = 20.0_f32;
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
 

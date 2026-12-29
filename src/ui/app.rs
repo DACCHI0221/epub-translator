@@ -9,7 +9,7 @@ use crate::ai::local_llm::{
     download_runtime_and_model, find_artifact_local_path, is_ollama_blob_path,
     resolve_active_model_path, resolve_models_dir, scan_gguf_files, LocalServerManager,
 };
-use crate::ai::noun_extractor::run_noun_extraction;
+use crate::ai::noun_extractor::run_epub_glossary_extraction;
 use crate::ai::openai_compat::verify_openai_compatible;
 use crate::ai::translator::{
     derive_edited_path, derive_translated_path, extract_novel_glossary,
@@ -24,9 +24,9 @@ use crate::library;
 use crate::models::{
     default_cli_model_catalog, default_model_profiles, default_openai_models, ApiProvider,
     AppConfig, BilingualConfig, BilingualSaveMode, ChapterElement, CliModelCatalog,
-    CliSessionTokens, CliTool, CliToolStatusInfo, EpubDocument, LocalServerStatus, LogEntry,
-    LogLevel, ModelProfile, NovelDocument, OpenAiModelPreset, ReleaseInfo, ScannedGgufModel,
-    TranslationProvider, WebSiteKind, WorkProfile, WorkerEvent, APP_VERSION,
+    CliSessionTokens, CliTool, CliToolStatusInfo, EpubDocument, GlossaryEntry, LocalServerStatus,
+    LogEntry, LogLevel, ModelProfile, NovelDocument, OpenAiModelPreset, ReleaseInfo,
+    ScannedGgufModel, TranslationProvider, WebSiteKind, WorkProfile, WorkerEvent, APP_VERSION,
 };
 use crate::session::{delete_checkpoint, load_checkpoint, SessionCheckpoint};
 use crate::text_loader;
@@ -36,7 +36,7 @@ use crate::ui::theme::{
     lerp_color, nav_item, paint_svg_in_rect, show_oled_modal, singleline_input, status_dot_label,
     underline_tabs, ButtonVariant, IconKind, ACCENT, ACCENT_SOFT, BG_BASE, BG_CARD, BG_CHROME,
     BG_INPUT, BG_RAISED, BORDER_STRONG, CONTROL_HEIGHT, ERROR, HAIRLINE_SOLID, RADIUS_CONTROL,
-    RADIUS_PILL, SUCCESS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    SUCCESS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 use crate::ui::views::changelog::{render_changelog_view, ChangelogAction, ChangelogViewState};
 use crate::ui::views::edit::{render_edit_view, EditAction, EditOutputChoice, EditViewState};
@@ -142,8 +142,13 @@ pub struct EpubTranslatorApp {
     is_testing_api: bool,
     translate_doc: Option<Arc<RwLock<EpubDocument>>>,
     translate_cancel: Option<Arc<AtomicBool>>,
+    translate_pause_for_priority: Option<Arc<AtomicBool>>,
+    pending_priority_illustration:
+        Option<(Arc<RwLock<EpubDocument>>, PathBuf, Option<PathBuf>, String, usize)>,
+    resume_after_priority_illustration: bool,
     noun_extract_cancel: Option<Arc<AtomicBool>>,
     noun_extract_handle: Option<tokio::task::JoinHandle<()>>,
+    glossary_extract_cancel: Option<Arc<AtomicBool>>,
     manual_tx: Option<UnboundedSender<ManualAction>>,
     pending_manual: Option<(String, String, String)>,
     manual_input_text: String,
@@ -256,7 +261,23 @@ impl EpubTranslatorApp {
         let edit_bilingual_cfg = config.bilingual.clone();
         let mut reader_state = ReaderState::default();
         reader_state.apply_saved_config(&config);
-        let works = library::load_works();
+        let mut works = library::load_works();
+        let mut works_migrated = false;
+        for w in &mut works {
+            if w.site_kind == WebSiteKind::Epub
+                && w.glossary.is_empty()
+                && !w.epub_note.trim().is_empty()
+            {
+                let parsed = library::parse_note_lines_to_glossary(&w.epub_note);
+                if !parsed.is_empty() {
+                    w.glossary = parsed;
+                    works_migrated = true;
+                }
+            }
+        }
+        if works_migrated {
+            let _ = library::save_works(&works);
+        }
 
         let log_file_path = resolve_portable_root().join("logs").join(format!(
             "translation_log_{}.txt",
@@ -322,8 +343,12 @@ impl EpubTranslatorApp {
             is_testing_api: false,
             translate_doc: None,
             translate_cancel: None,
+            translate_pause_for_priority: None,
+            pending_priority_illustration: None,
+            resume_after_priority_illustration: false,
             noun_extract_cancel: None,
             noun_extract_handle: None,
+            glossary_extract_cancel: None,
             manual_tx: None,
             pending_manual: None,
             manual_input_text: String::new(),
@@ -876,6 +901,71 @@ impl EpubTranslatorApp {
         }
     }
 
+    fn active_epub_work_id(&self, source_path: &std::path::Path) -> Option<String> {
+        let stripped = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix("_translated"))
+            .and_then(|base| {
+                let ext = source_path.extension()?.to_str()?;
+                Some(source_path.with_file_name(format!("{base}.{ext}")))
+            });
+        self.works
+            .iter()
+            .find(|w| {
+                let Some(ref wp) = w.epub_path else {
+                    return false;
+                };
+                wp == source_path || stripped.as_deref() == Some(wp.as_path())
+            })
+            .map(|w| w.id.clone())
+    }
+
+    fn active_epub_glossary(&self, source_path: &std::path::Path) -> Vec<GlossaryEntry> {
+        let wid = self.active_epub_work_id(source_path).or_else(|| {
+            self.selected_file
+                .as_deref()
+                .and_then(|p| self.active_epub_work_id(p))
+        });
+        wid.and_then(|id| self.works.iter().find(|w| w.id == id))
+            .map(|w| w.glossary.clone())
+            .unwrap_or_default()
+    }
+
+    fn spawn_priority_illustration(
+        &mut self,
+        ctx: &egui::Context,
+        pending: (Arc<RwLock<EpubDocument>>, PathBuf, Option<PathBuf>, String, usize),
+    ) {
+        let (doc_lock, src_p, persist_epub, filename, el_idx) = pending;
+        self.translating_image = Some((filename.clone(), el_idx));
+        let mut cfg = self.config.clone();
+        let glossary = self.active_epub_glossary(&src_p);
+        if !glossary.is_empty() {
+            let refs: Vec<&GlossaryEntry> = glossary.iter().take(40).collect();
+            cfg.user_note = crate::ai::engine::format_glossary_note(&refs, &cfg.user_note);
+        }
+        let srv = self.local_server.clone();
+        let hw = self.hardware_info.clone();
+        let tx = self.tx.clone();
+        let rep = ctx.clone();
+        self.rt.spawn(async move {
+            retranslate_single_illustration(
+                cfg,
+                doc_lock,
+                src_p,
+                persist_epub,
+                srv,
+                hw,
+                filename,
+                el_idx,
+                tx,
+                rep,
+            )
+            .await;
+        });
+    }
+
     fn select_translate_file(&mut self, path: PathBuf) -> String {
         let prev_same = self.selected_file.as_deref() == Some(path.as_path());
         self.checkpoint = load_checkpoint(&path);
@@ -893,11 +983,20 @@ impl EpubTranslatorApp {
             .find(|w| w.epub_path.as_deref() == Some(path.as_path()))
             .map(|w| w.id.clone())
             .unwrap_or_default();
-        if !prev_same {
-            if let Some(w) = self.works.iter().find(|w| w.id == work_id) {
-                if !w.epub_note.trim().is_empty() {
-                    self.config.user_note = w.epub_note.clone();
+        if let Some(w) = self.works.iter_mut().find(|w| w.id == work_id) {
+            if w.glossary.is_empty() {
+                let legacy_src = if !w.epub_note.trim().is_empty() {
+                    w.epub_note.as_str()
+                } else {
+                    self.config.user_note.as_str()
+                };
+                let parsed = library::parse_note_lines_to_glossary(legacy_src);
+                if !parsed.is_empty() {
+                    w.glossary = parsed;
                 }
+            }
+            if !prev_same && !w.epub_note.trim().is_empty() {
+                self.config.user_note = w.epub_note.clone();
             }
         }
         let _ = library::save_works(&self.works);
@@ -1172,37 +1271,12 @@ impl EpubTranslatorApp {
         });
     }
 
-    fn start_noun_extraction(&mut self, ctx: &egui::Context) {
-        if self.is_extracting_nouns {
+    fn stop_noun_extraction(&mut self) {
+        if !self.is_extracting_nouns && !self.is_extracting_glossary {
             return;
         }
-        let Some(path) = self.selected_file.clone() else {
-            self.notice_modal = Some((
-                "안내".to_string(),
-                "고유 명사를 추출할 EPUB 파일을 먼저 선택해주세요.".to_string(),
-            ));
-            return;
-        };
-        self.persist_config();
-        self.is_extracting_nouns = true;
-        self.push_log(LogLevel::Info, "=".repeat(35));
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.noun_extract_cancel = Some(cancel.clone());
-        let cfg = self.config.clone();
-        let local_server = self.local_server.clone();
-        let hw = self.hardware_info.clone();
-        let tx = self.tx.clone();
-        let repaint = ctx.clone();
-
-        let handle = self.rt.spawn(async move {
-            run_noun_extraction(cfg, path, local_server, hw, cancel, tx, repaint).await;
-        });
-        self.noun_extract_handle = Some(handle);
-    }
-
-    fn stop_noun_extraction(&mut self) {
-        if !self.is_extracting_nouns {
-            return;
+        if let Some(c) = self.glossary_extract_cancel.take() {
+            c.store(true, Ordering::Relaxed);
         }
         if let Some(c) = self.noun_extract_cancel.take() {
             c.store(true, Ordering::Relaxed);
@@ -1211,9 +1285,10 @@ impl EpubTranslatorApp {
             handle.abort();
         }
         self.is_extracting_nouns = false;
+        self.is_extracting_glossary = false;
         self.push_log(
             LogLevel::Warning,
-            "[고유명사 추출] 사용자 요청으로 추출을 강제 중단했습니다.".to_string(),
+            "[용어집] 사용자 요청으로 추출을 중단했습니다.".to_string(),
         );
         self.push_log(LogLevel::Info, "=".repeat(55));
     }
@@ -1296,9 +1371,15 @@ impl EpubTranslatorApp {
             self.progress = 0.0;
         }
 
+        let work_glossary = self.active_epub_glossary(&path);
         self.push_log(LogLevel::Info, "=".repeat(55));
         self.push_log(LogLevel::Info, "번역 작업을 시작합니다.".to_string());
-        if !self.config.user_note.trim().is_empty() {
+        if !work_glossary.is_empty() {
+            self.push_log(
+                LogLevel::Info,
+                format!("[적용된 용어집] {}개 항목", work_glossary.len()),
+            );
+        } else if !self.config.user_note.trim().is_empty() {
             self.push_log(
                 LogLevel::Info,
                 format!("[적용된 번역 노트]\n{}", self.config.user_note.trim()),
@@ -1307,8 +1388,10 @@ impl EpubTranslatorApp {
         self.push_log(LogLevel::Info, "=".repeat(55));
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let pause_flag = Arc::new(AtomicBool::new(false));
         let (manual_tx, mut manual_rx) = unbounded_channel();
         self.translate_cancel = Some(cancel.clone());
+        self.translate_pause_for_priority = Some(pause_flag.clone());
         self.manual_tx = Some(manual_tx);
         self.current_tok_per_sec = None;
         self.manual_retrying = false;
@@ -1323,9 +1406,11 @@ impl EpubTranslatorApp {
             run_translation_pipeline(
                 cfg,
                 doc_lock,
+                work_glossary,
                 local_server,
                 hw,
                 cancel,
+                pause_flag,
                 &mut manual_rx,
                 tx,
                 repaint,
@@ -1559,6 +1644,17 @@ impl EpubTranslatorApp {
                         "하단에서 직접 입력하거나 재번역할 수 있습니다.".to_string(),
                     );
                 }
+                WorkerEvent::TranslationPausedForPriority => {
+                    self.is_translating = false;
+                    self.current_tok_per_sec = None;
+                    self.translate_pause_for_priority = None;
+                    self.manual_retrying = false;
+                    self.pending_manual = None;
+                    self.manual_tx = None;
+                    if let Some(pending) = self.pending_priority_illustration.take() {
+                        self.spawn_priority_illustration(ctx, pending);
+                    }
+                }
                 WorkerEvent::TranslationFinished {
                     output_path,
                     cancelled,
@@ -1566,9 +1662,15 @@ impl EpubTranslatorApp {
                 } => {
                     self.is_translating = false;
                     self.current_tok_per_sec = None;
+                    self.translate_pause_for_priority = None;
                     self.manual_retrying = false;
                     self.pending_manual = None;
                     self.manual_tx = None;
+
+                    if let Some(pending) = self.pending_priority_illustration.take() {
+                        self.spawn_priority_illustration(ctx, pending);
+                        continue;
+                    }
 
                     if self.refresh_after_cancel {
                         self.refresh_after_cancel = false;
@@ -1936,6 +2038,15 @@ impl EpubTranslatorApp {
                             self.set_reader_toast(ctx, format!("삽화 번역 실패: {e}"), true);
                         }
                     }
+                    if self.resume_after_priority_illustration {
+                        self.resume_after_priority_illustration = false;
+                        self.push_log(
+                            LogLevel::Info,
+                            "[삽화] 우선 번역 완료 · 중단 지점부터 번역을 재개합니다."
+                                .to_string(),
+                        );
+                        self.start_translation(ctx, true);
+                    }
                 }
                 WorkerEvent::EpubIllustrationsFinished {
                     done_count,
@@ -2170,7 +2281,14 @@ impl EpubTranslatorApp {
                     entries,
                     error,
                 } => {
+                    self.glossary_extract_cancel = None;
+                    self.noun_extract_cancel = None;
+                    self.noun_extract_handle = None;
+                    if !self.is_extracting_glossary && !self.is_extracting_nouns {
+                        continue;
+                    }
                     self.is_extracting_glossary = false;
+                    self.is_extracting_nouns = false;
                     if !entries.is_empty() {
                         if let Some(w) = self.works.iter_mut().find(|w| w.id == work_id) {
                             let added = library::merge_glossary_entries(&mut w.glossary, entries);
@@ -2179,9 +2297,19 @@ impl EpubTranslatorApp {
                                 LogLevel::Success,
                                 format!("[용어집] {added}개 항목 추가됨"),
                             );
+                            self.set_reader_toast(
+                                ctx,
+                                format!("용어집 {added}개 항목 추가됨"),
+                                false,
+                            );
                         }
                     } else if let Some(e) = error {
                         self.notice_modal = Some(("용어집 추출".to_string(), e));
+                    } else {
+                        self.push_log(
+                            LogLevel::Info,
+                            "[용어집] 새로 추가할 항목이 없습니다.".to_string(),
+                        );
                     }
                 }
             }
@@ -2236,6 +2364,7 @@ impl EpubTranslatorApp {
             return;
         }
         self.retranslating_sent = Some((filename.clone(), sent_id.clone()));
+        let work_glossary = self.active_epub_glossary(&doc_lock.read().unwrap().source_path);
         let cfg = self.config.clone();
         let local_server = self.local_server.clone();
         let hw = self.hardware_info.clone();
@@ -2245,6 +2374,7 @@ impl EpubTranslatorApp {
             let result = retranslate_single_sentence(
                 cfg,
                 doc_lock,
+                work_glossary,
                 local_server,
                 hw,
                 filename.clone(),
@@ -2267,6 +2397,7 @@ impl EpubTranslatorApp {
         if self.is_translating
             || self.is_translating_epub_images
             || self.is_extracting_nouns
+            || self.is_extracting_glossary
             || self.novel_is_translating
             || self.batch_progress.is_some()
         {
@@ -2284,10 +2415,16 @@ impl EpubTranslatorApp {
     }
 
     fn stop_all_background_work(&mut self) {
+        self.resume_after_priority_illustration = false;
+        self.pending_priority_illustration = None;
+        self.translate_pause_for_priority = None;
         if let Some(c) = &self.translate_cancel {
             c.store(true, Ordering::Relaxed);
         }
         if let Some(c) = self.epub_img_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.glossary_extract_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
         if let Some(c) = self.noun_extract_cancel.take() {
@@ -2305,8 +2442,9 @@ impl EpubTranslatorApp {
         self.is_translating = false;
         self.is_translating_epub_images = false;
         self.is_extracting_nouns = false;
-        self.novel_is_translating = false;
+        self.is_extracting_glossary = false;
         self.batch_progress = None;
+        self.novel_is_translating = false;
     }
 
     fn start_preview_web_work(&mut self, ctx: &egui::Context) {
@@ -2618,18 +2756,49 @@ impl EpubTranslatorApp {
     }
 
     fn start_extract_novel_glossary(&mut self, ctx: &egui::Context, work_id: String) {
+        if self.is_extracting_glossary || self.is_extracting_nouns {
+            return;
+        }
         let Some(work) = self.works.iter().find(|w| w.id == work_id).cloned() else {
             return;
         };
+        self.persist_config();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.glossary_extract_cancel = Some(cancel.clone());
         self.is_extracting_glossary = true;
         let cfg = self.config.clone();
         let local_server = self.local_server.clone();
         let hw = self.hardware_info.clone();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
-        self.rt.spawn(async move {
-            let _ = extract_novel_glossary(cfg, work, local_server, hw, tx, repaint).await;
-        });
+        if work.site_kind == WebSiteKind::Epub {
+            let Some(epub_path) = work.epub_path.clone() else {
+                self.is_extracting_glossary = false;
+                self.glossary_extract_cancel = None;
+                return;
+            };
+            self.is_extracting_nouns = true;
+            self.noun_extract_cancel = Some(cancel.clone());
+            self.push_log(LogLevel::Info, "=".repeat(35));
+            let handle = self.rt.spawn(async move {
+                run_epub_glossary_extraction(
+                    cfg,
+                    work_id,
+                    epub_path,
+                    local_server,
+                    hw,
+                    cancel,
+                    tx,
+                    repaint,
+                )
+                .await;
+            });
+            self.noun_extract_handle = Some(handle);
+        } else {
+            self.rt.spawn(async move {
+                extract_novel_glossary(cfg, work, local_server, hw, cancel, tx, repaint).await;
+            });
+        }
     }
 
     fn export_active_novel_txt(&mut self) {
@@ -2837,6 +3006,9 @@ impl eframe::App for EpubTranslatorApp {
         if let Some(c) = self.local_load_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
+        if let Some(c) = self.glossary_extract_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
         if let Some(c) = self.novel_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
@@ -2909,6 +3081,7 @@ impl eframe::App for EpubTranslatorApp {
             && (self.is_translating
                 || self.is_translating_epub_images
                 || self.is_extracting_nouns
+                || self.is_extracting_glossary
                 || self.novel_is_translating
                 || self.batch_progress.is_some())
             && !self.close_confirm_open
@@ -2949,7 +3122,7 @@ impl eframe::App for EpubTranslatorApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // Close button
                         let (close_rect, close_resp) =
-                            ui.allocate_exact_size(Vec2::new(32.0, 26.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                         if close_resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
@@ -2960,8 +3133,12 @@ impl eframe::App for EpubTranslatorApp {
                         );
                         ui.painter().rect_filled(
                             close_rect,
-                            CornerRadius::same(RADIUS_PILL),
-                            lerp_color(Color32::TRANSPARENT, Color32::from_rgb(0xB8, 0x3B, 0x3B), close_t),
+                            CornerRadius::same(RADIUS_CONTROL),
+                            lerp_color(
+                                Color32::TRANSPARENT,
+                                Color32::from_rgb(0xB8, 0x3B, 0x3B),
+                                close_t,
+                            ),
                         );
                         paint_svg_in_rect(
                             ui,
@@ -2974,9 +3151,11 @@ impl eframe::App for EpubTranslatorApp {
                             self.request_app_close(ctx);
                         }
 
+                        ui.add_space(4.0);
+
                         // Minimize button
                         let (min_rect, min_resp) =
-                            ui.allocate_exact_size(Vec2::new(30.0, 26.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                         if min_resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
@@ -2987,7 +3166,7 @@ impl eframe::App for EpubTranslatorApp {
                         );
                         ui.painter().rect_filled(
                             min_rect,
-                            CornerRadius::same(RADIUS_PILL),
+                            CornerRadius::same(RADIUS_CONTROL),
                             lerp_color(Color32::TRANSPARENT, BG_RAISED, min_t),
                         );
                         paint_svg_in_rect(
@@ -3006,7 +3185,7 @@ impl eframe::App for EpubTranslatorApp {
                         // Log drawer toggle
                         let log_vis = self.is_log_visible();
                         let (log_rect, log_resp) =
-                            ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                         if log_resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
@@ -3017,8 +3196,11 @@ impl eframe::App for EpubTranslatorApp {
                         } else {
                             Color32::TRANSPARENT
                         };
-                        ui.painter()
-                            .rect_filled(log_rect, CornerRadius::same(RADIUS_PILL), log_bg);
+                        ui.painter().rect_filled(
+                            log_rect,
+                            CornerRadius::same(RADIUS_CONTROL),
+                            log_bg,
+                        );
                         paint_svg_in_rect(
                             ui,
                             log_rect,
@@ -3035,7 +3217,10 @@ impl eframe::App for EpubTranslatorApp {
 
                         ui.add_space(6.0);
 
-                        if self.is_translating || self.is_extracting_nouns {
+                        if self.is_translating
+                            || self.is_extracting_nouns
+                            || self.is_extracting_glossary
+                        {
                             status_dot_label(
                                 ui,
                                 if self.is_translating {
@@ -3134,7 +3319,6 @@ impl eframe::App for EpubTranslatorApp {
 
                 let nav_items = [
                     (MainView::Library, IconKind::NavLibrary, "서재", false),
-                    (MainView::Reader, IconKind::NavReader, "읽기", false),
                     (MainView::Edit, IconKind::NavEdit, "수정", false),
                     (MainView::Settings, IconKind::NavSettings, "설정", false),
                     (
@@ -3153,7 +3337,8 @@ impl eframe::App for EpubTranslatorApp {
                 for (tab, icon, label, dot) in nav_items {
                     let locked_during_translate =
                         self.is_translating && matches!(tab, MainView::Edit | MainView::Settings);
-                    let is_sel = self.active_tab == tab;
+                    let is_sel = self.active_tab == tab
+                        || (tab == MainView::Library && self.active_tab == MainView::Reader);
                     let (resp, rect) = nav_item(
                         ui,
                         label,
@@ -3774,7 +3959,13 @@ impl eframe::App for EpubTranslatorApp {
                                 work: novel_work,
                             })
                         } else {
-                            epub_doc.as_ref().map(ActiveReaderDoc::Epub)
+                            epub_doc.as_ref().map(|d| {
+                                let src = d.read().unwrap().source_path.clone();
+                                ActiveReaderDoc::Epub {
+                                    doc: d,
+                                    work_id: self.active_epub_work_id(&src),
+                                }
+                            })
                         };
                         let cp_src = if novel_doc.is_none()
                             && !self.active_reader_is_standalone
@@ -3972,6 +4163,8 @@ impl eframe::App for EpubTranslatorApp {
                                             .await;
                                         });
                                     } else if let Some(doc_lock) = epub_doc.clone() {
+                                        let doc_src = doc_lock.read().unwrap().source_path.clone();
+                                        let work_glossary = self.active_epub_glossary(&doc_src);
                                         let src_p = self.selected_file.clone();
                                         let cfg = self.config.clone();
                                         let srv = self.local_server.clone();
@@ -3980,8 +4173,16 @@ impl eframe::App for EpubTranslatorApp {
                                         let rep = ctx.clone();
                                         self.rt.spawn(async move {
                                             retranslate_epub_paragraph(
-                                                cfg, doc_lock, src_p, srv, hw, filename, tag_id,
-                                                tx, rep,
+                                                cfg,
+                                                doc_lock,
+                                                work_glossary,
+                                                src_p,
+                                                srv,
+                                                hw,
+                                                filename,
+                                                tag_id,
+                                                tx,
+                                                rep,
                                             )
                                             .await;
                                         });
@@ -4002,28 +4203,38 @@ impl eframe::App for EpubTranslatorApp {
                                                 tp.is_file().then_some(tp)
                                             }
                                         };
-                                        self.translating_image =
-                                            Some((filename.clone(), el_idx));
-                                        let cfg = self.config.clone();
-                                        let srv = self.local_server.clone();
-                                        let hw = self.hardware_info.clone();
-                                        let tx = self.tx.clone();
-                                        let rep = ctx.clone();
-                                        self.rt.spawn(async move {
-                                            retranslate_single_illustration(
-                                                cfg,
+                                        if self.is_translating {
+                                            self.pending_priority_illustration = Some((
                                                 doc_lock,
                                                 src_p,
                                                 persist_epub,
-                                                srv,
-                                                hw,
-                                                filename,
+                                                filename.clone(),
                                                 el_idx,
-                                                tx,
-                                                rep,
-                                            )
-                                            .await;
-                                        });
+                                            ));
+                                            self.translating_image = Some((filename, el_idx));
+                                            self.resume_after_priority_illustration = true;
+                                            if let Some(p) = &self.translate_pause_for_priority {
+                                                p.store(true, Ordering::Relaxed);
+                                            }
+                                            if let Some(c) = &self.translate_cancel {
+                                                c.store(true, Ordering::Relaxed);
+                                            }
+                                            self.push_log(
+                                                LogLevel::Info,
+                                                "[삽화] 진행 중인 번역을 잠시 멈추고 선택한 삽화를 우선 번역합니다."
+                                                    .to_string(),
+                                            );
+                                            self.set_reader_toast(
+                                                ctx,
+                                                "번역 일시 중지 · 삽화 우선 번역 중...".to_string(),
+                                                false,
+                                            );
+                                        } else {
+                                            self.spawn_priority_illustration(
+                                                ctx,
+                                                (doc_lock, src_p, persist_epub, filename, el_idx),
+                                            );
+                                        }
                                     }
                                 }
                                 ReaderAction::SaveIllustrationCaption {
@@ -4078,6 +4289,9 @@ impl eframe::App for EpubTranslatorApp {
                                         }
                                     } else {
                                         self.refresh_after_cancel = false;
+                                        self.resume_after_priority_illustration = false;
+                                        self.pending_priority_illustration = None;
+                                        self.translate_pause_for_priority = None;
                                         if let Some(c) = &self.translate_cancel {
                                             c.store(true, Ordering::Relaxed);
                                         }
@@ -4221,6 +4435,9 @@ impl eframe::App for EpubTranslatorApp {
                                 }
                                 LibraryAction::StopEpubTranslation => {
                                     self.refresh_after_cancel = false;
+                                    self.resume_after_priority_illustration = false;
+                                    self.pending_priority_illustration = None;
+                                    self.translate_pause_for_priority = None;
                                     if let Some(c) = &self.translate_cancel {
                                         c.store(true, Ordering::Relaxed);
                                     }
@@ -4254,20 +4471,7 @@ impl eframe::App for EpubTranslatorApp {
                                         );
                                     }
                                 }
-                                LibraryAction::ExtractEpubNouns(wid) => {
-                                    if let Some(p) = self
-                                        .works
-                                        .iter()
-                                        .find(|w| w.id == wid)
-                                        .and_then(|w| w.epub_path.clone())
-                                    {
-                                        if self.selected_file.as_ref() != Some(&p) {
-                                            self.select_translate_file(p);
-                                        }
-                                        self.start_noun_extraction(ctx);
-                                    }
-                                }
-                                LibraryAction::StopEpubNounExtraction => {
+                                LibraryAction::StopGlossaryExtraction => {
                                     self.stop_noun_extraction();
                                 }
                                 LibraryAction::OpenEpubDirectEdit(_wid) => {
@@ -4941,6 +5145,9 @@ impl Drop for EpubTranslatorApp {
             c.store(true, Ordering::Relaxed);
         }
         if let Some(c) = self.local_load_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = self.glossary_extract_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
         if let Some(c) = self.novel_cancel.take() {
