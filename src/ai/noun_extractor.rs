@@ -3,8 +3,8 @@ use crate::ai::engine::estimate_tokens;
 use crate::ai::gemini::{build_http_client, generate_content_text};
 use crate::ai::hardware::HardwareInfo;
 use crate::ai::local_llm::{
-    detect_llama_server_exe, resolve_active_model_path, resolve_models_dir, scan_gguf_files,
-    LocalServerManager,
+    detect_llama_server_exe, resolve_active_model_path, resolve_mmproj_for_model, resolve_models_dir,
+    scan_gguf_files, LocalServerManager,
 };
 use crate::ai::openai_compat::generate_openai_compat_text;
 use crate::ai::rate_limit::KeyPool;
@@ -176,12 +176,14 @@ pub async fn run_noun_extraction(
                 repaint.request_repaint();
                 return;
             };
+            let mmproj = resolve_mmproj_for_model(&cfg.local, &path, &scanned);
             let port = if let Some(p) = local_server
                 .loaded_port_for(
                     &path,
                     &exe_path,
                     cfg.local.context_size,
                     cfg.local.gpu_layers,
+                    mmproj.as_deref(),
                 )
                 .await
             {

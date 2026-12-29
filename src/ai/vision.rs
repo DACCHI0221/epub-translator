@@ -1,8 +1,8 @@
 use crate::ai::gemini::{call_gemini_vision, GeminiCallError};
 use crate::ai::hardware::HardwareInfo;
 use crate::ai::local_llm::{
-    detect_llama_server_exe, resolve_active_model_path, resolve_models_dir, scan_gguf_files,
-    LocalServerManager,
+    detect_llama_server_exe, resolve_active_model_path, resolve_mmproj_for_model, resolve_models_dir,
+    scan_gguf_files, LocalServerManager,
 };
 use crate::ai::openai_compat::call_openai_vision;
 use crate::models::{ApiProvider, AppConfig, TranslationProvider, WorkerEvent};
@@ -83,7 +83,12 @@ pub fn parse_vision_response(raw: &str) -> Option<String> {
             c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '.' | '[' | ']' | '(' | ')')
         })
         .to_ascii_uppercase();
-    if normalized_marker.is_empty() || normalized_marker == "NO_TEXT" {
+    if normalized_marker.is_empty()
+        || normalized_marker == "NO_TEXT"
+        || normalized_marker == "NO TEXT"
+        || normalized_marker == "텍스트 없음"
+        || normalized_marker == "번역할 텍스트 없음"
+    {
         return None;
     }
 
@@ -170,25 +175,42 @@ pub async fn translate_illustration_text(
     let raw_res: Result<String, GeminiCallError> = match cfg.translation_provider {
         TranslationProvider::Api => match cfg.api_provider {
             ApiProvider::Gemini => {
-                let profile = cfg
-                    .active_model_profiles()
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| "활성화된 Gemini 모델이 없습니다.".to_string())?;
+                let profiles = cfg.active_model_profiles();
+                if profiles.is_empty() {
+                    return Err("활성화된 Gemini 모델이 없습니다.".to_string());
+                }
                 let api_key = cfg
                     .api_keys
                     .first()
                     .ok_or_else(|| "등록된 Gemini API 키가 없습니다.".to_string())?;
-                call_gemini_vision(
-                    client,
-                    api_key,
-                    &profile.id,
-                    VISION_SYSTEM_PROMPT,
-                    &user_prompt,
-                    &jpeg_b64,
-                    cancel,
-                )
-                .await
+                let mut last_err = None;
+                let mut got = None;
+                for profile in profiles.iter().take(3) {
+                    match call_gemini_vision(
+                        client,
+                        api_key,
+                        &profile.id,
+                        VISION_SYSTEM_PROMPT,
+                        &user_prompt,
+                        &jpeg_b64,
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(t) => {
+                            got = Some(t);
+                            break;
+                        }
+                        Err(GeminiCallError::Cancelled) => return Err("취소됨".to_string()),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                match got {
+                    Some(t) => Ok(t),
+                    None => Err(last_err.unwrap_or_else(|| {
+                        GeminiCallError::Fatal("비전 모델 호출 실패".to_string())
+                    })),
+                }
             }
             ApiProvider::ChatGpt => {
                 let api_key = cfg
@@ -222,15 +244,32 @@ pub async fn translate_illustration_text(
                 let exe_path = detect_llama_server_exe(&cfg.local.llama_server_path)
                     .ok_or_else(|| "llama-server.exe를 찾지 못했습니다.".to_string())?;
                 let scanned = scan_gguf_files(&resolve_models_dir(&cfg.local));
-                let (path, label, is_moe, size_gb) =
-                    resolve_active_model_path(&cfg.local, &scanned)
-                        .ok_or_else(|| "선택된 로컬 GGUF 모델 파일이 없습니다.".to_string())?;
+                let active_res = resolve_active_model_path(&cfg.local, &scanned);
+                let (path, label, is_moe, size_gb) = if let Some(v) = active_res {
+                    v
+                } else if let Some((_, p, lbl, _)) = local_server.active_loaded_endpoint().await {
+                    let sz = std::fs::metadata(&p)
+                        .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
+                        .unwrap_or(6.0);
+                    let low = lbl.to_ascii_lowercase();
+                    (p, lbl, low.contains("a4b") || low.contains("moe"), sz)
+                } else {
+                    return Err("선택된 로컬 GGUF 모델 파일이 없습니다.".to_string());
+                };
+                let expected_mmproj = resolve_mmproj_for_model(&cfg.local, &path, &scanned);
+                if expected_mmproj.is_none() {
+                    return Ok(VisionOutcome::Skipped(
+                        "선택된 로컬 모델에 비전 프로젝터(mmproj)가 없습니다. Gemma 4 (E4B/12B/26B/31B)를 사용하세요."
+                            .to_string(),
+                    ));
+                }
                 let port = if let Some(p) = local_server
                     .loaded_port_for(
                         &path,
                         &exe_path,
                         cfg.local.context_size,
                         cfg.local.gpu_layers,
+                        expected_mmproj.as_deref(),
                     )
                     .await
                 {

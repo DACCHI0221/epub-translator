@@ -8,8 +8,8 @@ use crate::ai::engine::{
 use crate::ai::gemini::{build_http_client, call_gemini_stream, FinishCategory, GeminiCallError};
 use crate::ai::hardware::HardwareInfo;
 use crate::ai::local_llm::{
-    detect_llama_server_exe, resolve_active_model_path, resolve_models_dir, scan_gguf_files,
-    LocalServerManager,
+    detect_llama_server_exe, resolve_active_model_path, resolve_mmproj_for_model, resolve_models_dir,
+    scan_gguf_files, LocalServerManager,
 };
 use crate::ai::openai_compat::call_openai_compat_stream;
 use crate::ai::rate_limit::KeyPool;
@@ -262,14 +262,27 @@ pub async fn retranslate_single_sentence(
                     .ok_or_else(|| "llama-server.exe를 찾지 못했습니다.".to_string())?;
                 let scanned = scan_gguf_files(&resolve_models_dir(&cfg.local));
                 let (path, label, is_moe, size_gb) =
-                    resolve_active_model_path(&cfg.local, &scanned)
-                        .ok_or_else(|| "선택된 로컬 GGUF 모델 파일이 없습니다.".to_string())?;
+                    if let Some(v) = resolve_active_model_path(&cfg.local, &scanned) {
+                        v
+                    } else if let Some((_, p, lbl, _)) =
+                        local_server.active_loaded_endpoint().await
+                    {
+                        let sz = std::fs::metadata(&p)
+                            .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
+                            .unwrap_or(6.0);
+                        let low = lbl.to_ascii_lowercase();
+                        (p, lbl, low.contains("a4b") || low.contains("moe"), sz)
+                    } else {
+                        return Err("선택된 로컬 GGUF 모델 파일이 없습니다.".to_string());
+                    };
+                let mmproj = resolve_mmproj_for_model(&cfg.local, &path, &scanned);
                 let port = if let Some(p) = local_server
                     .loaded_port_for(
                         &path,
                         &exe_path,
                         cfg.local.context_size,
                         cfg.local.gpu_layers,
+                        mmproj.as_deref(),
                     )
                     .await
                 {
@@ -1422,12 +1435,14 @@ async fn run_generic_backend_pipeline(
                     fail_finish("선택된 로컬 GGUF 모델 파일이 없습니다.".to_string());
                     return;
                 };
+                let mmproj = resolve_mmproj_for_model(&cfg.local, &path, &scanned);
                 let port = if let Some(p) = local_server
                     .loaded_port_for(
                         &path,
                         &exe_path,
                         cfg.local.context_size,
                         cfg.local.gpu_layers,
+                        mmproj.as_deref(),
                     )
                     .await
                 {
@@ -2759,10 +2774,109 @@ pub async fn run_illustration_translation_pass(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn run_standalone_epub_illustrations(
+    cfg: AppConfig,
+    doc_lock: Arc<RwLock<EpubDocument>>,
+    source_path: PathBuf,
+    save_epub_path: Option<PathBuf>,
+    local_server: LocalServerManager,
+    hw: HardwareInfo,
+    cancel: Arc<AtomicBool>,
+    tx: UnboundedSender<WorkerEvent>,
+    repaint: egui::Context,
+) {
+    let total = doc_lock
+        .read()
+        .unwrap()
+        .chapters
+        .iter()
+        .flat_map(|c| c.elements.iter())
+        .filter(|el| matches!(el, ChapterElement::Image { bytes, ocr_translation: None, .. } if !bytes.is_empty()))
+        .count();
+    if total == 0 {
+        let _ = tx.send(WorkerEvent::Log {
+            level: LogLevel::Info,
+            text: "[삽화] 새로 번역할 삽화 이미지가 없습니다.".to_string(),
+        });
+        let _ = tx.send(WorkerEvent::EpubIllustrationsFinished {
+            done_count: 0,
+            total: 0,
+            error: None,
+        });
+        repaint.request_repaint();
+        return;
+    }
+
+    let client = match build_http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(WorkerEvent::EpubIllustrationsFinished {
+                done_count: 0,
+                total,
+                error: Some(e),
+            });
+            repaint.request_repaint();
+            return;
+        }
+    };
+
+    run_illustration_translation_pass(
+        &cfg,
+        &client,
+        &doc_lock,
+        &source_path,
+        &local_server,
+        &hw,
+        &cancel,
+        &tx,
+        &repaint,
+    )
+    .await;
+
+    let done_count = doc_lock
+        .read()
+        .unwrap()
+        .chapters
+        .iter()
+        .flat_map(|c| c.elements.iter())
+        .filter(|el| {
+            matches!(
+                el,
+                ChapterElement::Image {
+                    ocr_translation: Some(t),
+                    ..
+                } if !t.trim().is_empty()
+            )
+        })
+        .count();
+
+    let mut save_err = None;
+    if let Some(out_path) = save_epub_path {
+        let snap = doc_lock.read().unwrap().clone();
+        if let Err(e) = save_epub(&snap, &out_path, &BilingualSaveMode::KeepCurrent, &[]) {
+            save_err = Some(format!("EPUB 저장 실패: {e}"));
+        } else {
+            let _ = tx.send(WorkerEvent::Log {
+                level: LogLevel::Success,
+                text: format!("[삽화] EPUB 반영 완료: {}", out_path.display()),
+            });
+        }
+    }
+
+    let _ = tx.send(WorkerEvent::EpubIllustrationsFinished {
+        done_count,
+        total,
+        error: save_err,
+    });
+    repaint.request_repaint();
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn retranslate_single_illustration(
     cfg: AppConfig,
     doc_lock: Arc<RwLock<EpubDocument>>,
     source_path: PathBuf,
+    persist_epub_path: Option<PathBuf>,
     local_server: LocalServerManager,
     hw: HardwareInfo,
     filename: String,
@@ -2819,6 +2933,15 @@ pub async fn retranslate_single_illustration(
                 }
             }
             save_doc_checkpoint(&doc_lock, &source_path);
+            if let Some(out_path) = persist_epub_path {
+                let snap = doc_lock.read().unwrap().clone();
+                if let Err(e) = save_epub(&snap, &out_path, &BilingualSaveMode::KeepCurrent, &[]) {
+                    let _ = tx.send(WorkerEvent::Log {
+                        level: LogLevel::Warning,
+                        text: format!("[삽화] EPUB 저장 실패: {e}"),
+                    });
+                }
+            }
             Ok(Some(ko))
         }
         Ok(VisionOutcome::NoText) => Ok(None),
@@ -2937,14 +3060,29 @@ where
                     .ok_or_else(|| GeminiCallError::Fatal("llama-server.exe를 찾지 못했습니다.".to_string()))?;
                 let scanned = scan_gguf_files(&resolve_models_dir(&cfg.local));
                 let (path, label, is_moe, size_gb) =
-                    resolve_active_model_path(&cfg.local, &scanned)
-                        .ok_or_else(|| GeminiCallError::Fatal("선택된 로컬 GGUF 모델 파일이 없습니다.".to_string()))?;
+                    if let Some(v) = resolve_active_model_path(&cfg.local, &scanned) {
+                        v
+                    } else if let Some((_, p, lbl, _)) =
+                        local_server.active_loaded_endpoint().await
+                    {
+                        let sz = std::fs::metadata(&p)
+                            .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
+                            .unwrap_or(6.0);
+                        let low = lbl.to_ascii_lowercase();
+                        (p, lbl, low.contains("a4b") || low.contains("moe"), sz)
+                    } else {
+                        return Err(GeminiCallError::Fatal(
+                            "선택된 로컬 GGUF 모델 파일이 없습니다.".to_string(),
+                        ));
+                    };
+                let mmproj = resolve_mmproj_for_model(&cfg.local, &path, &scanned);
                 let port = if let Some(p) = local_server
                     .loaded_port_for(
                         &path,
                         &exe_path,
                         cfg.local.context_size,
                         cfg.local.gpu_layers,
+                        mmproj.as_deref(),
                     )
                     .await
                 {
@@ -3239,6 +3377,97 @@ pub async fn retranslate_epub_paragraph(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn call_novel_backend_once<F>(
+    cfg: &AppConfig,
+    client: &reqwest::Client,
+    local_endpoint: Option<&(String, String)>,
+    local_server: &LocalServerManager,
+    hw: &HardwareInfo,
+    messages: &[crate::ai::engine::PromptMessage],
+    stream: bool,
+    temp_boost: f32,
+    max_tokens: usize,
+    cancel: &Arc<AtomicBool>,
+    tx: &UnboundedSender<WorkerEvent>,
+    repaint: &egui::Context,
+    mut on_delta: F,
+) -> Result<String, GeminiCallError>
+where
+    F: FnMut(&str) -> bool,
+{
+    if cfg.translation_provider == TranslationProvider::Local {
+        let Some((url, model)) = local_endpoint else {
+            return call_active_backend_once(
+                cfg,
+                client,
+                local_server,
+                hw,
+                messages,
+                stream,
+                temp_boost,
+                max_tokens,
+                cancel,
+                tx,
+                repaint,
+                on_delta,
+            )
+            .await;
+        };
+        let temp = (cfg.local.temperature + temp_boost).min(1.2);
+        let out_cap = max_tokens.min(cfg.local.max_output_tokens.clamp(1024, 16384));
+        return call_openai_compat_stream(
+            client,
+            url,
+            None,
+            model,
+            messages,
+            stream,
+            Some(temp),
+            Some(cfg.local.top_p),
+            out_cap,
+            true,
+            None,
+            cancel,
+            |d| on_delta(d),
+            |_| {},
+        )
+        .await
+        .map(|r| r.raw_text);
+    }
+    call_active_backend_once(
+        cfg,
+        client,
+        local_server,
+        hw,
+        messages,
+        stream,
+        temp_boost,
+        max_tokens,
+        cancel,
+        tx,
+        repaint,
+        on_delta,
+    )
+    .await
+}
+
+fn try_plain_single_line_fallback(raw: &str, orig: &str, convert_quotes: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("<main") || trimmed.contains("<p") {
+        return None;
+    }
+    let non_empty_lines = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+    if non_empty_lines == 0 || non_empty_lines > 3 {
+        return None;
+    }
+    let cleaned = apply_quote_style(&clean_ruby_and_parens(trimmed), convert_quotes);
+    if cleaned.trim().is_empty() || is_obviously_untranslated(orig, &cleaned) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn translate_novel_doc_core(
     cfg: &AppConfig,
     doc_lock: &Arc<RwLock<NovelDocument>>,
@@ -3255,24 +3484,101 @@ async fn translate_novel_doc_core(
         let _ = tx.send(WorkerEvent::Log { level, text });
         repaint.request_repaint();
     };
+    let doc_id_early = doc_lock.read().unwrap().id.clone();
+    let fail_now = |msg: String| -> (usize, bool, Option<String>) {
+        emit(LogLevel::Error, format!("[웹/TXT] {msg}"));
+        let _ = tx.send(WorkerEvent::TokenSpeed(None));
+        if emit_finish {
+            let _ = tx.send(WorkerEvent::NovelTranslationFinished {
+                doc_id: doc_id_early.clone(),
+                cancelled: false,
+                error: Some(msg.clone()),
+            });
+            repaint.request_repaint();
+        }
+        (0, false, Some(msg))
+    };
+
     let client = match build_http_client() {
         Ok(c) => c,
-        Err(e) => {
-            if emit_finish {
-                let doc_id = doc_lock.read().unwrap().id.clone();
-                let _ = tx.send(WorkerEvent::NovelTranslationFinished {
-                    doc_id,
-                    cancelled: false,
-                    error: Some(e.clone()),
-                });
-                repaint.request_repaint();
+        Err(e) => return fail_now(e),
+    };
+
+    // Pre-resolve local endpoint ONCE before starting the batch loop
+    let local_endpoint: Option<(String, String)> = match cfg.translation_provider {
+        TranslationProvider::Local => {
+            if cfg.local.use_external_server {
+                let u = cfg.local.external_server_url.trim().to_string();
+                let m = cfg.local.external_model_name.trim().to_string();
+                if u.is_empty() || m.is_empty() {
+                    return fail_now("외부 로컬 서버 URL과 모델명을 입력하세요.".to_string());
+                }
+                Some((u, m))
+            } else {
+                let Some(exe_path) = detect_llama_server_exe(&cfg.local.llama_server_path) else {
+                    return fail_now("llama-server.exe를 찾지 못했습니다.".to_string());
+                };
+                let scanned = scan_gguf_files(&resolve_models_dir(&cfg.local));
+                let (path, label, is_moe, size_gb) =
+                    if let Some(v) = resolve_active_model_path(&cfg.local, &scanned) {
+                        v
+                    } else if let Some((_, p, lbl, _)) =
+                        local_server.active_loaded_endpoint().await
+                    {
+                        let sz = std::fs::metadata(&p)
+                            .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
+                            .unwrap_or(6.0);
+                        let low = lbl.to_ascii_lowercase();
+                        (p, lbl, low.contains("a4b") || low.contains("moe"), sz)
+                    } else {
+                        return fail_now("선택된 로컬 GGUF 모델 파일이 없습니다.".to_string());
+                    };
+                let mmproj = resolve_mmproj_for_model(&cfg.local, &path, &scanned);
+                let port = if let Some(p) = local_server
+                    .loaded_port_for(
+                        &path,
+                        &exe_path,
+                        cfg.local.context_size,
+                        cfg.local.gpu_layers,
+                        mmproj.as_deref(),
+                    )
+                    .await
+                {
+                    p
+                } else {
+                    match local_server
+                        .load_model(
+                            &cfg.local,
+                            hw,
+                            path,
+                            label,
+                            is_moe,
+                            size_gb,
+                            cancel.clone(),
+                            tx.clone(),
+                            repaint.clone(),
+                        )
+                        .await
+                    {
+                        Ok((p, _)) => p,
+                        Err(e) => return fail_now(format!("로컬 모델 로드 실패: {e}")),
+                    }
+                };
+                Some((format!("http://127.0.0.1:{port}/v1"), "local".to_string()))
             }
-            return (0, false, Some(e));
         }
+        TranslationProvider::Cli => {
+            let tool = cfg.cli.tool;
+            if detect_cli_binary(tool, cfg.cli.path_for(tool)).is_none() {
+                return fail_now(format!("{} 실행 파일을 찾지 못했습니다.", tool.label()));
+            }
+            None
+        }
+        TranslationProvider::Api => None,
     };
 
     let style = style_override.unwrap_or(&cfg.style);
-    let (doc_id, items) = {
+    let (doc_id, doc_title, items) = {
         let doc = doc_lock.read().unwrap();
         let mut list = Vec::new();
         for p in &doc.paragraphs {
@@ -3283,7 +3589,7 @@ async fn translate_novel_doc_core(
                 list.push((s.sent_id.clone(), s.orig_raw.clone(), s.status, s.trans.clone()));
             }
         }
-        (doc.id.clone(), list)
+        (doc.id.clone(), doc.title.clone(), list)
     };
     let total = items.len();
     let originals: Vec<String> = items.iter().map(|(_, o, _, _)| compress_repetition(o)).collect();
@@ -3301,16 +3607,38 @@ async fn translate_novel_doc_core(
         }
     }
 
-    let (max_chunk_tokens, prev_limit, next_limit) = active_chunk_and_context(cfg);
+    emit(
+        LogLevel::Info,
+        format!(
+            "[웹/TXT] 번역 시작 ({doc_title} · 총 {total}줄 · 완료 {done_count}줄 · 방식: {})",
+            cfg.active_backend_summary()
+        ),
+    );
+
+    let (max_chunk_tokens, base_prev_limit, base_next_limit) = active_chunk_and_context(cfg);
     let mut line_attempts = vec![0u8; total];
+    let mut deferred_indices: Vec<usize> = Vec::new();
     let mut consecutive_errors = 0usize;
+    let mut zero_parse_streak = 0usize;
+    let mut retry_max_lines: Option<usize> = None;
+    let mut batch_num = 0usize;
     let mut last_error: Option<String> = None;
 
     while !skip.is_all_done() && !cancel.load(Ordering::Relaxed) {
-        let chunk = skip.build_chunk(&originals, max_chunk_tokens);
+        let mut chunk = skip.build_chunk(&originals, max_chunk_tokens);
+        if let Some(max_l) = retry_max_lines {
+            chunk.truncate(max_l.max(1));
+        }
         if chunk.is_empty() {
             break;
         }
+        batch_num += 1;
+
+        let (prev_limit, next_limit) = if zero_parse_streak > 0 {
+            (0, 0)
+        } else {
+            (base_prev_limit, base_next_limit)
+        };
         let first_idx = chunk[0].0;
         let last_idx = chunk.last().map(|&(i, _)| i).unwrap_or(first_idx);
         let mut prev_pairs = Vec::new();
@@ -3322,7 +3650,9 @@ async fn translate_novel_doc_core(
                 }
                 let sid = &items[pi].0;
                 if let Some(tr) = doc.paragraphs.iter().flat_map(|p| p.sentences.iter()).find(|s| {
-                    &s.sent_id == sid && s.status == SentenceStatus::Completed && !s.trans.trim().is_empty()
+                    &s.sent_id == sid
+                        && s.status == SentenceStatus::Completed
+                        && !s.trans.trim().is_empty()
                 }) {
                     prev_pairs.push((originals[pi].clone(), tr.trans.clone()));
                     if prev_pairs.len() >= prev_limit {
@@ -3351,6 +3681,15 @@ async fn translate_novel_doc_core(
         let (messages, ctx_cnt) =
             build_translation_prompt(&note, style, &prev_pairs, &batch_lines, &lookahead, false);
 
+        emit(
+            LogLevel::Info,
+            format!(
+                "\n[배치 {batch_num}] {} · {}줄",
+                cfg.active_backend_summary(),
+                chunk.len()
+            ),
+        );
+
         let mut parser = XmlLineStreamParser::new(ctx_cnt);
         let mut completed_in_call = 0usize;
         let mut seq_cursor = 0usize;
@@ -3366,7 +3705,9 @@ async fn translate_novel_doc_core(
                             r
                         }
                         None => {
-                            while seq_cursor < chunk.len() && done_in_batch.contains(&chunk[seq_cursor].0) {
+                            while seq_cursor < chunk.len()
+                                && done_in_batch.contains(&chunk[seq_cursor].0)
+                            {
                                 seq_cursor += 1;
                             }
                             let r = seq_cursor;
@@ -3381,7 +3722,8 @@ async fn translate_novel_doc_core(
                         continue;
                     }
                     let (ref sid, ref orig, _, _) = items[global_idx];
-                    let cleaned = apply_quote_style(&clean_ruby_and_parens(&text), style.convert_quotes);
+                    let cleaned =
+                        apply_quote_style(&clean_ruby_and_parens(&text), style.convert_quotes);
                     if is_obviously_untranslated(orig, &cleaned) {
                         continue;
                     }
@@ -3389,7 +3731,17 @@ async fn translate_novel_doc_core(
                     done_in_batch.insert(global_idx);
                     completed_in_call += 1;
                     done_count += 1;
-                    doc_lock.write().unwrap().update_sentence(sid, cleaned, false);
+                    doc_lock.write().unwrap().update_sentence(sid, cleaned.clone(), false);
+                    let idx_str = format!("[{done_count}/{total}]");
+                    let pad = " ".repeat(idx_str.len());
+                    let _ = tx.send(WorkerEvent::Log {
+                        level: LogLevel::Info,
+                        text: format!("{idx_str} [원문] {orig}"),
+                    });
+                    let _ = tx.send(WorkerEvent::Log {
+                        level: LogLevel::Success,
+                        text: format!("{pad} [번역] {cleaned}"),
+                    });
                     let _ = tx.send(WorkerEvent::NovelSentenceUpdated {
                         doc_id: doc_id.clone(),
                         sent_id: sid.clone(),
@@ -3405,14 +3757,22 @@ async fn translate_novel_doc_core(
             true
         };
 
-        let call_res = call_active_backend_once(
+        let temp_boost = if cfg.translation_provider == TranslationProvider::Local
+            && zero_parse_streak > 0
+        {
+            0.12 * (zero_parse_streak.min(3) as f32)
+        } else {
+            0.0
+        };
+        let call_res = call_novel_backend_once(
             cfg,
             &client,
+            local_endpoint.as_ref(),
             local_server,
             hw,
             &messages,
             true,
-            0.0,
+            temp_boost,
             8192,
             cancel,
             tx,
@@ -3426,28 +3786,111 @@ async fn translate_novel_doc_core(
         speed_meter.finish_batch(tx, repaint);
 
         match call_res {
-            Ok(_) => {
+            Ok(ref raw_text) => {
                 consecutive_errors = 0;
                 let tail = parser.finish();
                 if !tail.is_empty() {
                     apply_events(tail);
                 }
-                for &(global_idx, _) in &chunk {
-                    if !done_in_batch.contains(&global_idx) {
-                        line_attempts[global_idx] = line_attempts[global_idx].saturating_add(1);
-                        if line_attempts[global_idx] >= 3 {
-                            let sid = &items[global_idx].0;
-                            doc_lock.write().unwrap().mark_sentence_status(sid, SentenceStatus::Failed);
-                            skip.mark_done(global_idx);
+                if completed_in_call == 0 && chunk.len() == 1 {
+                    let global_idx = chunk[0].0;
+                    let (ref sid, ref orig, _, _) = items[global_idx];
+                    if let Some(cleaned) =
+                        try_plain_single_line_fallback(raw_text, orig, style.convert_quotes)
+                    {
+                        skip.mark_done(global_idx);
+                        done_in_batch.insert(global_idx);
+                        completed_in_call += 1;
+                        done_count += 1;
+                        doc_lock.write().unwrap().update_sentence(sid, cleaned.clone(), false);
+                        emit(LogLevel::Success, format!("[{done_count}/{total}] [번역] {cleaned}"));
+                        let _ = tx.send(WorkerEvent::NovelSentenceUpdated {
+                            doc_id: doc_id.clone(),
+                            sent_id: sid.clone(),
+                        });
+                    }
+                }
+
+                if completed_in_call == 0 {
+                    zero_parse_streak += 1;
+                    let preview: String = raw_text
+                        .chars()
+                        .take(120)
+                        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                        .collect();
+                    emit(
+                        LogLevel::Warning,
+                        format!(
+                            "[경고] 응답에서 번역 줄을 파싱하지 못했습니다 (수신 {}자): {preview}",
+                            raw_text.chars().count()
+                        ),
+                    );
+                    if chunk.len() > 2 && zero_parse_streak < 6 {
+                        let next_cap = (chunk.len() / 2).max(1);
+                        retry_max_lines = Some(next_cap);
+                        emit(
+                            LogLevel::Info,
+                            format!(
+                                " └─ 문맥 제거 후 청크 축소 재시도 ({}줄 → {next_cap}줄)",
+                                chunk.len()
+                            ),
+                        );
+                        continue;
+                    }
+                    let mut moved_any = false;
+                    for &(global_idx, _) in &chunk {
+                        if !done_in_batch.contains(&global_idx) {
+                            line_attempts[global_idx] = line_attempts[global_idx].saturating_add(1);
+                            if line_attempts[global_idx] >= 3 {
+                                deferred_indices.push(global_idx);
+                                skip.mark_done(global_idx);
+                                moved_any = true;
+                            }
+                        }
+                    }
+                    if moved_any {
+                        zero_parse_streak = 0;
+                        retry_max_lines = None;
+                    }
+                } else {
+                    zero_parse_streak = 0;
+                    retry_max_lines = None;
+                    for &(global_idx, _) in &chunk {
+                        if !done_in_batch.contains(&global_idx) {
+                            line_attempts[global_idx] = line_attempts[global_idx].saturating_add(1);
+                            if line_attempts[global_idx] >= 3 {
+                                deferred_indices.push(global_idx);
+                                skip.mark_done(global_idx);
+                            }
                         }
                     }
                 }
             }
-            Err(GeminiCallError::Cancelled) => break,
+            Err(GeminiCallError::Cancelled) => {
+                emit(LogLevel::Warning, "[웹/TXT] 사용자 요청으로 중단됨".to_string());
+                break;
+            }
+            Err(GeminiCallError::Fatal(msg)) | Err(GeminiCallError::DailyQuota(msg)) => {
+                emit(LogLevel::Error, format!("[오류] 번역 중단: {msg}"));
+                last_error = Some(msg);
+                break;
+            }
+            Err(GeminiCallError::RateLimited(msg)) => {
+                consecutive_errors += 1;
+                emit(LogLevel::Warning, format!("[요청 제한] 6초 대기: {msg}"));
+                last_error = Some(msg);
+                if consecutive_errors >= 5 || sleep_cancelable(Duration::from_secs(6), cancel).await
+                {
+                    break;
+                }
+            }
             Err(e) => {
                 consecutive_errors += 1;
                 let msg = format!("{e:?}");
-                emit(LogLevel::Warning, format!("[웹/TXT] 호출 오류 ({consecutive_errors}/4): {msg}"));
+                emit(
+                    LogLevel::Warning,
+                    format!("[웹/TXT] 호출 오류 ({consecutive_errors}/4): {msg}"),
+                );
                 last_error = Some(msg);
                 if consecutive_errors >= 4 {
                     break;
@@ -3461,6 +3904,79 @@ async fn translate_novel_doc_core(
         if completed_in_call > 0 {
             let snapshot = doc_lock.read().unwrap().clone();
             let _ = library::save_cached_episode(&snapshot);
+        }
+    }
+
+    // Stage 2: solo recovery for deferred lines (no context, mild temp boost, plain-text fallback)
+    if !cancel.load(Ordering::Relaxed) && !deferred_indices.is_empty() {
+        emit(
+            LogLevel::Info,
+            format!("\n[웹/TXT] 미완료 {}문장 단독 복구 시도", deferred_indices.len()),
+        );
+        for global_idx in deferred_indices {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let (ref sid, ref orig, _, _) = items[global_idx];
+            let relevant = library::select_relevant_glossary(work_glossary, orig, 20);
+            let note = format_glossary_note(&relevant, &cfg.user_note);
+            let (messages, ctx_cnt) =
+                build_translation_prompt(&note, style, &[], &[originals[global_idx].clone()], &[], false);
+            let mut parser = XmlLineStreamParser::new(ctx_cnt);
+            let mut parsed: Option<String> = None;
+            let res = call_novel_backend_once(
+                cfg,
+                &client,
+                local_endpoint.as_ref(),
+                local_server,
+                hw,
+                &messages,
+                false,
+                0.2,
+                2048,
+                cancel,
+                tx,
+                repaint,
+                |d| {
+                    for ev in parser.feed_chunk(d) {
+                        if let StreamLineEvent::Translated { text, .. } = ev {
+                            if parsed.is_none() {
+                                parsed = Some(text);
+                            }
+                        }
+                    }
+                    true
+                },
+            )
+            .await;
+            if let Ok(ref raw_text) = res {
+                if parsed.is_none() {
+                    for ev in parser.finish() {
+                        if let StreamLineEvent::Translated { text, .. } = ev {
+                            parsed = Some(text);
+                            break;
+                        }
+                    }
+                }
+                let cleaned_opt = parsed
+                    .map(|raw| apply_quote_style(&clean_ruby_and_parens(&raw), style.convert_quotes))
+                    .filter(|c| !is_obviously_untranslated(orig, c))
+                    .or_else(|| try_plain_single_line_fallback(raw_text, orig, style.convert_quotes));
+                if let Some(cleaned) = cleaned_opt {
+                    done_count += 1;
+                    doc_lock.write().unwrap().update_sentence(sid, cleaned.clone(), false);
+                    emit(LogLevel::Success, format!(" └─ [복구] {cleaned}"));
+                    let _ = tx.send(WorkerEvent::NovelSentenceUpdated {
+                        doc_id: doc_id.clone(),
+                        sent_id: sid.clone(),
+                    });
+                    continue;
+                }
+            }
+            doc_lock
+                .write()
+                .unwrap()
+                .mark_sentence_status(sid, SentenceStatus::Failed);
         }
     }
 

@@ -44,10 +44,11 @@ pub fn render_guide_view(ui: &mut Ui) {
                 ui.set_width(left_w);
                 section_header(ui, "번역 방식");
                 let items = [
+                    ("서재", "EPUB·웹소설·TXT를 우측 하단 + 버튼으로 추가하고, 작품 내부에서 번역·용어집·문체를 관리합니다."),
                     ("API", "Gemini API 또는 ChatGPT(OpenAI 호환 API)를 사용합니다."),
                     (
                         "로컬",
-                        "VRAM·RAM 기준 Gemma 4 모델을 자동 추천하며, llama-server(Vulkan)와 GGUF 파일을 앱 안에서 다운로드·로드·언로드합니다.",
+                        "VRAM·RAM 기준 Gemma 4 모델을 자동 추천하며, llama-server와 GGUF·mmproj를 앱 안에서 다운로드·로드·언로드합니다.",
                     ),
                     (
                         "CLI",

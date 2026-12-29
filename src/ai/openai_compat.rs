@@ -552,13 +552,24 @@ pub async fn call_openai_vision(
     let mut use_completion_tokens = false;
     let mut include_temp = true;
     let mut send_disable_thinking = disable_thinking;
+    let mut fold_system_into_user = false;
     let mut resp_opt = None;
 
-    for attempt in 0..4 {
+    for attempt in 0..5 {
         let mut obj = serde_json::Map::new();
         obj.insert("model".to_string(), json!(model));
-        obj.insert(
-            "messages".to_string(),
+        let messages_val = if fold_system_into_user {
+            let combined = format!("{system_instruction}\n\n{user_prompt}");
+            json!([
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": combined },
+                        { "type": "image_url", "image_url": { "url": data_url } }
+                    ]
+                }
+            ])
+        } else {
             json!([
                 { "role": "system", "content": system_instruction },
                 {
@@ -568,8 +579,9 @@ pub async fn call_openai_vision(
                         { "type": "image_url", "image_url": { "url": data_url } }
                     ]
                 }
-            ]),
-        );
+            ])
+        };
+        obj.insert("messages".to_string(), messages_val);
         obj.insert("stream".to_string(), json!(false));
         if use_completion_tokens {
             obj.insert("max_completion_tokens".to_string(), json!(2048));
@@ -604,7 +616,7 @@ pub async fn call_openai_vision(
         }
         let status = resp.status();
         let err_text = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 400 && attempt < 3 {
+        if status.as_u16() == 400 && attempt < 4 {
             let low = err_text.to_ascii_lowercase();
             let mut adjusted = false;
             if low.contains("max_tokens") && !use_completion_tokens {
@@ -619,6 +631,10 @@ pub async fn call_openai_vision(
                 && send_disable_thinking
             {
                 send_disable_thinking = false;
+                adjusted = true;
+            }
+            if (low.contains("system") || low.contains("role")) && !fold_system_into_user {
+                fold_system_into_user = true;
                 adjusted = true;
             }
             if adjusted {

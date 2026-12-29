@@ -3,21 +3,21 @@ use crate::epub::parser::strip_html_tags;
 use crate::library;
 use crate::models::{
     AppConfig, BilingualLayout, ChapterElement, DocumentSource, EpubDocument, NovelDocument,
-    ReaderMaxWidth, ReaderTheme, SentenceStatus, WorkProfile,
+    ReaderMaxWidth, ReaderTheme, SentenceStatus, TranslationProvider, WorkProfile,
 };
 use crate::ui::theme::{
     action_button, action_button_sized, apply_reader_font, font_jp, font_medium, font_reader,
     hairline_divider, icon_button, icon_segmented_control, modern_slider, paint_svg_in_rect,
-    pill_segmented, toggle_switch, ButtonVariant, IconKind, BG_CARD, BG_CHROME, BG_RAISED,
+    pill_segmented, toggle_switch, ButtonVariant, IconKind, ACCENT, BG_CARD, BG_CHROME, BG_RAISED,
     BORDER_STRONG, CONTROL_HEIGHT, ERROR, ICON_BTN_SIZE, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    SUCCESS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use egui::scroll_area::ScrollBarVisibility;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin,
-    Modifiers, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
-    TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
+    Margin, Modifiers, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    TextEdit, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -139,6 +139,9 @@ pub struct ReaderState {
     pub spread_zero_one: bool,
     pub spread_rtl: bool,
     pub settings_popover_open: bool,
+    pub settings_tab: u8,
+    pub fs_settings_open: bool,
+    pub status_notice: Option<(String, bool, f64)>,
     pub lightbox: Option<ImageLightboxState>,
     pub selected_chapter_idx: usize,
     pub current_page_idx: usize,
@@ -187,6 +190,9 @@ impl Default for ReaderState {
             spread_zero_one: false,
             spread_rtl: false,
             settings_popover_open: false,
+            settings_tab: 0,
+            fs_settings_open: false,
+            status_notice: None,
             lightbox: None,
             selected_chapter_idx: 0,
             current_page_idx: 0,
@@ -288,7 +294,8 @@ impl ReaderState {
 }
 
 pub enum ReaderAction {
-    PickFileToRead,
+    OpenWork(String),
+    OpenEpisode { work_id: String, episode_id: String },
     BackToLibrary(Option<String>),
     ToggleFullscreen,
     PreferencesChanged,
@@ -296,11 +303,31 @@ pub enum ReaderAction {
     RetranslateParagraph { filename: String, tag_id: String, para_id: usize },
     TranslateIllustration { filename: String, el_idx: usize },
     SaveIllustrationCaption { filename: String, el_idx: usize, caption: Option<String> },
-    StartNovelTranslation,
-    StopNovelTranslation,
+    StartActiveTranslation,
+    StopActiveTranslation,
+    QuickProviderChanged(TranslationProvider),
+    ToggleAutoTranslateIllustrations,
+    OpenBackendSettings,
     OpenWebEpisodeUrl(String),
     ExportNovelTxt,
     AddToGlossary { work_id: String, source_jp: String },
+}
+
+pub struct ReaderViewContext<'a> {
+    pub active_doc: Option<ActiveReaderDoc<'a>>,
+    pub library_works: &'a [WorkProfile],
+    pub checkpoint_source: Option<&'a PathBuf>,
+    pub is_translating: bool,
+    pub tok_per_sec: Option<f32>,
+    pub retranslating_sent: Option<&'a (String, String)>,
+    pub translating_image: Option<&'a (String, usize)>,
+    pub backend_ready: bool,
+    pub backend_ready_hint: &'a str,
+    pub active_provider: TranslationProvider,
+    pub backend_summary: &'a str,
+    pub auto_translate_illustrations: bool,
+    pub last_translated_pos: Option<&'a (String, String)>,
+    pub pending_manual_pos: Option<&'a (String, String)>,
 }
 
 #[derive(Clone)]
@@ -373,21 +400,29 @@ impl FlatItem {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_reader_view(
     ui: &mut Ui,
     state: &mut ReaderState,
-    active_doc: Option<ActiveReaderDoc<'_>>,
-    checkpoint_source: Option<&PathBuf>,
-    is_translating: bool,
-    tok_per_sec: Option<f32>,
-    retranslating_sent: Option<&(String, String)>,
-    translating_image: Option<&(String, usize)>,
-    backend_ready: bool,
-    last_translated_pos: Option<&(String, String)>,
-    pending_manual_pos: Option<&(String, String)>,
+    ctx_view: ReaderViewContext<'_>,
 ) -> Vec<ReaderAction> {
     let mut actions = Vec::new();
+    let ReaderViewContext {
+        active_doc,
+        library_works,
+        checkpoint_source,
+        is_translating,
+        tok_per_sec,
+        retranslating_sent,
+        translating_image,
+        backend_ready,
+        backend_ready_hint,
+        active_provider,
+        backend_summary,
+        auto_translate_illustrations,
+        last_translated_pos,
+        pending_manual_pos,
+    } = ctx_view;
+
     apply_reader_font(ui.ctx(), &state.font_family);
     let pal = reader_palette(state.theme);
 
@@ -395,33 +430,132 @@ pub fn render_reader_view(
         Frame::new().fill(pal.bg).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.30);
+                ui.add_space((ui.available_height() * 0.18).max(40.0));
                 ui.label(
-                    RichText::new("열린 작품이 없습니다")
-                        .font(font_medium(18.0))
-                        .color(pal.text),
+                    RichText::new(if library_works.is_empty() {
+                        "서재에 등록된 작품이 없습니다"
+                    } else {
+                        "서재에서 작품 선택"
+                    })
+                    .font(font_medium(16.5))
+                    .color(pal.text),
                 );
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new("서재에서 작품을 선택하거나, EPUB 파일을 바로 열어 읽을 수 있습니다.")
-                        .size(13.0)
-                        .color(pal.muted),
-                );
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    let w = 196.0;
-                    ui.add_space(((ui.available_width() - w) * 0.5).max(0.0));
-                    if action_button(ui, "rd_back_lib_empty", true, ButtonVariant::Secondary, "서재로 이동")
-                        .clicked()
+                if library_works.is_empty() {
+                    ui.label(
+                        RichText::new("서재의 + 버튼으로 EPUB·웹소설·TXT를 추가하세요.")
+                            .size(12.5)
+                            .color(pal.muted),
+                    );
+                    ui.add_space(14.0);
+                    if action_button(
+                        ui,
+                        "rd_back_lib_empty",
+                        true,
+                        ButtonVariant::Primary,
+                        "서재로 이동",
+                    )
+                    .clicked()
                     {
                         actions.push(ReaderAction::BackToLibrary(None));
                     }
-                    if action_button(ui, "rd_open_empty", true, ButtonVariant::Primary, "EPUB 열기")
-                        .clicked()
+                } else {
+                    ui.add_space(12.0);
+                    let list_w = ui.available_width().min(440.0);
+                    Frame::new()
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(RADIUS_CARD))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(list_w);
+                            ScrollArea::vertical()
+                                .id_salt("rd_empty_lib_scroll")
+                                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    for (idx, w) in library_works.iter().enumerate() {
+                                        if idx > 0 {
+                                            let (hr, _) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 1.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().line_segment(
+                                                [hr.left_center(), hr.right_center()],
+                                                Stroke::new(1.0_f32, pal.border),
+                                            );
+                                        }
+                                        let (done, total) = if w.site_kind == crate::models::WebSiteKind::Epub {
+                                            (w.epub_done_sentences, w.epub_total_sentences)
+                                        } else {
+                                            (
+                                                w.episodes.iter().map(|e| e.translated_count).sum(),
+                                                w.episodes.iter().map(|e| e.total_count).sum(),
+                                            )
+                                        };
+                                        let pct_str = if total > 0 {
+                                            format!("{:.0}%", (done as f32 / total as f32 * 100.0).clamp(0.0, 100.0))
+                                        } else if w.site_kind == crate::models::WebSiteKind::Epub {
+                                            "-".to_string()
+                                        } else {
+                                            format!("{}화", w.episodes.len())
+                                        };
+                                        let row_resp = ui
+                                            .horizontal(|ui| {
+                                                ui.set_height(36.0);
+                                                ui.label(
+                                                    RichText::new(w.site_kind.badge())
+                                                        .size(10.5)
+                                                        .color(pal.dim),
+                                                );
+                                                ui.add_space(6.0);
+                                                let tw = (ui.available_width() - 60.0).max(80.0);
+                                                ui.add_sized(
+                                                    [tw, 20.0],
+                                                    egui::Label::new(
+                                                        RichText::new(w.display_title())
+                                                            .font(font_medium(12.5))
+                                                            .color(pal.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.label(
+                                                        RichText::new(pct_str)
+                                                            .size(11.0)
+                                                            .color(pal.muted),
+                                                    );
+                                                });
+                                            })
+                                            .response
+                                            .interact(Sense::click());
+                                        if row_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            ui.painter().rect_filled(
+                                                row_resp.rect,
+                                                CornerRadius::same(RADIUS_CONTROL),
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                                            );
+                                        }
+                                        if row_resp.clicked() {
+                                            actions.push(ReaderAction::OpenWork(w.id.clone()));
+                                        }
+                                    }
+                                });
+                        });
+                    ui.add_space(12.0);
+                    if action_button(
+                        ui,
+                        "rd_back_lib_empty",
+                        true,
+                        ButtonVariant::Ghost,
+                        "서재로 이동",
+                    )
+                    .clicked()
                     {
-                        actions.push(ReaderAction::PickFileToRead);
+                        actions.push(ReaderAction::BackToLibrary(None));
                     }
-                });
+                }
             });
         });
         return actions;
@@ -728,11 +862,12 @@ pub fn render_reader_view(
             .hover_pos()
             .is_some_and(|p| p.y <= ui.min_rect().top() + 56.0)
     });
-    let show_top_bar = !state.auto_hide_bar
-        || !state.top_bar_hidden
-        || state.settings_popover_open
-        || state.mode == ReaderMode::PageFlip
-        || hover_top_zone;
+    let show_top_bar = !state.is_fullscreen
+        && (!state.auto_hide_bar
+            || !state.top_bar_hidden
+            || state.settings_popover_open
+            || state.mode == ReaderMode::PageFlip
+            || hover_top_zone);
 
     let mut pending_save: Option<(String, String, String)> = None;
     let mut pending_caption_save: Option<(String, usize, Option<String>)> = None;
@@ -747,7 +882,7 @@ pub fn render_reader_view(
                 .show(ui, |ui| {
                     let bar_w = ui.available_width();
                     ui.set_width(bar_w);
-                    let compact_bar = bar_w < 800.0;
+                    let compact_bar = bar_w < 820.0;
                     let progress_text = match (is_translating, compact_bar, tok_per_sec) {
                         (true, false, Some(tps)) => {
                             format!("번역 중 · {done_cnt}/{total_cnt} · {tps:.1} tok/s")
@@ -760,18 +895,13 @@ pub fn render_reader_view(
                     ui.horizontal(|ui| {
                         ui.set_height(CONTROL_HEIGHT);
 
-                        if is_novel {
-                            if action_button(
-                                ui,
-                                "rd_back_lib",
-                                true,
-                                ButtonVariant::Ghost,
-                                "← 서재",
-                            )
+                        if action_button(ui, "rd_back_lib", true, ButtonVariant::Ghost, "← 서재")
                             .clicked()
-                            {
-                                actions.push(ReaderAction::BackToLibrary(work_id_opt.clone()));
-                            }
+                        {
+                            actions.push(ReaderAction::BackToLibrary(work_id_opt.clone()));
+                        }
+
+                        if is_novel {
                             if let Some(ref pu) = prev_ep_url {
                                 if icon_button(
                                     ui,
@@ -786,14 +916,57 @@ pub fn render_reader_view(
                                     actions.push(ReaderAction::OpenWebEpisodeUrl(pu.clone()));
                                 }
                             }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&book_title)
-                                        .font(font_medium(13.0))
-                                        .color(pal.text),
-                                )
-                                .truncate(),
-                            );
+                            let work_for_combo = match &active {
+                                ActiveReaderDoc::Novel { work: Some(w), .. }
+                                    if !w.episodes.is_empty() =>
+                                {
+                                    Some(*w)
+                                }
+                                _ => None,
+                            };
+                            let cur_ep_id_opt = match &active {
+                                ActiveReaderDoc::Novel { doc, .. } => {
+                                    doc.read().unwrap().episode_id.clone()
+                                }
+                                _ => None,
+                            };
+                            let combo_w = (bar_w * 0.24).clamp(110.0, 220.0);
+                            if let Some(w) = work_for_combo {
+                                let mut chosen_eid: Option<String> = None;
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
+                                    egui::ComboBox::from_id_salt("rd_novel_ep_select")
+                                        .selected_text(&book_title)
+                                        .width(combo_w)
+                                        .show_ui(ui, |ui| {
+                                            for ep in &w.episodes {
+                                                let sel = cur_ep_id_opt.as_deref()
+                                                    == Some(ep.episode_id.as_str());
+                                                if ui.selectable_label(sel, &ep.title).clicked()
+                                                    && !sel
+                                                {
+                                                    chosen_eid = Some(ep.episode_id.clone());
+                                                }
+                                            }
+                                        });
+                                });
+                                if let Some(eid) = chosen_eid {
+                                    actions.push(ReaderAction::OpenEpisode {
+                                        work_id: w.id.clone(),
+                                        episode_id: eid,
+                                    });
+                                }
+                            } else {
+                                ui.add_sized(
+                                    [combo_w.min(200.0), CONTROL_HEIGHT],
+                                    egui::Label::new(
+                                        RichText::new(&book_title)
+                                            .font(font_medium(13.0))
+                                            .color(pal.text),
+                                    )
+                                    .truncate(),
+                                );
+                            }
                             if let Some(ref nu) = next_ep_url {
                                 if icon_button(
                                     ui,
@@ -980,22 +1153,24 @@ pub fn render_reader_view(
                                 {
                                     actions.push(ReaderAction::ExportNovelTxt);
                                 }
-                                ui.add_space(4.0);
-                                if is_translating {
-                                    if action_button(
-                                        ui,
-                                        "rd_novel_stop",
-                                        true,
-                                        ButtonVariant::Danger,
-                                        "중지",
-                                    )
-                                    .clicked()
-                                    {
-                                        actions.push(ReaderAction::StopNovelTranslation);
-                                    }
-                                } else if action_button(
+                            }
+                            ui.add_space(4.0);
+                            if is_translating {
+                                if action_button(
                                     ui,
-                                    "rd_novel_start",
+                                    "rd_active_stop",
+                                    true,
+                                    ButtonVariant::Danger,
+                                    "중지",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(ReaderAction::StopActiveTranslation);
+                                }
+                            } else if is_novel || done_cnt < total_cnt {
+                                let btn = action_button(
+                                    ui,
+                                    "rd_active_start",
                                     backend_ready,
                                     ButtonVariant::Primary,
                                     if done_cnt > 0 && done_cnt < total_cnt {
@@ -1003,23 +1178,14 @@ pub fn render_reader_view(
                                     } else {
                                         "번역 시작"
                                     },
-                                )
-                                .clicked()
-                                {
-                                    actions.push(ReaderAction::StartNovelTranslation);
-                                }
-                            } else {
-                                ui.add_space(4.0);
-                                if action_button(
-                                    ui,
-                                    "rd_open_top",
-                                    true,
-                                    ButtonVariant::Ghost,
-                                    if compact_bar { "열기" } else { "EPUB 열기" },
-                                )
-                                .clicked()
-                                {
-                                    actions.push(ReaderAction::PickFileToRead);
+                                );
+                                let btn = if !backend_ready && !backend_ready_hint.is_empty() {
+                                    btn.on_hover_text(backend_ready_hint)
+                                } else {
+                                    btn
+                                };
+                                if btn.clicked() {
+                                    actions.push(ReaderAction::StartActiveTranslation);
                                 }
                             }
 
@@ -1096,6 +1262,7 @@ pub fn render_reader_view(
 
         let block_reader_keys = state.lightbox.is_some()
             || state.settings_popover_open
+            || state.fs_settings_open
             || state.editing_sent_id.is_some()
             || state.editing_caption.is_some()
             || state.context_menu.is_some()
@@ -1147,8 +1314,61 @@ pub fn render_reader_view(
         }
     });
 
+    if state.is_fullscreen {
+        let hud_aa_rect = render_fullscreen_hud(
+            ui.ctx(),
+            state,
+            is_novel,
+            is_translating,
+            done_cnt,
+            total_cnt,
+            tok_per_sec,
+            active_provider,
+            backend_summary,
+            backend_ready,
+            backend_ready_hint,
+            auto_translate_illustrations,
+            &mut actions,
+        );
+        if hud_aa_rect.is_some() {
+            settings_btn_rect = hud_aa_rect;
+        }
+    } else {
+        state.fs_settings_open = false;
+    }
+
     if state.settings_popover_open {
         render_settings_popover(ui.ctx(), state, settings_btn_rect, &mut actions);
+    }
+
+    if let Some((msg, is_err, expires_at)) = state.status_notice.clone() {
+        let now = ui.ctx().input(|i| i.time);
+        if now >= expires_at {
+            state.status_notice = None;
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            egui::Area::new(Id::new("rd_status_toast"))
+                .order(Order::Foreground)
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_err { ERROR } else { BORDER_STRONG },
+                        ))
+                        .corner_radius(CornerRadius::same(RADIUS_CARD))
+                        .inner_margin(Margin::symmetric(14, 7))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(msg)
+                                    .size(12.0)
+                                    .color(if is_err { ERROR } else { TEXT_PRIMARY }),
+                            );
+                        });
+                });
+        }
     }
 
     if state.context_menu.is_some() {
@@ -1473,6 +1693,342 @@ fn ctx_menu_row(ui: &mut Ui, row_w: f32, label: &str, enabled: bool) -> egui::Re
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_fullscreen_hud(
+    ctx: &egui::Context,
+    state: &mut ReaderState,
+    is_novel: bool,
+    is_translating: bool,
+    done_cnt: usize,
+    total_cnt: usize,
+    tok_per_sec: Option<f32>,
+    active_provider: TranslationProvider,
+    backend_summary: &str,
+    backend_ready: bool,
+    backend_ready_hint: &str,
+    auto_translate_illustrations: bool,
+    actions: &mut Vec<ReaderAction>,
+) -> Option<Rect> {
+    let screen = ctx.screen_rect();
+    let hover_top = ctx.input(|i| {
+        i.pointer
+            .hover_pos()
+            .is_some_and(|p| p.y <= screen.top() + 84.0)
+    });
+    let expanded =
+        is_translating || hover_top || state.fs_settings_open || state.settings_popover_open;
+    let ratio = if total_cnt > 0 {
+        (done_cnt as f32 / total_cnt as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pct = ratio * 100.0;
+    let mut aa_rect: Option<Rect> = None;
+
+    if !expanded {
+        let resp = egui::Area::new(Id::new("rd_fs_top_hud_pill"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
+            .interactable(true)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(12, 12, 14, 210))
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(RADIUS_PILL))
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (tr, _) = ui.allocate_exact_size(Vec2::new(72.0, 2.5), Sense::hover());
+                            ui.painter().rect_filled(
+                                tr,
+                                CornerRadius::same(1),
+                                Color32::from_rgb(0x28, 0x28, 0x30),
+                            );
+                            if ratio > 0.002 {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(tr.min, Vec2::new((72.0 * ratio).max(2.0), 2.5)),
+                                    CornerRadius::same(1),
+                                    if ratio >= 0.999 { SUCCESS } else { TEXT_PRIMARY },
+                                );
+                            }
+                            ui.label(
+                                RichText::new(format!("{pct:.0}%"))
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    })
+            });
+        if resp.response.interact(Sense::click()).clicked() {
+            state.fs_settings_open = true;
+        }
+        return None;
+    }
+
+    let mut provider_btn_rect: Option<Rect> = None;
+    let area_resp = egui::Area::new(Id::new("rd_fs_top_hud"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
+        .constrain(true)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(15, 15, 18, 240))
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(RADIUS_CARD))
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_height(26.0);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        let dot_color = if is_translating {
+                            ACCENT
+                        } else if total_cnt > 0 && done_cnt >= total_cnt {
+                            SUCCESS
+                        } else {
+                            TEXT_MUTED
+                        };
+                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.2, dot_color);
+
+                        let status_lbl = match (is_translating, tok_per_sec) {
+                            (true, Some(tps)) => format!("번역 중 · {tps:.1} t/s"),
+                            (true, None) => "번역 중".to_string(),
+                            (false, _) => format!("{done_cnt}/{total_cnt}"),
+                        };
+                        ui.label(RichText::new(status_lbl).size(11.5).color(TEXT_SECONDARY));
+
+                        // Inline progress bar
+                        let (tr, _) = ui.allocate_exact_size(Vec2::new(108.0, 4.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            tr,
+                            CornerRadius::same(2),
+                            Color32::from_rgb(0x28, 0x28, 0x32),
+                        );
+                        if ratio > 0.002 {
+                            let fw = (108.0 * ratio).max(2.0).min(108.0);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(tr.min, Vec2::new(fw, 4.0)),
+                                CornerRadius::same(2),
+                                if ratio >= 0.999 { SUCCESS } else { TEXT_PRIMARY },
+                            );
+                        }
+                        ui.label(RichText::new(format!("{pct:.0}%")).size(11.0).color(TEXT_MUTED));
+
+                        let prov_lbl = match active_provider {
+                            TranslationProvider::Local => "로컬",
+                            TranslationProvider::Cli => "CLI",
+                            TranslationProvider::Api => "API",
+                        };
+                        let pbtn = action_button_sized(
+                            ui,
+                            "rd_fs_prov_btn",
+                            true,
+                            if state.fs_settings_open {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Ghost
+                            },
+                            prov_lbl,
+                            42.0,
+                        );
+                        provider_btn_rect = Some(pbtn.rect);
+                        if pbtn.on_hover_text("번역 설정").clicked() {
+                            state.fs_settings_open = !state.fs_settings_open;
+                            if state.fs_settings_open {
+                                state.settings_popover_open = false;
+                            }
+                        }
+
+                        if is_translating {
+                            if action_button_sized(
+                                ui,
+                                "rd_fs_stop",
+                                true,
+                                ButtonVariant::Danger,
+                                "중지",
+                                46.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(ReaderAction::StopActiveTranslation);
+                            }
+                        } else if is_novel || done_cnt < total_cnt {
+                            let lbl = if done_cnt > 0 && done_cnt < total_cnt {
+                                "이어서"
+                            } else {
+                                "번역"
+                            };
+                            let b = action_button_sized(
+                                ui,
+                                "rd_fs_start",
+                                backend_ready,
+                                ButtonVariant::Primary,
+                                lbl,
+                                48.0,
+                            );
+                            let b = if !backend_ready && !backend_ready_hint.is_empty() {
+                                b.on_hover_text(backend_ready_hint)
+                            } else {
+                                b
+                            };
+                            if b.clicked() {
+                                actions.push(ReaderAction::StartActiveTranslation);
+                            }
+                        }
+
+                        let abtn = action_button_sized(
+                            ui,
+                            "rd_fs_aa_btn",
+                            true,
+                            if state.settings_popover_open {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            "Aa",
+                            36.0,
+                        );
+                        aa_rect = Some(abtn.rect);
+                        if abtn.clicked() {
+                            state.settings_popover_open = !state.settings_popover_open;
+                            if state.settings_popover_open {
+                                state.fs_settings_open = false;
+                            }
+                        }
+
+                        if icon_button(
+                            ui,
+                            "rd_fs_exit",
+                            true,
+                            IconKind::ExitFullscreen,
+                            Vec2::splat(26.0),
+                            "전체화면 종료 (Esc / F11)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(ReaderAction::ToggleFullscreen);
+                        }
+                    });
+                });
+        });
+    let hud_rect = Some(area_resp.response.rect);
+
+    if state.fs_settings_open {
+        let drop_w = 272.0_f32;
+        let anchor_x = provider_btn_rect
+            .map(|r| r.center().x - drop_w * 0.5)
+            .or_else(|| hud_rect.map(|r| r.center().x - drop_w * 0.5))
+            .unwrap_or(screen.center().x - drop_w * 0.5)
+            .clamp(12.0, (screen.right() - drop_w - 12.0).max(12.0));
+        let anchor_y = hud_rect.map(|r| r.bottom() + 6.0).unwrap_or(52.0);
+        let pop_resp = egui::Area::new(Id::new("rd_fs_settings_drop"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(anchor_x, anchor_y))
+            .constrain(true)
+            .interactable(true)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(RADIUS_CARD))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        let iw = drop_w - 24.0;
+                        ui.set_width(iw);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        let p_idx = match active_provider {
+                            TranslationProvider::Local => 0,
+                            TranslationProvider::Cli => 1,
+                            TranslationProvider::Api => 2,
+                        };
+                        if let Some(np) =
+                            pill_segmented(ui, "rd_fs_prov_seg", !is_translating, p_idx, &["로컬", "CLI", "API"])
+                        {
+                            let next = match np {
+                                0 => TranslationProvider::Local,
+                                1 => TranslationProvider::Cli,
+                                _ => TranslationProvider::Api,
+                            };
+                            actions.push(ReaderAction::QuickProviderChanged(next));
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [(iw - 76.0).max(80.0), 22.0],
+                                egui::Label::new(
+                                    RichText::new(backend_summary)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if action_button_sized(
+                                    ui,
+                                    "rd_fs_open_cfg",
+                                    !is_translating,
+                                    ButtonVariant::Ghost,
+                                    "세부 설정",
+                                    66.0,
+                                )
+                                .clicked()
+                                {
+                                    state.fs_settings_open = false;
+                                    actions.push(ReaderAction::OpenBackendSettings);
+                                }
+                            });
+                        });
+
+                        hairline_divider(ui);
+
+                        if toggle_switch(
+                            ui,
+                            "rd_fs_bilingual",
+                            true,
+                            &mut state.show_bilingual,
+                            "원문 병기 표시",
+                        ) {
+                            state.row_heights.clear();
+                            actions.push(ReaderAction::PreferencesChanged);
+                        }
+                        if !is_novel {
+                            let mut img_flag = auto_translate_illustrations;
+                            if toggle_switch(
+                                ui,
+                                "rd_fs_auto_img",
+                                !is_translating,
+                                &mut img_flag,
+                                "삽화 텍스트 자동 번역",
+                            ) {
+                                actions.push(ReaderAction::ToggleAutoTranslateIllustrations);
+                            }
+                        }
+                    });
+            });
+
+        let clicked_outside = ctx.input(|i| {
+            if i.pointer.primary_pressed() || i.pointer.secondary_pressed() {
+                if let Some(pos) = i.pointer.interact_pos() {
+                    let in_pop = pop_resp.response.rect.contains(pos);
+                    let in_hud = hud_rect.is_some_and(|r| r.contains(pos));
+                    return !in_pop && !in_hud;
+                }
+            }
+            false
+        });
+        if clicked_outside {
+            state.fs_settings_open = false;
+        }
+    }
+
+    aa_rect
+}
+
 fn render_settings_popover(
     ctx: &egui::Context,
     state: &mut ReaderState,
@@ -1484,7 +2040,7 @@ fn render_settings_popover(
         return;
     }
 
-    let pop_w = 316.0_f32;
+    let pop_w = 296.0_f32;
     let screen = ctx.screen_rect();
     let anchor_pos = if let Some(br) = btn_rect {
         Pos2::new(
@@ -1495,7 +2051,7 @@ fn render_settings_popover(
         Pos2::new((screen.right() - pop_w - 24.0).max(12.0), 56.0)
     };
 
-    let area_resp = egui::Area::new(Id::new("rd_settings_popover_area"))
+    let area_resp = egui::Area::new(Id::new(("rd_settings_popover_area", state.settings_tab)))
         .order(Order::Foreground)
         .fixed_pos(anchor_pos)
         .constrain(true)
@@ -1505,312 +2061,321 @@ fn render_settings_popover(
                 .fill(BG_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                 .corner_radius(CornerRadius::same(RADIUS_CARD))
-                .inner_margin(Margin::same(16))
+                .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    let inner_w = pop_w - 32.0;
+                    let inner_w = pop_w - 28.0;
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
                     let mut prefs_changed = false;
 
-                    // 4 theme swatches matching screenshot 3
-                    let sw_gap = 6.0_f32;
-                    let sw_w = (inner_w - sw_gap * 3.0) / 4.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = sw_gap;
-                        for (theme, lbl, bg, fg) in [
-                            (
-                                ReaderTheme::Paper,
-                                "종이",
-                                Color32::from_rgb(0xE8, 0xE6, 0xE0),
-                                Color32::from_rgb(0x1F, 0x1D, 0x1A),
-                            ),
-                            (
-                                ReaderTheme::Sepia,
-                                "세피아",
-                                Color32::from_rgb(0xE6, 0xD8, 0xBD),
-                                Color32::from_rgb(0x3C, 0x2F, 0x22),
-                            ),
-                            (
-                                ReaderTheme::DimDark,
-                                "딤 다크",
-                                Color32::from_rgb(0x22, 0x22, 0x27),
-                                Color32::from_rgb(0xE4, 0xE4, 0xE7),
-                            ),
-                            (
-                                ReaderTheme::OledDark,
-                                "OLED",
-                                Color32::from_rgb(0x09, 0x09, 0x0B),
-                                Color32::from_rgb(0xED, 0xED, 0xEF),
-                            ),
-                        ] {
-                            let active = state.theme == theme;
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(sw_w, 34.0), Sense::click());
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            ui.painter().rect(
-                                rect,
-                                CornerRadius::same(RADIUS_CONTROL),
-                                bg,
-                                Stroke::new(
-                                    if active { 1.8_f32 } else { 1.0_f32 },
-                                    if active {
-                                        Color32::from_rgb(0xED, 0xED, 0xEF)
-                                    } else {
-                                        Color32::from_rgb(0x32, 0x32, 0x3A)
-                                    },
-                                ),
-                                StrokeKind::Inside,
-                            );
-                            ui.painter().text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                lbl,
-                                font_medium(12.0),
-                                fg,
-                            );
-                            if resp.clicked() {
-                                state.theme = theme;
-                                prefs_changed = true;
-                            }
-                        }
-                    });
+                    if let Some(nt) = pill_segmented(
+                        ui,
+                        "rd_aa_tabs",
+                        true,
+                        state.settings_tab as usize,
+                        &["화면", "보기"],
+                    ) {
+                        state.settings_tab = nt as u8;
+                    }
                     ui.add_space(12.0);
 
-                    // Font preset dropdown
-                    let font_presets = [
-                        ("pretendard", "프리텐다드 JP"),
-                        ("noto_serif", "Noto Serif KR"),
-                        ("batang", "바탕"),
-                        ("malgun", "맑은 고딕"),
-                        ("nanum_gothic", "나눔고딕"),
-                        ("nanum_myeongjo", "나눔명조"),
-                        ("maruburi", "마루부리"),
-                    ];
-                    let selected_lbl = font_presets
-                        .iter()
-                        .find(|(k, _)| *k == state.font_family.as_str())
-                        .map(|(_, l)| *l)
-                        .unwrap_or(state.font_family.as_str());
-                    egui::ComboBox::from_id_salt("rd_font_combo")
-                        .selected_text(selected_lbl)
-                        .width(inner_w)
-                        .show_ui(ui, |ui| {
-                            for (key, lbl) in font_presets {
-                                if ui
-                                    .selectable_label(state.font_family == key, lbl)
-                                    .clicked()
-                                {
-                                    state.font_family = key.to_string();
+                    if state.settings_tab == 0 {
+                        let sw_gap = 6.0_f32;
+                        let sw_w = (inner_w - sw_gap * 3.0) / 4.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = sw_gap;
+                            for (theme, lbl, bg, fg) in [
+                                (
+                                    ReaderTheme::Paper,
+                                    "종이",
+                                    Color32::from_rgb(0xE8, 0xE6, 0xE0),
+                                    Color32::from_rgb(0x1F, 0x1D, 0x1A),
+                                ),
+                                (
+                                    ReaderTheme::Sepia,
+                                    "세피아",
+                                    Color32::from_rgb(0xE6, 0xD8, 0xBD),
+                                    Color32::from_rgb(0x3C, 0x2F, 0x22),
+                                ),
+                                (
+                                    ReaderTheme::DimDark,
+                                    "딤 다크",
+                                    Color32::from_rgb(0x22, 0x22, 0x27),
+                                    Color32::from_rgb(0xE4, 0xE4, 0xE7),
+                                ),
+                                (
+                                    ReaderTheme::OledDark,
+                                    "OLED",
+                                    Color32::from_rgb(0x09, 0x09, 0x0B),
+                                    Color32::from_rgb(0xED, 0xED, 0xEF),
+                                ),
+                            ] {
+                                let active = state.theme == theme;
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(sw_w, 30.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                ui.painter().rect(
+                                    rect,
+                                    CornerRadius::same(RADIUS_CONTROL),
+                                    bg,
+                                    Stroke::new(
+                                        if active { 1.8_f32 } else { 1.0_f32 },
+                                        if active {
+                                            Color32::from_rgb(0xED, 0xED, 0xEF)
+                                        } else {
+                                            Color32::from_rgb(0x32, 0x32, 0x3A)
+                                        },
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    lbl,
+                                    font_medium(11.5),
+                                    fg,
+                                );
+                                if resp.clicked() {
+                                    state.theme = theme;
                                     prefs_changed = true;
                                 }
                             }
                         });
-                    ui.add_space(6.0);
+                        ui.add_space(10.0);
 
-                    // Custom local font input + Apply
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let inp_w = (inner_w - 58.0).max(120.0);
-                        ui.add_sized(
-                            [inp_w, 30.0],
-                            TextEdit::singleline(&mut state.custom_font_input)
-                                .hint_text("로컬 폰트명"),
-                        );
-                        if action_button_sized(
-                            ui,
-                            "rd_apply_font",
-                            !state.custom_font_input.trim().is_empty(),
-                            ButtonVariant::Secondary,
-                            "적용",
-                            52.0,
-                        )
-                        .clicked()
-                        {
-                            state.font_family = state.custom_font_input.trim().to_string();
-                            prefs_changed = true;
-                        }
-                    });
-                    ui.add_space(14.0);
-
-                    let sz_txt = format!("{:.0}px", state.font_size);
-                    if modern_slider(
-                        ui,
-                        "rd_sl_size",
-                        &mut state.font_size,
-                        13.0..=28.0,
-                        "크기",
-                        &sz_txt,
-                    ) {
-                        state.font_size = state.font_size.round();
-                        prefs_changed = true;
-                    }
-                    ui.add_space(10.0);
-
-                    let lh_txt = format!("{:.2}", state.line_height);
-                    if modern_slider(
-                        ui,
-                        "rd_sl_lh",
-                        &mut state.line_height,
-                        1.30..=2.30,
-                        "줄 간격",
-                        &lh_txt,
-                    ) {
-                        state.line_height = (state.line_height * 20.0).round() / 20.0;
-                        prefs_changed = true;
-                    }
-                    ui.add_space(10.0);
-
-                    let ps_txt = format!("{:.0}px", state.paragraph_spacing);
-                    if modern_slider(
-                        ui,
-                        "rd_sl_ps",
-                        &mut state.paragraph_spacing,
-                        6.0..=36.0,
-                        "문단 간격",
-                        &ps_txt,
-                    ) {
-                        state.paragraph_spacing = state.paragraph_spacing.round();
-                        prefs_changed = true;
-                    }
-                    ui.add_space(12.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("본문 가로 너비").size(12.5).color(TEXT_SECONDARY));
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{:.0}px", state.max_width.px()))
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
-                    let w_idx = match state.max_width {
-                        ReaderMaxWidth::Narrow => 0,
-                        ReaderMaxWidth::Normal => 1,
-                        ReaderMaxWidth::Wide => 2,
-                    };
-                    if let Some(nw) =
-                        pill_segmented(ui, "rd_width_seg", true, w_idx, &["좁게", "보통", "넓게"])
-                    {
-                        state.max_width = match nw {
-                            0 => ReaderMaxWidth::Narrow,
-                            2 => ReaderMaxWidth::Wide,
-                            _ => ReaderMaxWidth::Normal,
-                        };
-                        prefs_changed = true;
-                    }
-
-                    ui.add_space(12.0);
-                    hairline_divider(ui);
-                    ui.add_space(10.0);
-
-                    if toggle_switch(
-                        ui,
-                        "rd_indent_tog",
-                        true,
-                        &mut state.first_line_indent,
-                        "첫 줄 들여쓰기",
-                    ) {
-                        prefs_changed = true;
-                    }
-                    ui.add_space(6.0);
-                    if toggle_switch(
-                        ui,
-                        "rd_autohide_tog",
-                        true,
-                        &mut state.auto_hide_bar,
-                        "스크롤 시 상단 바 숨김",
-                    ) {
-                        state.top_bar_hidden = false;
-                        prefs_changed = true;
-                    }
-                    ui.add_space(6.0);
-                    if toggle_switch(
-                        ui,
-                        "rd_bilingual_tog",
-                        true,
-                        &mut state.show_bilingual,
-                        "원문 병기 표시",
-                    ) {
-                        prefs_changed = true;
-                    }
-                    if state.show_bilingual {
+                        let font_presets = [
+                            ("pretendard", "프리텐다드 JP"),
+                            ("noto_serif", "Noto Serif KR"),
+                            ("batang", "바탕"),
+                            ("malgun", "맑은 고딕"),
+                            ("nanum_gothic", "나눔고딕"),
+                            ("nanum_myeongjo", "나눔명조"),
+                            ("maruburi", "마루부리"),
+                        ];
+                        let selected_lbl = font_presets
+                            .iter()
+                            .find(|(k, _)| *k == state.font_family.as_str())
+                            .map(|(_, l)| *l)
+                            .unwrap_or(state.font_family.as_str());
+                        egui::ComboBox::from_id_salt("rd_font_combo")
+                            .selected_text(selected_lbl)
+                            .width(inner_w)
+                            .show_ui(ui, |ui| {
+                                for (key, lbl) in font_presets {
+                                    if ui
+                                        .selectable_label(state.font_family == key, lbl)
+                                        .clicked()
+                                    {
+                                        state.font_family = key.to_string();
+                                        prefs_changed = true;
+                                    }
+                                }
+                            });
                         ui.add_space(6.0);
-                        let l_idx = if state.bilingual_layout == BilingualLayout::Split {
-                            1
-                        } else {
-                            0
-                        };
-                        if let Some(nl) =
-                            pill_segmented(ui, "rd_bi_layout", true, l_idx, &["줄 아래", "좌우 분할"])
-                        {
-                            state.bilingual_layout = if nl == 1 {
-                                BilingualLayout::Split
-                            } else {
-                                BilingualLayout::Interlinear
-                            };
-                            prefs_changed = true;
-                        }
-                    }
 
-                    ui.add_space(10.0);
-                    hairline_divider(ui);
-                    ui.add_space(8.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("전체화면 양면")
-                                .size(12.0)
-                                .color(TEXT_SECONDARY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let inp_w = (inner_w - 58.0).max(110.0);
+                            ui.add_sized(
+                                [inp_w, 28.0],
+                                TextEdit::singleline(&mut state.custom_font_input)
+                                    .hint_text("로컬 폰트명"),
+                            );
                             if action_button_sized(
                                 ui,
-                                "rd_pop_reset",
-                                true,
-                                ButtonVariant::Ghost,
-                                "초기화",
-                                50.0,
+                                "rd_apply_font",
+                                !state.custom_font_input.trim().is_empty(),
+                                ButtonVariant::Secondary,
+                                "적용",
+                                52.0,
                             )
                             .clicked()
                             {
-                                state.font_size = 16.0;
-                                state.line_height = 1.68;
-                                state.paragraph_spacing = 16.0;
-                                state.max_width = ReaderMaxWidth::Normal;
-                                state.first_line_indent = false;
-                                state.auto_hide_bar = false;
-                                state.bilingual_layout = BilingualLayout::Interlinear;
-                                state.spread_zero_one = false;
-                                state.spread_rtl = false;
+                                state.font_family = state.custom_font_input.trim().to_string();
                                 prefs_changed = true;
                             }
                         });
-                    });
-                    ui.add_space(4.0);
-                    if let Some(idx) = pill_segmented(
-                        ui,
-                        "rd_pop_spread_offset",
-                        true,
-                        if state.spread_zero_one { 1 } else { 0 },
-                        &["1-2 기본", "0-1 표지"],
-                    ) {
-                        state.spread_zero_one = idx == 1;
-                        prefs_changed = true;
-                    }
-                    ui.add_space(4.0);
-                    if let Some(idx) = pill_segmented(
-                        ui,
-                        "rd_pop_spread_dir",
-                        true,
-                        if state.spread_rtl { 1 } else { 0 },
-                        &["좌 → 우", "우 → 좌"],
-                    ) {
-                        state.spread_rtl = idx == 1;
-                        prefs_changed = true;
+                        ui.add_space(10.0);
+
+                        let sz_txt = format!("{:.0}px", state.font_size);
+                        if modern_slider(
+                            ui,
+                            "rd_sl_size",
+                            &mut state.font_size,
+                            13.0..=28.0,
+                            "크기",
+                            &sz_txt,
+                        ) {
+                            state.font_size = state.font_size.round();
+                            prefs_changed = true;
+                        }
+                        ui.add_space(8.0);
+
+                        let lh_txt = format!("{:.2}", state.line_height);
+                        if modern_slider(
+                            ui,
+                            "rd_sl_lh",
+                            &mut state.line_height,
+                            1.30..=2.30,
+                            "줄 간격",
+                            &lh_txt,
+                        ) {
+                            state.line_height = (state.line_height * 20.0).round() / 20.0;
+                            prefs_changed = true;
+                        }
+                        ui.add_space(8.0);
+
+                        let ps_txt = format!("{:.0}px", state.paragraph_spacing);
+                        if modern_slider(
+                            ui,
+                            "rd_sl_ps",
+                            &mut state.paragraph_spacing,
+                            6.0..=36.0,
+                            "문단 간격",
+                            &ps_txt,
+                        ) {
+                            state.paragraph_spacing = state.paragraph_spacing.round();
+                            prefs_changed = true;
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("본문 가로 너비").size(12.0).color(TEXT_SECONDARY));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.0}px", state.max_width.px()))
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let w_idx = match state.max_width {
+                            ReaderMaxWidth::Narrow => 0,
+                            ReaderMaxWidth::Normal => 1,
+                            ReaderMaxWidth::Wide => 2,
+                        };
+                        if let Some(nw) =
+                            pill_segmented(ui, "rd_width_seg", true, w_idx, &["좁게", "보통", "넓게"])
+                        {
+                            state.max_width = match nw {
+                                0 => ReaderMaxWidth::Narrow,
+                                2 => ReaderMaxWidth::Wide,
+                                _ => ReaderMaxWidth::Normal,
+                            };
+                            prefs_changed = true;
+                        }
+
+                        ui.add_space(10.0);
+                        hairline_divider(ui);
+                        ui.add_space(8.0);
+
+                        if toggle_switch(
+                            ui,
+                            "rd_indent_tog",
+                            true,
+                            &mut state.first_line_indent,
+                            "첫 줄 들여쓰기",
+                        ) {
+                            prefs_changed = true;
+                        }
+                        ui.add_space(6.0);
+                        if toggle_switch(
+                            ui,
+                            "rd_autohide_tog",
+                            true,
+                            &mut state.auto_hide_bar,
+                            "스크롤 시 상단 바 숨김",
+                        ) {
+                            state.top_bar_hidden = false;
+                            prefs_changed = true;
+                        }
+                        ui.add_space(6.0);
+                        if toggle_switch(
+                            ui,
+                            "rd_bilingual_tog",
+                            true,
+                            &mut state.show_bilingual,
+                            "원문 병기 표시",
+                        ) {
+                            prefs_changed = true;
+                        }
+                        if state.show_bilingual {
+                            ui.add_space(6.0);
+                            let l_idx = if state.bilingual_layout == BilingualLayout::Split {
+                                1
+                            } else {
+                                0
+                            };
+                            if let Some(nl) =
+                                pill_segmented(ui, "rd_bi_layout", true, l_idx, &["줄 아래", "좌우 분할"])
+                            {
+                                state.bilingual_layout = if nl == 1 {
+                                    BilingualLayout::Split
+                                } else {
+                                    BilingualLayout::Interlinear
+                                };
+                                prefs_changed = true;
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        hairline_divider(ui);
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("전체화면 양면")
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if action_button_sized(
+                                    ui,
+                                    "rd_pop_reset",
+                                    true,
+                                    ButtonVariant::Ghost,
+                                    "초기화",
+                                    50.0,
+                                )
+                                .clicked()
+                                {
+                                    state.font_size = 16.0;
+                                    state.line_height = 1.68;
+                                    state.paragraph_spacing = 16.0;
+                                    state.max_width = ReaderMaxWidth::Normal;
+                                    state.first_line_indent = false;
+                                    state.auto_hide_bar = false;
+                                    state.bilingual_layout = BilingualLayout::Interlinear;
+                                    state.spread_zero_one = false;
+                                    state.spread_rtl = false;
+                                    prefs_changed = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        if let Some(idx) = pill_segmented(
+                            ui,
+                            "rd_pop_spread_offset",
+                            true,
+                            if state.spread_zero_one { 1 } else { 0 },
+                            &["1-2 기본", "0-1 표지"],
+                        ) {
+                            state.spread_zero_one = idx == 1;
+                            prefs_changed = true;
+                        }
+                        ui.add_space(4.0);
+                        if let Some(idx) = pill_segmented(
+                            ui,
+                            "rd_pop_spread_dir",
+                            true,
+                            if state.spread_rtl { 1 } else { 0 },
+                            &["좌 → 우", "우 → 좌"],
+                        ) {
+                            state.spread_rtl = idx == 1;
+                            prefs_changed = true;
+                        }
                     }
 
                     if prefs_changed {

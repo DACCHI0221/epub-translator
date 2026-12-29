@@ -477,6 +477,7 @@ pub struct ScannedGgufModel {
     pub display_name: String,
     pub size_bytes: u64,
     pub source_kind: ScannedModelKind,
+    pub mmproj_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -721,6 +722,7 @@ pub struct WorkProfile {
     pub episodes: Vec<TocEpisode>,
     pub epub_done_sentences: usize,
     pub epub_total_sentences: usize,
+    pub epub_note: String,
     pub last_episode_id: Option<String>,
     pub last_read_at: Option<String>,
     pub created_at: Option<String>,
@@ -1547,6 +1549,11 @@ pub enum WorkerEvent {
         filename: String,
         el_idx: usize,
         result: Result<Option<String>, String>,
+    },
+    EpubIllustrationsFinished {
+        done_count: usize,
+        total: usize,
+        error: Option<String>,
     },
     ParagraphRetranslateFinished {
         filename: String,

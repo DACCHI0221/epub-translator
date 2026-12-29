@@ -220,6 +220,7 @@ fn collect_gguf_in_dir(
             display_name,
             size_bytes: meta.len(),
             source_kind: ScannedModelKind::GgufFile,
+            mmproj_path: None,
         });
     }
 }
@@ -309,12 +310,23 @@ fn walk_ollama_manifest_dir(
             .and_then(|v| v.as_u64())
             .filter(|&s| s > 0)
             .unwrap_or_else(|| blob_meta.len());
+        let mmproj_path = layers
+            .iter()
+            .find(|l| {
+                l.get("mediaType")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|mt| mt == "application/vnd.ollama.image.projector")
+            })
+            .and_then(|l| l.get("digest").and_then(|v| v.as_str()))
+            .map(|d| blobs_dir.join(d.replace(':', "-")))
+            .filter(|p| p.is_file());
         out.push(ScannedGgufModel {
             path: blob_path,
             file_name: blob_name,
             display_name,
             size_bytes,
             source_kind: ScannedModelKind::OllamaBlob { repo_hint, tag },
+            mmproj_path,
         });
     }
 }
@@ -378,6 +390,113 @@ pub fn find_artifact_local_path(
             ScannedModelKind::GgufFile => false,
         })
         .map(|m| m.path.clone())
+}
+
+pub fn resolve_mmproj_for_model(
+    cfg: &LocalLlmConfig,
+    model_path: &Path,
+    scanned: &[ScannedGgufModel],
+) -> Option<PathBuf> {
+    let model_canon = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    if let Some(found) = scanned.iter().find(|m| {
+        let mc = fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone());
+        m.path == model_path || mc == model_canon
+    }) {
+        if let Some(ref mp) = found.mmproj_path {
+            if mp.is_file() {
+                return Some(mp.clone());
+            }
+        }
+    }
+
+    let models_dir = resolve_models_dir(cfg);
+    let model_name_low = model_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_translate_sub = model_name_low.contains("translate")
+        && model_name_low.contains("e4b");
+
+    if !is_translate_sub && cfg.model_family != LocalModelFamily::CustomGguf {
+        if let Some(art) = lookup_artifact(cfg.model_family, cfg.quant) {
+            if let Some(local_name) = art.mmproj_local_name {
+                let c1 = models_dir.join(local_name);
+                if c1.is_file() {
+                    return Some(c1);
+                }
+                if let Some(parent) = model_path.parent() {
+                    let c2 = parent.join(local_name);
+                    if c2.is_file() {
+                        return Some(c2);
+                    }
+                }
+            }
+        }
+    }
+
+    let family_hint = if is_translate_sub {
+        Some("translate")
+    } else if model_name_low.contains("gemma-4-e4b") || model_name_low.contains("gemma4-e4b") {
+        Some("e4b")
+    } else if model_name_low.contains("gemma-4-12b") || model_name_low.contains("gemma4-12b") {
+        Some("12b")
+    } else if model_name_low.contains("gemma-4-26b") || model_name_low.contains("gemma4-26b") {
+        Some("26b")
+    } else if model_name_low.contains("gemma-4-31b") || model_name_low.contains("gemma4-31b") {
+        Some("31b")
+    } else {
+        None
+    };
+
+    let mut search_dirs = Vec::new();
+    if let Some(parent) = model_path.parent() {
+        search_dirs.push(parent.to_path_buf());
+    }
+    if models_dir.is_dir() && !search_dirs.iter().any(|d| d == &models_dir) {
+        search_dirs.push(models_dir.clone());
+    }
+
+    for dir in &search_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut mmprojs = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let low = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if low.starts_with("mmproj") && low.ends_with(".gguf") {
+                mmprojs.push((low, p));
+            }
+        }
+        if let Some(hint) = family_hint {
+            if is_translate_sub {
+                if let Some((_, p)) = mmprojs
+                    .iter()
+                    .find(|(low, _)| low.contains("translate") && low.contains("e4b"))
+                {
+                    return Some(p.clone());
+                }
+            } else if let Some((_, p)) = mmprojs.iter().find(|(low, _)| low.contains(hint)) {
+                return Some(p.clone());
+            }
+        } else if !is_translate_sub {
+            let is_dedicated_subdir = model_path
+                .parent()
+                .is_some_and(|parent| parent == dir && parent != models_dir);
+            if is_dedicated_subdir && mmprojs.len() == 1 {
+                return Some(mmprojs[0].1.clone());
+            }
+        }
+    }
+    None
 }
 
 pub fn resolve_active_model_path(
@@ -850,73 +969,120 @@ pub async fn download_runtime_and_model(
 
     let models_dir = resolve_models_dir(&cfg);
     let final_path = models_dir.join(artifact.file_name);
-    if final_path.is_file() {
-        let _ = tx.send(WorkerEvent::LocalDownloadFinished {
-            ok: true,
-            cancelled: false,
-            message: format!("{} 준비 완료", artifact.full_label()),
-        });
-        repaint.request_repaint();
-        return;
-    }
-
-    let part_path = models_dir.join(format!("{}.part", artifact.file_name));
-    emit_log(
-        LogLevel::Info,
-        format!("[로컬] 모델 다운로드: {}", artifact.file_name),
-    );
-    match stream_file_with_progress(
-        &client,
-        &artifact.download_url(),
-        &part_path,
-        &artifact.full_label(),
-        &cancel,
-        &tx,
-        &repaint,
-    )
-    .await
-    {
-        Ok(()) => {
-            if let Err(e) = fs::rename(&part_path, &final_path) {
-                let _ = fs::remove_file(&part_path);
-                let _ = tx.send(WorkerEvent::LocalDownloadFinished {
-                    ok: false,
-                    cancelled: false,
-                    message: format!("모델 파일 이동 실패: {e}"),
-                });
-            } else {
+    if !final_path.is_file() {
+        let part_path = models_dir.join(format!("{}.part", artifact.file_name));
+        emit_log(
+            LogLevel::Info,
+            format!("[로컬] 모델 다운로드: {}", artifact.file_name),
+        );
+        match stream_file_with_progress(
+            &client,
+            &artifact.download_url(),
+            &part_path,
+            &artifact.full_label(),
+            &cancel,
+            &tx,
+            &repaint,
+        )
+        .await
+        {
+            Ok(()) => {
+                if let Err(e) = fs::rename(&part_path, &final_path) {
+                    let _ = fs::remove_file(&part_path);
+                    let _ = tx.send(WorkerEvent::LocalDownloadFinished {
+                        ok: false,
+                        cancelled: false,
+                        message: format!("모델 파일 이동 실패: {e}"),
+                    });
+                    repaint.request_repaint();
+                    return;
+                }
                 emit_log(
                     LogLevel::Success,
                     format!("[로컬] 다운로드 완료: {}", final_path.display()),
                 );
-                let _ = tx.send(WorkerEvent::LocalDownloadFinished {
-                    ok: true,
-                    cancelled: false,
-                    message: format!("{} 다운로드 완료", artifact.full_label()),
-                });
             }
-        }
-        Err(e) => {
-            let cancelled = e == "__CANCELLED__";
-            if cancelled {
-                emit_log(
-                    LogLevel::Warning,
-                    "[로컬] 다운로드가 중단되었습니다.".to_string(),
-                );
-            } else {
-                emit_log(LogLevel::Error, format!("[로컬] 다운로드 실패: {e}"));
-            }
-            let _ = tx.send(WorkerEvent::LocalDownloadFinished {
-                ok: false,
-                cancelled,
-                message: if cancelled {
-                    "다운로드 중단됨".to_string()
+            Err(e) => {
+                let cancelled = e == "__CANCELLED__";
+                if cancelled {
+                    emit_log(
+                        LogLevel::Warning,
+                        "[로컬] 다운로드가 중단되었습니다.".to_string(),
+                    );
                 } else {
-                    e
-                },
-            });
+                    emit_log(LogLevel::Error, format!("[로컬] 다운로드 실패: {e}"));
+                }
+                let _ = tx.send(WorkerEvent::LocalDownloadFinished {
+                    ok: false,
+                    cancelled,
+                    message: if cancelled {
+                        "다운로드 중단됨".to_string()
+                    } else {
+                        e
+                    },
+                });
+                repaint.request_repaint();
+                return;
+            }
         }
     }
+
+    if let (Some(mm_url), Some(mm_name)) =
+        (artifact.mmproj_download_url(), artifact.mmproj_local_name)
+    {
+        let mm_final = models_dir.join(mm_name);
+        if !mm_final.is_file() && !cancel.load(Ordering::Relaxed) {
+            let mm_part = models_dir.join(format!("{mm_name}.part"));
+            emit_log(
+                LogLevel::Info,
+                format!("[로컬] 비전 프로젝터(mmproj) 다운로드: {mm_name}"),
+            );
+            match stream_file_with_progress(
+                &client,
+                &mm_url,
+                &mm_part,
+                "비전 프로젝터 (mmproj)",
+                &cancel,
+                &tx,
+                &repaint,
+            )
+            .await
+            {
+                Ok(()) => {
+                    if let Err(e) = fs::rename(&mm_part, &mm_final) {
+                        let _ = fs::remove_file(&mm_part);
+                        emit_log(
+                            LogLevel::Warning,
+                            format!("[로컬] 비전 프로젝터(mmproj) 다운로드 생략: {e}"),
+                        );
+                    } else {
+                        emit_log(
+                            LogLevel::Success,
+                            format!("[로컬] 비전 프로젝터 준비 완료: {mm_name}"),
+                        );
+                    }
+                }
+                Err(e) if e == "__CANCELLED__" => {
+                    emit_log(
+                        LogLevel::Warning,
+                        "[로컬] 비전 프로젝터 다운로드가 중단되었습니다 (텍스트 모델은 사용 가능).".to_string(),
+                    );
+                }
+                Err(e) => {
+                    emit_log(
+                        LogLevel::Warning,
+                        format!("[로컬] 비전 프로젝터(mmproj) 다운로드 생략: {e}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let _ = tx.send(WorkerEvent::LocalDownloadFinished {
+        ok: true,
+        cancelled: false,
+        message: format!("{} 준비 완료", artifact.full_label()),
+    });
     repaint.request_repaint();
 }
 
@@ -1048,6 +1214,7 @@ fn emit_llama_log_lines(lines: Vec<String>, tx: &UnboundedSender<WorkerEvent>, r
 struct RunningLocalServer {
     child: Child,
     model_path: PathBuf,
+    mmproj_path: Option<PathBuf>,
     exe_path: PathBuf,
     context_size: usize,
     gpu_layers: i32,
@@ -1077,12 +1244,29 @@ impl LocalServerManager {
         repaint.request_repaint();
     }
 
+    pub async fn active_loaded_endpoint(&self) -> Option<(u16, PathBuf, String, bool)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(srv) = guard.as_mut() {
+            if let Ok(None) = srv.child.try_wait() {
+                return Some((
+                    srv.port,
+                    srv.model_path.clone(),
+                    srv.model_label.clone(),
+                    srv.mmproj_path.is_some(),
+                ));
+            }
+            *guard = None;
+        }
+        None
+    }
+
     pub async fn loaded_port_for(
         &self,
         model_path: &Path,
         exe_path: &Path,
         context_size: usize,
         gpu_layers: i32,
+        mmproj_path: Option<&Path>,
     ) -> Option<u16> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(srv) = guard.as_mut() {
@@ -1091,6 +1275,7 @@ impl LocalServerManager {
                     && srv.exe_path == exe_path
                     && srv.context_size == context_size
                     && srv.gpu_layers == gpu_layers
+                    && srv.mmproj_path.as_deref() == mmproj_path
                 {
                     return Some(srv.port);
                 }
@@ -1126,6 +1311,9 @@ impl LocalServerManager {
             return Err(msg);
         }
 
+        let scanned = scan_gguf_files(&resolve_models_dir(cfg));
+        let mut mmproj_opt = resolve_mmproj_for_model(cfg, &model_path, &scanned);
+
         self.unload_model(&tx, &repaint).await;
         self.set_status(
             LocalServerStatus::Starting {
@@ -1141,7 +1329,13 @@ impl LocalServerManager {
         let mut use_parallel_flag = true;
         let mut last_err = String::new();
 
-        for attempt in 0..5 {
+        for attempt in 0..6 {
+            let mmproj_gb = mmproj_opt
+                .as_ref()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len() as f64 / (1024.0 * 1024.0 * 1024.0))
+                .unwrap_or(0.0);
+            let effective_size_gb = model_size_gb + mmproj_gb;
             match self
                 .spawn_and_wait(
                     &exe,
@@ -1150,9 +1344,10 @@ impl LocalServerManager {
                     cfg.gpu_layers,
                     hw,
                     &model_path,
+                    mmproj_opt.as_deref(),
                     &model_label,
                     is_moe,
-                    model_size_gb,
+                    effective_size_gb,
                     use_ot_fallback,
                     thinking_mode,
                     use_parallel_flag,
@@ -1164,52 +1359,62 @@ impl LocalServerManager {
             {
                 Ok((p, mode)) => return Ok((p, mode)),
                 Err(err) => {
-                    let err_low = err.to_ascii_lowercase();
-                    let can_retry = attempt < 4
-                        && (err_low.contains("unknown argument")
-                            || err_low.contains("invalid argument"))
-                        && !cancel.load(Ordering::Relaxed);
-                    if !can_retry {
+                    if cancel.load(Ordering::Relaxed) {
                         return Err(err);
                     }
+                    let err_low = err.to_ascii_lowercase();
+                    let can_retry_args = attempt < 5
+                        && (err_low.contains("unknown argument")
+                            || err_low.contains("invalid argument"));
                     let mut adjusted = false;
-                    if use_parallel_flag && err_low.contains("parallel") {
-                        use_parallel_flag = false;
-                        adjusted = true;
-                        let _ = tx.send(WorkerEvent::Log {
-                            level: LogLevel::Warning,
-                            text: "[로컬] --parallel 미지원 버전 감지, 옵션 제외 후 재시도합니다."
-                                .to_string(),
-                        });
+                    if can_retry_args {
+                        if use_parallel_flag && err_low.contains("parallel") {
+                            use_parallel_flag = false;
+                            adjusted = true;
+                            let _ = tx.send(WorkerEvent::Log {
+                                level: LogLevel::Warning,
+                                text: "[로컬] --parallel 미지원 버전 감지, 옵션 제외 후 재시도합니다."
+                                    .to_string(),
+                            });
+                        }
+                        if thinking_mode == ThinkingFlagMode::ReasoningOff
+                            && err_low.contains("reasoning")
+                        {
+                            thinking_mode = ThinkingFlagMode::ChatTemplateKwargs;
+                            adjusted = true;
+                            let _ = tx.send(WorkerEvent::Log {
+                                level: LogLevel::Warning,
+                                text: "[로컬] --reasoning 미지원 버전 감지, --chat-template-kwargs로 재시도합니다."
+                                    .to_string(),
+                            });
+                        } else if thinking_mode == ThinkingFlagMode::ChatTemplateKwargs
+                            && (err_low.contains("chat-template-kwargs")
+                                || err_low.contains("enable_thinking"))
+                        {
+                            thinking_mode = ThinkingFlagMode::None;
+                            adjusted = true;
+                            let _ = tx.send(WorkerEvent::Log {
+                                level: LogLevel::Warning,
+                                text: "[로컬] --chat-template-kwargs 미지원 버전 감지, 옵션 제외 후 재시도합니다."
+                                    .to_string(),
+                            });
+                        }
+                        if is_moe && !use_ot_fallback && err_low.contains("cpu-moe") {
+                            use_ot_fallback = true;
+                            adjusted = true;
+                            let _ = tx.send(WorkerEvent::Log {
+                                level: LogLevel::Warning,
+                                text: "[로컬] --cpu-moe 미지원 버전 감지, -ot 폴백으로 재시도합니다."
+                                    .to_string(),
+                            });
+                        }
                     }
-                    if thinking_mode == ThinkingFlagMode::ReasoningOff
-                        && err_low.contains("reasoning")
-                    {
-                        thinking_mode = ThinkingFlagMode::ChatTemplateKwargs;
+                    if !adjusted && mmproj_opt.is_some() && attempt < 5 {
+                        mmproj_opt = None;
                         adjusted = true;
                         let _ = tx.send(WorkerEvent::Log {
                             level: LogLevel::Warning,
-                            text: "[로컬] --reasoning 미지원 버전 감지, --chat-template-kwargs로 재시도합니다."
-                                .to_string(),
-                        });
-                    } else if thinking_mode == ThinkingFlagMode::ChatTemplateKwargs
-                        && (err_low.contains("chat-template-kwargs")
-                            || err_low.contains("enable_thinking"))
-                    {
-                        thinking_mode = ThinkingFlagMode::None;
-                        adjusted = true;
-                        let _ = tx.send(WorkerEvent::Log {
-                            level: LogLevel::Warning,
-                            text: "[로컬] --chat-template-kwargs 미지원 버전 감지, 옵션 제외 후 재시도합니다."
-                                .to_string(),
-                        });
-                    }
-                    if is_moe && !use_ot_fallback && err_low.contains("cpu-moe") {
-                        use_ot_fallback = true;
-                        adjusted = true;
-                        let _ = tx.send(WorkerEvent::Log {
-                            level: LogLevel::Warning,
-                            text: "[로컬] --cpu-moe 미지원 버전 감지, -ot 폴백으로 재시도합니다."
+                            text: "[로컬] mmproj 로드 실패, 텍스트 전용 모드로 재시도합니다."
                                 .to_string(),
                         });
                     }
@@ -1233,6 +1438,7 @@ impl LocalServerManager {
         gpu_layers: i32,
         hw: &HardwareInfo,
         model_path: &Path,
+        mmproj_path: Option<&Path>,
         model_label: &str,
         is_moe: bool,
         model_size_gb: f64,
@@ -1250,11 +1456,14 @@ impl LocalServerManager {
             .unwrap_or_else(|| work_dir.clone());
         let (offload_args, offload_mode) =
             compute_offload_args(gpu_layers, hw, is_moe, model_size_gb, use_ot_fallback);
-        let gpu_mode = if offload_mode == "CPU" {
+        let mut gpu_mode = if offload_mode == "CPU" {
             "CPU".to_string()
         } else {
             format!("{backend_label} · {offload_mode}")
         };
+        if mmproj_path.is_some() {
+            gpu_mode.push_str(" · 비전");
+        }
 
         let logs_dir = resolve_portable_root().join("logs");
         let _ = fs::create_dir_all(&logs_dir);
@@ -1285,6 +1494,9 @@ impl LocalServerManager {
             .arg("--ctx-size")
             .arg(context_size.to_string())
             .arg("--jinja");
+        if let Some(mp) = mmproj_path {
+            cmd.arg("--mmproj").arg(mp);
+        }
         if use_parallel_flag {
             cmd.arg("--parallel").arg("1");
         }
@@ -1376,6 +1588,7 @@ impl LocalServerManager {
                     *guard = Some(RunningLocalServer {
                         child,
                         model_path: model_path.to_path_buf(),
+                        mmproj_path: mmproj_path.map(|p| p.to_path_buf()),
                         exe_path: exe.to_path_buf(),
                         context_size,
                         gpu_layers,
@@ -1523,9 +1736,11 @@ mod tests {
 
         let digest1 = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let blob1 = blobs.join("sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let proj1 = blobs.join("sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         fs::write(&blob1, b"modelbytes").unwrap();
+        fs::write(&proj1, b"projbytes").unwrap();
         let manifest1 = format!(
-            r#"{{"schemaVersion":2,"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"{digest1}","size":7366423360}},{{"mediaType":"application/vnd.ollama.image.projector","digest":"sha256:bbbb","size":100}}]}}"#
+            r#"{{"schemaVersion":2,"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"{digest1}","size":7366423360}},{{"mediaType":"application/vnd.ollama.image.projector","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":100}}]}}"#
         );
         fs::write(m1_dir.join("UD-Q4_K_XL"), &manifest1).unwrap();
         fs::write(m2_dir.join("UD-Q4_K_XL"), &manifest1).unwrap();
@@ -1550,6 +1765,51 @@ mod tests {
         let art = lookup_artifact(LocalModelFamily::Gemma4_12B, LocalQuant::UdQ4KXl).unwrap();
         let matched = find_artifact_local_path(&cfg, art, &found);
         assert_eq!(matched.as_deref(), Some(blob1.as_path()));
+        assert_eq!(found[1].mmproj_path.as_deref(), Some(proj1.as_path()));
+        assert_eq!(
+            resolve_mmproj_for_model(&cfg, &blob1, &found).as_deref(),
+            Some(proj1.as_path())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_mmproj_family_matching_no_cross_pair() {
+        let dir = std::env::temp_dir().join(format!("epub_tr_mmproj_match_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let m12 = dir.join("gemma-4-12b-it-UD-Q4_K_XL.gguf");
+        let me4b = dir.join("gemma-4-E4B-it-UD-Q4_K_XL.gguf");
+        let msub = dir.join("translate_gemma4_sub-E4B-Q4_K_XL.gguf");
+        let mm12 = dir.join("mmproj-gemma-4-12b-it-BF16.gguf");
+        fs::write(&m12, b"m").unwrap();
+        fs::write(&me4b, b"m").unwrap();
+        fs::write(&msub, b"m").unwrap();
+        fs::write(&mm12, b"p").unwrap();
+
+        let cfg_12 = LocalLlmConfig {
+            models_dir: dir.to_string_lossy().into_owned(),
+            model_family: LocalModelFamily::Gemma4_12B,
+            ..Default::default()
+        };
+        let cfg_e4b = LocalLlmConfig {
+            models_dir: dir.to_string_lossy().into_owned(),
+            model_family: LocalModelFamily::Gemma4E4B,
+            ..Default::default()
+        };
+        let cfg_sub = LocalLlmConfig {
+            models_dir: dir.to_string_lossy().into_owned(),
+            model_family: LocalModelFamily::TranslateGemma4SubE4B,
+            ..Default::default()
+        };
+        let scanned = scan_gguf_files(&dir);
+        assert_eq!(
+            resolve_mmproj_for_model(&cfg_12, &m12, &scanned).as_deref(),
+            Some(mm12.as_path())
+        );
+        assert_eq!(resolve_mmproj_for_model(&cfg_e4b, &me4b, &scanned), None);
+        assert_eq!(resolve_mmproj_for_model(&cfg_sub, &msub, &scanned), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

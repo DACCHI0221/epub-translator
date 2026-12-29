@@ -44,6 +44,8 @@ pub struct LocalModelArtifact {
     pub quant_label: &'static str,
     pub hf_repo: &'static str,
     pub file_name: &'static str,
+    pub mmproj_hf_file: Option<&'static str>,
+    pub mmproj_local_name: Option<&'static str>,
     pub approx_size_gb: f64,
     pub gpu_req_vram_gb: f64,
     pub is_moe: bool,
@@ -55,6 +57,12 @@ impl LocalModelArtifact {
             "https://huggingface.co/{}/resolve/main/{}",
             self.hf_repo, self.file_name
         )
+    }
+
+    pub fn mmproj_download_url(&self) -> Option<String> {
+        self.mmproj_hf_file.map(|f| {
+            format!("https://huggingface.co/{}/resolve/main/{}", self.hf_repo, f)
+        })
     }
 
     pub fn full_label(&self) -> String {
@@ -108,6 +116,8 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         quant_label: "UD-Q4_K_XL",
         hf_repo: "unsloth/gemma-4-E4B-it-GGUF",
         file_name: "gemma-4-E4B-it-UD-Q4_K_XL.gguf",
+        mmproj_hf_file: Some("mmproj-BF16.gguf"),
+        mmproj_local_name: Some("mmproj-gemma-4-E4B-it-BF16.gguf"),
         approx_size_gb: 4.77,
         gpu_req_vram_gb: 5.5,
         is_moe: false,
@@ -119,6 +129,8 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         quant_label: "UD-Q5_K_XL",
         hf_repo: "unsloth/gemma-4-E4B-it-GGUF",
         file_name: "gemma-4-E4B-it-UD-Q5_K_XL.gguf",
+        mmproj_hf_file: Some("mmproj-BF16.gguf"),
+        mmproj_local_name: Some("mmproj-gemma-4-E4B-it-BF16.gguf"),
         approx_size_gb: 6.20,
         gpu_req_vram_gb: 7.0,
         is_moe: false,
@@ -130,6 +142,8 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         quant_label: "UD-Q4_K_XL",
         hf_repo: "unsloth/gemma-4-12b-it-GGUF",
         file_name: "gemma-4-12b-it-UD-Q4_K_XL.gguf",
+        mmproj_hf_file: Some("mmproj-BF16.gguf"),
+        mmproj_local_name: Some("mmproj-gemma-4-12b-it-BF16.gguf"),
         approx_size_gb: 6.86,
         gpu_req_vram_gb: 7.5,
         is_moe: false,
@@ -141,6 +155,8 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         quant_label: "UD-Q5_K_XL",
         hf_repo: "unsloth/gemma-4-12b-it-GGUF",
         file_name: "gemma-4-12b-it-UD-Q5_K_XL.gguf",
+        mmproj_hf_file: Some("mmproj-BF16.gguf"),
+        mmproj_local_name: Some("mmproj-gemma-4-12b-it-BF16.gguf"),
         approx_size_gb: 8.01,
         gpu_req_vram_gb: 9.5,
         is_moe: false,
@@ -152,6 +168,8 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         quant_label: "UD-Q4_K_XL",
         hf_repo: "unsloth/gemma-4-26B-A4B-it-GGUF",
         file_name: "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+        mmproj_hf_file: Some("mmproj-BF16.gguf"),
+        mmproj_local_name: Some("mmproj-gemma-4-26B-A4B-it-BF16.gguf"),
         approx_size_gb: 15.84,
         gpu_req_vram_gb: 17.5,
         is_moe: true,
@@ -163,6 +181,8 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         quant_label: "UD-Q5_K_XL",
         hf_repo: "unsloth/gemma-4-26B-A4B-it-GGUF",
         file_name: "gemma-4-26B-A4B-it-UD-Q5_K_XL.gguf",
+        mmproj_hf_file: Some("mmproj-BF16.gguf"),
+        mmproj_local_name: Some("mmproj-gemma-4-26B-A4B-it-BF16.gguf"),
         approx_size_gb: 19.76,
         gpu_req_vram_gb: 21.5,
         is_moe: true,
@@ -174,6 +194,8 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         quant_label: "UD-Q4_K_XL",
         hf_repo: "unsloth/gemma-4-31B-it-GGUF",
         file_name: "gemma-4-31B-it-UD-Q4_K_XL.gguf",
+        mmproj_hf_file: Some("mmproj-BF16.gguf"),
+        mmproj_local_name: Some("mmproj-gemma-4-31B-it-BF16.gguf"),
         approx_size_gb: 17.53,
         gpu_req_vram_gb: 19.5,
         is_moe: false,
@@ -185,6 +207,8 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         quant_label: "UD-Q5_K_XL",
         hf_repo: "unsloth/gemma-4-31B-it-GGUF",
         file_name: "gemma-4-31B-it-UD-Q5_K_XL.gguf",
+        mmproj_hf_file: Some("mmproj-BF16.gguf"),
+        mmproj_local_name: Some("mmproj-gemma-4-31B-it-BF16.gguf"),
         approx_size_gb: 20.39,
         gpu_req_vram_gb: 23.0,
         is_moe: false,
@@ -196,6 +220,8 @@ pub const LOCAL_MODEL_CATALOG: [LocalModelArtifact; 9] = [
         quant_label: "Q4_K_XL",
         hf_repo: "17slever17/translate-gemma-4-sub-e4b-GGUF",
         file_name: "translate_gemma4_sub-E4B-Q4_K_XL.gguf",
+        mmproj_hf_file: None,
+        mmproj_local_name: None,
         approx_size_gb: 4.77,
         gpu_req_vram_gb: 5.5,
         is_moe: false,

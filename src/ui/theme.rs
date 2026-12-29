@@ -1443,39 +1443,44 @@ pub fn show_oled_modal<R>(
     egui::Area::new(Id::new(("oled_modal_card", id_salt)))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .constrain(true)
         .show(ctx, |ui| {
             Frame::new()
                 .fill(BG_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                 .corner_radius(CornerRadius::same(RADIUS_CARD))
-                .inner_margin(Margin::same(20))
+                .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
-                    ui.set_width(clamped_w);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(title)
-                                .font(font_medium(15.0))
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(
-                                ui,
-                                &format!("modal_close_{id_salt}"),
-                                true,
-                                IconKind::Close,
-                                Vec2::splat(26.0),
-                                "닫기",
-                            )
-                            .clicked()
-                            {
-                                *open = false;
-                            }
+                    ui.vertical(|ui| {
+                        ui.set_width(clamped_w);
+                        ui.set_max_width(clamped_w);
+                        ui.horizontal(|ui| {
+                            ui.set_height(26.0);
+                            ui.label(
+                                RichText::new(title)
+                                    .font(font_medium(14.5))
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    &format!("modal_close_{id_salt}"),
+                                    true,
+                                    IconKind::Close,
+                                    Vec2::splat(24.0),
+                                    "닫기",
+                                )
+                                .clicked()
+                                {
+                                    *open = false;
+                                }
+                            });
                         });
+                        ui.add_space(8.0);
+                        hairline_divider(ui);
+                        ui.add_space(12.0);
+                        result = Some(add_contents(ui));
                     });
-                    ui.add_space(10.0);
-                    hairline_divider(ui);
-                    ui.add_space(14.0);
-                    result = Some(add_contents(ui));
                 });
         });
     result

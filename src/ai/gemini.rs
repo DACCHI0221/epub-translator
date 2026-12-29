@@ -384,7 +384,7 @@ pub async fn call_gemini_vision(
             "contents": [{
                 "role": "user",
                 "parts": [
-                    { "inline_data": { "mime_type": "image/jpeg", "data": jpeg_base64 } },
+                    { "inlineData": { "mimeType": "image/jpeg", "data": jpeg_base64 } },
                     { "text": user_prompt }
                 ]
             }],
@@ -431,7 +431,21 @@ pub async fn call_gemini_vision(
         _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
         r = resp.json() => r.map_err(|e| GeminiCallError::Transient(format!("비전 응답 파싱 실패: {e}")))?,
     };
-    Ok(extract_text_from_response(&body))
+    let text = extract_text_from_response(&body);
+    if text.trim().is_empty() {
+        let block_reason = body
+            .pointer("/promptFeedback/blockReason")
+            .and_then(|v| v.as_str());
+        let finish_reason = body
+            .pointer("/candidates/0/finishReason")
+            .and_then(|v| v.as_str());
+        if let Some(reason) = block_reason.or(finish_reason) {
+            if !reason.eq_ignore_ascii_case("STOP") {
+                return Err(GeminiCallError::Transient(format!("비전 응답 차단 ({reason})")));
+            }
+        }
+    }
+    Ok(text)
 }
 
 #[allow(clippy::too_many_arguments)]
