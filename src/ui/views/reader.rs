@@ -36,6 +36,14 @@ pub struct ImageLightboxState {
     pub pan: Vec2,
 }
 
+#[derive(Debug, Clone)]
+pub struct ReaderContextMenu {
+    pub pos: Pos2,
+    pub chapter_filename: String,
+    pub sent_id: String,
+    pub current_text: String,
+}
+
 pub struct ReaderState {
     pub mode: ReaderMode,
     pub is_fullscreen: bool,
@@ -59,6 +67,7 @@ pub struct ReaderState {
     pub editing_sent_id: Option<(String, String)>,
     pub editing_buffer: String,
     pub focus_edit_pending: bool,
+    pub context_menu: Option<ReaderContextMenu>,
     pub pending_jump_pos: Option<(String, String)>,
     pub failed_jump_cursor: usize,
     pub row_heights: HashMap<(usize, usize), f32>,
@@ -93,6 +102,7 @@ impl Default for ReaderState {
             editing_sent_id: None,
             editing_buffer: String::new(),
             focus_edit_pending: false,
+            context_menu: None,
             pending_jump_pos: None,
             failed_jump_cursor: 0,
             row_heights: HashMap::new(),
@@ -132,6 +142,7 @@ impl ReaderState {
         self.last_wheel_input = None;
         self.editing_sent_id = None;
         self.editing_buffer.clear();
+        self.context_menu = None;
         self.pending_jump_pos = None;
         self.failed_jump_cursor = 0;
         self.lightbox = None;
@@ -151,6 +162,7 @@ pub enum ReaderAction {
     PickFileToRead,
     ToggleFullscreen,
     PreferencesChanged,
+    RetranslateSentence { filename: String, sent_id: String },
 }
 
 #[derive(Clone)]
@@ -215,6 +227,9 @@ pub fn render_reader_view(
     active_doc: Option<&Arc<RwLock<EpubDocument>>>,
     checkpoint_source: Option<&PathBuf>,
     is_translating: bool,
+    tok_per_sec: Option<f32>,
+    retranslating_sent: Option<&(String, String)>,
+    backend_ready: bool,
     last_translated_pos: Option<&(String, String)>,
     pending_manual_pos: Option<&(String, String)>,
 ) -> Vec<ReaderAction> {
@@ -444,17 +459,19 @@ pub fn render_reader_view(
             let right_cluster_w = if compact_bar { 206.0_f32 } else { 244.0_f32 };
             let left_budget = (bar_w - right_cluster_w - 8.0).max(160.0);
             let goto_label = if ultra_compact { "위치" } else { "번역 위치" };
-            let progress_text = if is_translating && !compact_bar {
-                format!("번역 중 · {done_cnt}/{total_cnt}")
-            } else {
-                format!("{done_cnt}/{total_cnt}")
+            let progress_text = match (is_translating, compact_bar, tok_per_sec) {
+                (true, false, Some(tps)) => format!("번역 중 · {done_cnt}/{total_cnt} · {tps:.1} tok/s"),
+                (true, false, None) => format!("번역 중 · {done_cnt}/{total_cnt}"),
+                (true, true, Some(tps)) => format!("{done_cnt}/{total_cnt} · {tps:.1} t/s"),
+                _ => format!("{done_cnt}/{total_cnt}"),
             };
             let left_other_w = 32.0
                 + 32.0
-                + if is_translating && !compact_bar {
-                    112.0
-                } else {
-                    70.0
+                + match (is_translating, compact_bar, tok_per_sec.is_some()) {
+                    (true, false, true) => 188.0,
+                    (true, false, false) => 112.0,
+                    (true, true, true) => 126.0,
+                    _ => 70.0,
                 }
                 + if ultra_compact { 52.0 } else { 76.0 }
                 + 34.0;
@@ -482,6 +499,7 @@ pub fn render_reader_view(
                             state.current_page_idx = 0;
                             state.wheel_accum = 0.0;
                             state.editing_sent_id = None;
+                            state.context_menu = None;
                             if state.mode == ReaderMode::ContinuousScroll {
                                 state.pending_scroll_to_chapter =
                                     Some(state.selected_chapter_idx);
@@ -518,6 +536,7 @@ pub fn render_reader_view(
                             state.current_page_idx = 0;
                             state.wheel_accum = 0.0;
                             state.editing_sent_id = None;
+                            state.context_menu = None;
                             if state.mode == ReaderMode::ContinuousScroll {
                                 state.pending_scroll_to_chapter =
                                     Some(state.selected_chapter_idx);
@@ -540,6 +559,7 @@ pub fn render_reader_view(
                             state.current_page_idx = 0;
                             state.wheel_accum = 0.0;
                             state.editing_sent_id = None;
+                            state.context_menu = None;
                             if state.mode == ReaderMode::ContinuousScroll {
                                 state.pending_scroll_to_chapter =
                                     Some(state.selected_chapter_idx);
@@ -699,14 +719,17 @@ pub fn render_reader_view(
         state.mode = new_mode;
         state.wheel_accum = 0.0;
         state.editing_sent_id = None;
+        state.context_menu = None;
     }
 
     ui.add_space(4.0);
     ui.separator();
 
     let mut pending_save: Option<(String, String, String)> = None;
-    let block_reader_keys =
-        state.lightbox.is_some() || state.settings_popover_open || state.editing_sent_id.is_some();
+    let block_reader_keys = state.lightbox.is_some()
+        || state.settings_popover_open
+        || state.editing_sent_id.is_some()
+        || state.context_menu.is_some();
 
     match state.mode {
         ReaderMode::ContinuousScroll => {
@@ -717,6 +740,7 @@ pub fn render_reader_view(
                 &flat_items,
                 col_w,
                 scroll_anchor_id,
+                retranslating_sent,
                 &mut pending_save,
             );
         }
@@ -730,6 +754,7 @@ pub fn render_reader_view(
                 col_w,
                 page_anchor_id,
                 block_reader_keys,
+                retranslating_sent,
                 &mut pending_save,
             );
         }
@@ -738,6 +763,17 @@ pub fn render_reader_view(
     // 2. Floating Reading Settings Popover
     if state.settings_popover_open {
         render_settings_popover(ui.ctx(), state, settings_btn_rect, &mut actions);
+    }
+
+    // 2b. Right-Click Sentence Context Menu (편집 / 재번역)
+    if state.context_menu.is_some() {
+        render_context_menu(
+            ui.ctx(),
+            state,
+            backend_ready,
+            retranslating_sent.is_some(),
+            &mut actions,
+        );
     }
 
     // 3. Full-Viewport Image Lightbox
@@ -761,6 +797,115 @@ pub fn render_reader_view(
     }
 
     actions
+}
+
+fn render_context_menu(
+    ctx: &egui::Context,
+    state: &mut ReaderState,
+    backend_ready: bool,
+    is_retranslating_any: bool,
+    actions: &mut Vec<ReaderAction>,
+) {
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        state.context_menu = None;
+        return;
+    }
+    let Some(menu) = state.context_menu.clone() else {
+        return;
+    };
+    let menu_w = 140.0_f32;
+    let screen = ctx.screen_rect();
+    let anchor = Pos2::new(
+        menu.pos
+            .x
+            .clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0)),
+        menu.pos
+            .y
+            .clamp(8.0, (screen.bottom() - 80.0).max(8.0)),
+    );
+
+    let area_resp = egui::Area::new(Id::new("rd_sentence_ctx_menu"))
+        .order(Order::Foreground)
+        .fixed_pos(anchor)
+        .constrain(true)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(RADIUS_CARD))
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    let row_w = menu_w - 8.0;
+                    ui.set_width(row_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                    let menu_row = |ui: &mut Ui, label: &str, enabled: bool| {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(row_w, 30.0),
+                            if enabled { Sense::click() } else { Sense::hover() },
+                        );
+                        if enabled && resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(RADIUS_CONTROL),
+                                BG_RAISED,
+                            );
+                        }
+                        let fg = if !enabled {
+                            TEXT_MUTED
+                        } else if resp.hovered() {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        ui.painter().text(
+                            Pos2::new(rect.left() + 10.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(12.5),
+                            fg,
+                        );
+                        resp
+                    };
+
+                    if menu_row(ui, "편집", true).clicked() {
+                        state.editing_sent_id =
+                            Some((menu.chapter_filename.clone(), menu.sent_id.clone()));
+                        state.editing_buffer = menu.current_text.clone();
+                        state.focus_edit_pending = true;
+                        state.context_menu = None;
+                    }
+
+                    let can_retranslate = backend_ready && !is_retranslating_any;
+                    let mut rt_resp = menu_row(ui, "재번역", can_retranslate);
+                    if !backend_ready {
+                        rt_resp = rt_resp.on_hover_text("설정에서 번역 백엔드를 먼저 준비하세요");
+                    } else if is_retranslating_any {
+                        rt_resp = rt_resp.on_hover_text("다른 문장 재번역 진행 중");
+                    }
+                    if can_retranslate && rt_resp.clicked() {
+                        actions.push(ReaderAction::RetranslateSentence {
+                            filename: menu.chapter_filename.clone(),
+                            sent_id: menu.sent_id.clone(),
+                        });
+                        state.context_menu = None;
+                    }
+                });
+        });
+
+    let clicked_outside = ctx.input(|i| {
+        if i.pointer.primary_clicked() || i.pointer.secondary_clicked() {
+            if let Some(pos) = i.pointer.interact_pos() {
+                return !area_resp.response.rect.contains(pos);
+            }
+        }
+        false
+    });
+    if clicked_outside {
+        state.context_menu = None;
+    }
 }
 
 fn render_settings_popover(
@@ -1204,6 +1349,7 @@ fn render_image_lightbox(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_continuous_scroll(
     ui: &mut Ui,
     state: &mut ReaderState,
@@ -1211,6 +1357,7 @@ fn render_continuous_scroll(
     flat_items: &[FlatItem],
     col_w: f32,
     scroll_anchor_id: Id,
+    retranslating_sent: Option<&(String, String)>,
     pending_save: &mut Option<(String, String, String)>,
 ) {
     let avail_w = ui.available_width();
@@ -1316,6 +1463,7 @@ fn render_continuous_scroll(
                 None,
                 state,
                 doc_lock,
+                retranslating_sent,
                 pending_save,
             );
 
@@ -1360,6 +1508,7 @@ fn render_page_flip(
     col_w: f32,
     page_anchor_id: Id,
     block_reader_keys: bool,
+    retranslating_sent: Option<&(String, String)>,
     pending_save: &mut Option<(String, String, String)>,
 ) {
     let total_chapters = chapter_names.len();
@@ -1671,6 +1820,7 @@ fn render_page_flip(
                             Some(max_img_h),
                             state,
                             doc_lock,
+                            retranslating_sent,
                             pending_save,
                         );
                     }
@@ -1701,6 +1851,7 @@ fn render_page_flip(
                                 Some(max_img_h),
                                 state,
                                 doc_lock,
+                                retranslating_sent,
                                 pending_save,
                             );
                         }
@@ -1785,6 +1936,7 @@ fn render_page_flip(
             state.pending_page_tail = true;
         }
         state.editing_sent_id = None;
+        state.context_menu = None;
     } else if go_next && can_next {
         if spread_idx + 1 < total_spreads_cnt {
             let target_s = spread_idx + 1;
@@ -1798,6 +1950,7 @@ fn render_page_flip(
             state.current_page_idx = 0;
         }
         state.editing_sent_id = None;
+        state.context_menu = None;
     }
 }
 
@@ -1811,6 +1964,7 @@ fn render_flat_item(
     max_img_h: Option<f32>,
     state: &mut ReaderState,
     doc_lock: &Arc<RwLock<EpubDocument>>,
+    retranslating_sent: Option<&(String, String)>,
     pending_save: &mut Option<(String, String, String)>,
 ) -> f32 {
     let resp = ui.horizontal(|ui| {
@@ -1818,7 +1972,16 @@ fn render_flat_item(
         ui.vertical(|ui| {
             ui.set_width(col_w);
             ui.spacing_mut().item_spacing.y = 0.0;
-            render_flat_item_column(ui, item, col_w, max_img_h, state, doc_lock, pending_save);
+            render_flat_item_column(
+                ui,
+                item,
+                col_w,
+                max_img_h,
+                state,
+                doc_lock,
+                retranslating_sent,
+                pending_save,
+            );
         });
         let rem = (avail_w - side_pad - col_w).max(0.0);
         if rem > 0.0 {
@@ -1828,6 +1991,7 @@ fn render_flat_item(
     resp.response.rect.height()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_flat_item_column(
     ui: &mut Ui,
     item: &FlatItem,
@@ -1835,6 +1999,7 @@ fn render_flat_item_column(
     max_img_h: Option<f32>,
     state: &mut ReaderState,
     doc_lock: &Arc<RwLock<EpubDocument>>,
+    retranslating_sent: Option<&(String, String)>,
     pending_save: &mut Option<(String, String, String)>,
 ) {
     match item {
@@ -2131,17 +2296,12 @@ fn render_flat_item_column(
                 let (rect, lbl_resp) =
                     ui.allocate_exact_size(Vec2::new(alloc_w, galley.size().y), Sense::click());
                 ui.painter().galley(rect.min, galley.clone(), TEXT_PRIMARY);
-                if lbl_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if lbl_resp.clicked() {
-                    let target_idx = lbl_resp
-                        .interact_pointer_pos()
-                        .map(|pos| {
-                            let cursor = galley.cursor_from_pos(pos - rect.min);
-                            resolve_sentence_idx_at_char(&sent_ranges, cursor.ccursor.index)
-                        })
-                        .unwrap_or(0);
+                if lbl_resp.secondary_clicked() {
+                    let click_pos = lbl_resp.interact_pointer_pos().unwrap_or(rect.center());
+                    let target_idx = {
+                        let cursor = galley.cursor_from_pos(click_pos - rect.min);
+                        resolve_sentence_idx_at_char(&sent_ranges, cursor.ccursor.index)
+                    };
                     if let Some(target_s) = sentences.get(target_idx).or_else(|| sentences.first()) {
                         let init_text = match target_s.status {
                             SentenceStatus::Completed if !target_s.trans.is_empty() => {
@@ -2149,11 +2309,25 @@ fn render_flat_item_column(
                             }
                             _ => target_s.orig_display.clone(),
                         };
-                        state.editing_sent_id =
-                            Some((chapter_filename.clone(), target_s.sent_id.clone()));
-                        state.editing_buffer = init_text;
-                        state.focus_edit_pending = true;
+                        state.context_menu = Some(ReaderContextMenu {
+                            pos: click_pos,
+                            chapter_filename: chapter_filename.clone(),
+                            sent_id: target_s.sent_id.clone(),
+                            current_text: init_text,
+                        });
                     }
+                }
+
+                let is_retranslating_here = retranslating_sent.is_some_and(|(ch, sid)| {
+                    ch == chapter_filename && sentences.iter().any(|s| &s.sent_id == sid)
+                });
+                if is_retranslating_here {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("재번역 중...")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
                 }
 
                 if state.show_bilingual && !orig_display.trim().is_empty() {

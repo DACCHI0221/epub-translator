@@ -276,42 +276,21 @@ pub fn build_translation_prompt(
     let note_block = if trimmed_note.is_empty() {
         String::new()
     } else {
-        format!("\n[작품 고유명사 및 추가 지침]\n{trimmed_note}")
+        format!("\n[Glossary & Notes]\n{trimmed_note}")
     };
-    let lookahead_note = if lookahead_lines.is_empty() {
-        ""
+    let ref_note = if !lookahead_lines.is_empty() || (!use_prefill && g > 0) {
+        " Reference sections (<main id=\"이전문맥\">, <main id=\"후속원문\">) are context only; never translate or output them."
     } else {
-        "\n후속원문 섹션이 함께 주어질 수 있으며, 문맥 참고 전용이므로 절대 번역하거나 출력하지 말 것."
+        ""
     };
 
     let system_content = format!(
-        "[공리]\n\
-입력: 원문 섹션이 주어짐. 번역 섹션이 함께 주어질 수도 있으며, 기존 번역문이므로 그 다음 줄부터 마저 번역.\n\
-출력: 다른 어떠한 응답도 없이 <main id=\"번역\">으로 시작해 한국어 번역 결과만을 즉시 제공하고 반드시 </main>으로 종료. HTML 구조를 훼손하거나 삭제하지 않고 그대로 유지.{lookahead_note}\n\
-\n\
-섹션: <main id=\"섹션유형\">...</main> 형식.\n\
-원문 섹션: 각 줄은 <p id=\"ID\">원문</p> 형식. 번역 시 <p id=\"ID\"> 부분은 반드시 그대로 유지.\n\
-번역 섹션: 각 줄은 <p id=\"ID\">번역</p> 형식. 동일한 ID의 원문에 정확히 일대일대응하도록 번역 작성. 문장이 여러 줄에 걸쳐 있는 경우 절대로 문장을 임의로 합치지 않고 엄격하게 각 줄을 독립적으로 번역.\n\
-\n\
-[지침]\n\
-직역투를 피하며 최대한 자연스럽게 의역하되, 원문의 말투와 내용은 철저히 유지. 원문의 사실 관계를 왜곡하거나 고유명사의 과한 현지화 금지.\n\
-일본어 고유명사는 국립국어원 표기법을 무시하고 해당 장르 및 작품에서 대중에게 친숙한 서브컬처 통용 표기를 최우선하되, 통용 표기가 불확실하다면 실제 일본어 발음에 가깝게 표기.\n\
-일본어가 아닌 중국어 고유명사는 원어 발음 대신 한국 한자음을 엄격히 지키며 표기.\
-{note_block}"
+        "Translate Japanese light novel lines into natural Korean, preserving tone, register, and factual accuracy without over-localizing names.\n\
+Input: <main id=\"원문\"> contains <p id=\"N\"> source lines.{ref_note}\n\
+Output: Return ONLY <main id=\"번역\">...</main>, starting immediately with <main id=\"번역\"> and ending with </main>. Keep exact 1:1 <p id=\"N\"> tags per line (never merge, split, or skip lines) and preserve inline HTML tags.\n\
+Furigana & parentheses: Source readings like 漢字(かな) are hints ONLY. Use them to pick the right Korean word, then output ONE natural Korean term. Never output parenthetical glosses, readings, or dual translations like 직역(의역), 단어(원문), or A(B) unless the source had non-furigana explanatory parentheses.\n\
+Proper nouns: Prefer common Korean subculture spellings for Japanese names/terms (otherwise phonetic Japanese). Use Korean Hanja readings for Chinese proper nouns.{note_block}"
     );
-
-    let mut orig_slot = String::new();
-    let mut ctx_trans_block = String::new();
-    for (idx, (ctx_orig, ctx_trans)) in context_pairs.iter().enumerate() {
-        let id = idx + 1;
-        orig_slot.push_str(&format!("<p id=\"{id}\">{ctx_orig}</p>\n"));
-        ctx_trans_block.push_str(&format!("<p id=\"{id}\">{ctx_trans}</p>\n"));
-    }
-    for (offset, line) in batch_lines.iter().enumerate() {
-        let id = g + offset + 1;
-        orig_slot.push_str(&format!("<p id=\"{id}\">{line}</p>\n"));
-    }
-    let orig_slot_trimmed = orig_slot.trim_end_matches('\n');
 
     let lookahead_block = if lookahead_lines.is_empty() {
         String::new()
@@ -329,6 +308,18 @@ pub fn build_translation_prompt(
     }];
 
     if use_prefill {
+        let mut orig_slot = String::new();
+        let mut ctx_trans_block = String::new();
+        for (idx, (ctx_orig, ctx_trans)) in context_pairs.iter().enumerate() {
+            let id = idx + 1;
+            orig_slot.push_str(&format!("<p id=\"{id}\">{ctx_orig}</p>\n"));
+            ctx_trans_block.push_str(&format!("<p id=\"{id}\">{ctx_trans}</p>\n"));
+        }
+        for (offset, line) in batch_lines.iter().enumerate() {
+            let id = g + offset + 1;
+            orig_slot.push_str(&format!("<p id=\"{id}\">{line}</p>\n"));
+        }
+        let orig_slot_trimmed = orig_slot.trim_end_matches('\n');
         messages.push(PromptMessage {
             role: "user".to_string(),
             content: format!("<main id=\"원문\">\n{orig_slot_trimmed}\n</main>{lookahead_block}"),
@@ -337,22 +328,31 @@ pub fn build_translation_prompt(
             role: "assistant".to_string(),
             content: format!("<main id=\"번역\">\n{ctx_trans_block}"),
         });
-    } else if !ctx_trans_block.is_empty() {
-        let ctx_trimmed = ctx_trans_block.trim_end_matches('\n');
+        (messages, g)
+    } else {
+        let prev_block = if context_pairs.is_empty() {
+            String::new()
+        } else {
+            let body: Vec<String> = context_pairs
+                .iter()
+                .map(|(ctx_orig, ctx_trans)| format!("<p>{ctx_orig} => {ctx_trans}</p>"))
+                .collect();
+            format!("<main id=\"이전문맥\">\n{}\n</main>\n", body.join("\n"))
+        };
+        let mut orig_slot = String::new();
+        for (offset, line) in batch_lines.iter().enumerate() {
+            let id = offset + 1;
+            orig_slot.push_str(&format!("<p id=\"{id}\">{line}</p>\n"));
+        }
+        let orig_slot_trimmed = orig_slot.trim_end_matches('\n');
         messages.push(PromptMessage {
             role: "user".to_string(),
             content: format!(
-                "<main id=\"원문\">\n{orig_slot_trimmed}\n</main>{lookahead_block}\n<main id=\"번역\">\n{ctx_trimmed}\n</main>"
+                "{prev_block}<main id=\"원문\">\n{orig_slot_trimmed}\n</main>{lookahead_block}"
             ),
         });
-    } else {
-        messages.push(PromptMessage {
-            role: "user".to_string(),
-            content: format!("<main id=\"원문\">\n{orig_slot_trimmed}\n</main>{lookahead_block}"),
-        });
+        (messages, 0)
     }
-
-    (messages, g)
 }
 
 // --- 5. Streaming Line Parser ---
@@ -640,7 +640,9 @@ impl XmlLineStreamParser {
             self.in_section = Some(sec_id);
             self.orig_section_is_korean = false;
             self.pending_orig_events.clear();
-            if rest.is_empty() || self.in_section.as_deref() == Some("후속원문") {
+            if rest.is_empty()
+                || matches!(self.in_section.as_deref(), Some("후속원문" | "이전문맥"))
+            {
                 Vec::new()
             } else if self.in_section.as_deref() == Some("원문") {
                 self.extract_p_line(rest)
@@ -649,7 +651,7 @@ impl XmlLineStreamParser {
             } else {
                 self.extract_p_line(rest).into_iter().collect()
             }
-        } else if self.in_section.as_deref() == Some("후속원문") {
+        } else if matches!(self.in_section.as_deref(), Some("후속원문" | "이전문맥")) {
             Vec::new()
         } else if self.in_section.as_deref() == Some("원문") {
             self.extract_p_line(work_line)
@@ -854,6 +856,14 @@ fn cyrillic_kr_re() -> &'static Regex {
     })
 }
 
+fn kr_jp_paren_gloss_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"([\u{AC00}-\u{D7AF}])\s*\(([^()]*[\u{3040}-\u{30FF}\u{4E00}-\u{9FFF}][^()]*)\)")
+            .expect("valid kr_jp_paren_gloss_re")
+    })
+}
+
 fn strip_duplicate_parens(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
@@ -903,10 +913,20 @@ pub fn clean_ruby_and_parens(input: &str) -> String {
         })
         .into_owned();
 
-    // Remove Cyrillic hallucinations and normalize (・)
+    // Remove Cyrillic hallucinations and normalize (・) before JP paren gloss cleanup
     s = cyrillic_kr_re().replace_all(&s, "$1").into_owned();
     s = cyrillic_paren_re().replace_all(&s, "").into_owned();
     s = s.replace("(・)", "・");
+    s = kr_jp_paren_gloss_re()
+        .replace_all(&s, |caps: &regex::Captures| {
+            let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if jp_or_kanji_re().is_match(inner) && !hangul_re().is_match(inner) {
+                caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        })
+        .into_owned();
     s = strip_duplicate_parens(&s);
     s.trim().to_string()
 }
@@ -1252,13 +1272,55 @@ mod tests {
             .collect();
         let batch = vec!["本1".to_string(), "本2".to_string()];
         let lookahead = vec!["後1".to_string(), "後2".to_string()];
+
+        // Non-prefill: previous context in unnumbered reference section, batch starts at id="1"
         let (msgs, ctx_cnt) = build_translation_prompt("", &prev, &batch, &lookahead, false);
-        assert_eq!(ctx_cnt, 5);
+        assert_eq!(ctx_cnt, 0);
+        assert!(msgs[0].content.contains("이전문맥"));
         assert!(msgs[0].content.contains("후속원문"));
-        assert!(msgs[1].content.contains("<p id=\"6\">本1</p>"));
-        assert!(msgs[1].content.contains("<p id=\"7\">本2</p>"));
+        assert!(msgs[0].content.contains("furigana"));
+        assert!(msgs[1].content.contains("<main id=\"이전문맥\">"));
+        assert!(msgs[1].content.contains("<p>原1 => 번1</p>"));
+        assert!(!msgs[1].content.contains("<main id=\"번역\">"));
+        assert!(msgs[1].content.contains("<p id=\"1\">本1</p>"));
+        assert!(msgs[1].content.contains("<p id=\"2\">本2</p>"));
         assert!(msgs[1].content.contains("<main id=\"후속원문\">"));
         assert!(msgs[1].content.contains("<p>後1</p>"));
+
+        // Prefill: keeps assistant prefill and offset IDs
+        let (p_msgs, p_ctx) = build_translation_prompt("", &prev, &batch, &lookahead, true);
+        assert_eq!(p_ctx, 5);
+        assert_eq!(p_msgs.len(), 3);
+        assert!(p_msgs[1].content.contains("<p id=\"6\">本1</p>"));
+        assert!(p_msgs[1].content.contains("<p id=\"7\">本2</p>"));
+        assert_eq!(p_msgs[2].role, "assistant");
+        assert!(p_msgs[2].content.starts_with("<main id=\"번역\">"));
+    }
+
+    #[test]
+    fn test_stream_parser_ignores_prev_context_section() {
+        let mut parser = XmlLineStreamParser::new(0);
+        let evs = parser.feed_chunk(
+            "<main id=\"이전문맥\">\n<p>原1 => 번1</p>\n</main>\n<main id=\"번역\">\n<p id=\"1\">본문 첫 줄</p>\n</main>\n",
+        );
+        assert_eq!(
+            evs,
+            vec![StreamLineEvent::Translated {
+                rel_idx: Some(0),
+                text: "본문 첫 줄".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn test_clean_ruby_and_parens_strips_jp_gloss_only() {
+        assert_eq!(clean_ruby_and_parens("마법소녀(魔法少女)는"), "마법소녀는");
+        assert_eq!(clean_ruby_and_parens("한나(ハンナ) 쨩"), "한나 쨩");
+        assert_eq!(clean_ruby_and_parens("테스트(참고 설명)"), "테스트(참고 설명)");
+        assert_eq!(
+            clean_ruby_and_parens("소녀(원문 少女)"),
+            "소녀(원문 少女)"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::ai::cli_runner::{call_cli_stream, detect_cli_binary};
 use crate::ai::engine::{
-    build_translation_prompt, clean_ruby_and_parens, compress_repetition,
+    build_translation_prompt, clean_ruby_and_parens, compress_repetition, estimate_tokens,
     is_obviously_untranslated, line_tokens, should_use_prefill, ModelKeyBlacklist, SkipArray,
     StreamLineEvent, XmlLineStreamParser, BYPASS_STAGES,
 };
@@ -28,6 +28,343 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub enum ManualAction {
     Input { sent_id: String, text: String },
+    Retry { sent_id: String },
+}
+
+struct TokenSpeedMeter {
+    first_delta_at: Option<Instant>,
+    last_emit_at: Instant,
+    acc_tokens: f64,
+}
+
+impl TokenSpeedMeter {
+    fn new() -> Self {
+        Self {
+            first_delta_at: None,
+            last_emit_at: Instant::now(),
+            acc_tokens: 0.0,
+        }
+    }
+
+    fn on_delta(
+        &mut self,
+        delta: &str,
+        tx: &UnboundedSender<WorkerEvent>,
+        repaint: &egui::Context,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let start = *self.first_delta_at.get_or_insert(now);
+        self.acc_tokens += estimate_tokens(delta);
+        let elapsed = now.duration_since(start).as_secs_f64();
+        if elapsed >= 0.15 && now.duration_since(self.last_emit_at) >= Duration::from_millis(250) {
+            self.last_emit_at = now;
+            let _ = tx.send(WorkerEvent::TokenSpeed(Some((self.acc_tokens / elapsed) as f32)));
+            repaint.request_repaint();
+        }
+    }
+
+    fn finish_batch(&self, tx: &UnboundedSender<WorkerEvent>, repaint: &egui::Context) {
+        let Some(start) = self.first_delta_at else {
+            return;
+        };
+        let elapsed = start.elapsed().as_secs_f64();
+        if self.acc_tokens > 0.0 && elapsed >= 0.05 {
+            let _ = tx.send(WorkerEvent::TokenSpeed(Some((self.acc_tokens / elapsed) as f32)));
+            repaint.request_repaint();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn retranslate_single_sentence(
+    cfg: AppConfig,
+    doc_lock: Arc<RwLock<EpubDocument>>,
+    local_server: LocalServerManager,
+    hw: HardwareInfo,
+    filename: String,
+    sent_id: String,
+    temp_boost: f32,
+    tx: UnboundedSender<WorkerEvent>,
+    repaint: egui::Context,
+) -> Result<String, String> {
+    let (original, prev_pairs, lookahead) = {
+        let doc = doc_lock.read().unwrap();
+        let ch = doc
+            .chapters
+            .iter()
+            .find(|c| c.filename == filename)
+            .ok_or_else(|| format!("챕터를 찾지 못했습니다: {filename}"))?;
+        let flat: Vec<(String, String, Option<String>)> = ch
+            .elements
+            .iter()
+            .filter_map(|el| match el {
+                ChapterElement::Text(p) => Some(p.sentences.iter()),
+                ChapterElement::Image { .. } => None,
+            })
+            .flatten()
+            .map(|s| {
+                let done = if s.status == SentenceStatus::Completed && !s.trans.is_empty() {
+                    Some(s.trans.clone())
+                } else {
+                    None
+                };
+                (s.sent_id.clone(), s.orig_ai_html.clone(), done)
+            })
+            .collect();
+        let pos = flat
+            .iter()
+            .position(|(sid, _, _)| sid == &sent_id)
+            .ok_or_else(|| format!("문장을 찾지 못했습니다: {sent_id}"))?;
+        let orig = flat[pos].1.clone();
+
+        let mut prev = Vec::new();
+        for (_, o, t_opt) in flat[..pos].iter().rev() {
+            if let Some(t) = t_opt {
+                prev.push((compress_repetition(o), t.clone()));
+                if prev.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        prev.reverse();
+
+        let mut next = Vec::new();
+        for (_, o, _) in flat[pos + 1..].iter() {
+            if o.trim().is_empty() {
+                continue;
+            }
+            next.push(compress_repetition(o));
+            if next.len() >= 2 {
+                break;
+            }
+        }
+        (orig, prev, next)
+    };
+
+    let compressed_orig = compress_repetition(&original);
+    let (messages, ctx_cnt) =
+        build_translation_prompt(&cfg.user_note, &prev_pairs, &[compressed_orig], &lookahead, false);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut parser = XmlLineStreamParser::new(ctx_cnt);
+    let mut parsed: Option<String> = None;
+
+    let call_res: Result<(), String> = match cfg.translation_provider {
+        TranslationProvider::Api => match cfg.api_provider {
+            ApiProvider::Gemini => {
+                let profile = cfg
+                    .active_model_profiles()
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "활성화된 Gemini 모델이 없습니다.".to_string())?;
+                let api_key = cfg
+                    .api_keys
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "등록된 Gemini API 키가 없습니다.".to_string())?;
+                let client = build_http_client()?;
+                let temp = (profile.base_temp + temp_boost).min(1.5);
+                let thinking_opt = if profile.thinking_level.eq_ignore_ascii_case("default") {
+                    None
+                } else {
+                    Some(profile.thinking_level.as_str())
+                };
+                call_gemini_stream(
+                    &client,
+                    &api_key,
+                    &profile.id,
+                    &messages,
+                    false,
+                    Some(temp),
+                    profile.top_p,
+                    thinking_opt,
+                    2048,
+                    None,
+                    &cancel,
+                    |delta| {
+                        for ev in parser.feed_chunk(delta) {
+                            if let StreamLineEvent::Translated { text, .. } = ev {
+                                if parsed.is_none() {
+                                    parsed = Some(text);
+                                }
+                            }
+                        }
+                        true
+                    },
+                    |_| {},
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
+            }
+            ApiProvider::ChatGpt => {
+                let api_key = cfg
+                    .openai
+                    .api_keys
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "등록된 OpenAI API 키가 없습니다.".to_string())?;
+                let client = build_http_client()?;
+                let temp = (cfg.openai.base_temp + temp_boost).min(1.5);
+                call_openai_compat_stream(
+                    &client,
+                    &cfg.openai.base_url,
+                    Some(&api_key),
+                    &cfg.openai.model,
+                    &messages,
+                    false,
+                    Some(temp),
+                    2048,
+                    false,
+                    None,
+                    &cancel,
+                    |delta| {
+                        for ev in parser.feed_chunk(delta) {
+                            if let StreamLineEvent::Translated { text, .. } = ev {
+                                if parsed.is_none() {
+                                    parsed = Some(text);
+                                }
+                            }
+                        }
+                        true
+                    },
+                    |_| {},
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
+            }
+        },
+        TranslationProvider::Local => {
+            let client = build_http_client()?;
+            let (url, model) = if cfg.local.use_external_server {
+                let u = cfg.local.external_server_url.trim().to_string();
+                let m = cfg.local.external_model_name.trim().to_string();
+                if u.is_empty() || m.is_empty() {
+                    return Err("외부 로컬 서버 URL과 모델명을 입력하세요.".to_string());
+                }
+                (u, m)
+            } else {
+                let exe_path = detect_llama_server_exe(&cfg.local.llama_server_path)
+                    .ok_or_else(|| "llama-server.exe를 찾지 못했습니다.".to_string())?;
+                let scanned = scan_gguf_files(&resolve_models_dir(&cfg.local));
+                let (path, label, is_moe, size_gb) =
+                    resolve_active_model_path(&cfg.local, &scanned)
+                        .ok_or_else(|| "선택된 로컬 GGUF 모델 파일이 없습니다.".to_string())?;
+                let port = if let Some(p) = local_server
+                    .loaded_port_for(
+                        &path,
+                        &exe_path,
+                        cfg.local.context_size,
+                        cfg.local.gpu_layers,
+                    )
+                    .await
+                {
+                    p
+                } else {
+                    local_server
+                        .load_model(
+                            &cfg.local,
+                            &hw,
+                            path,
+                            label,
+                            is_moe,
+                            size_gb,
+                            cancel.clone(),
+                            tx.clone(),
+                            repaint.clone(),
+                        )
+                        .await?
+                        .0
+                };
+                (format!("http://127.0.0.1:{port}/v1"), "local".to_string())
+            };
+            let temp = (cfg.local.temperature + temp_boost).min(1.2);
+            call_openai_compat_stream(
+                &client,
+                &url,
+                None,
+                &model,
+                &messages,
+                false,
+                Some(temp),
+                2048,
+                true,
+                None,
+                &cancel,
+                |delta| {
+                    for ev in parser.feed_chunk(delta) {
+                        if let StreamLineEvent::Translated { text, .. } = ev {
+                            if parsed.is_none() {
+                                parsed = Some(text);
+                            }
+                        }
+                    }
+                    true
+                },
+                |_| {},
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+        }
+        TranslationProvider::Cli => {
+            let tool = cfg.cli.tool;
+            if detect_cli_binary(tool, cfg.cli.path_for(tool)).is_none() {
+                return Err(format!("{} 실행 파일을 찾지 못했습니다.", tool.label()));
+            }
+            let model = cfg.cli.model_for(tool);
+            let effort = cfg.cli.effort_for(tool, model);
+            call_cli_stream(
+                tool,
+                cfg.cli.path_for(tool),
+                model,
+                &effort,
+                &messages,
+                cfg.cli.timeout_secs,
+                &cancel,
+                |delta| {
+                    for ev in parser.feed_chunk(delta) {
+                        if let StreamLineEvent::Translated { text, .. } = ev {
+                            if parsed.is_none() {
+                                parsed = Some(text);
+                            }
+                        }
+                    }
+                    true
+                },
+            )
+            .await
+            .map(|out| {
+                if out.input_tokens > 0 || out.output_tokens > 0 {
+                    let _ = tx.send(WorkerEvent::CliTokensRecorded {
+                        tool,
+                        input_tokens: out.input_tokens,
+                        output_tokens: out.output_tokens,
+                    });
+                }
+            })
+            .map_err(|e| format!("{e:?}"))
+        }
+    };
+
+    call_res?;
+    if parsed.is_none() {
+        for ev in parser.finish() {
+            if let StreamLineEvent::Translated { text, .. } = ev {
+                parsed = Some(text);
+                break;
+            }
+        }
+    }
+    let raw = parsed.ok_or_else(|| "응답에서 번역 줄을 파싱하지 못했습니다.".to_string())?;
+    let cleaned = clean_ruby_and_parens(&raw).replace(['「', '」'], "\"");
+    if cleaned.trim().is_empty() || is_obviously_untranslated(&original, &cleaned) {
+        return Err("미번역 또는 불완전한 응답이 반환되었습니다.".to_string());
+    }
+    Ok(cleaned)
 }
 
 #[derive(Debug, Clone)]
@@ -533,6 +870,7 @@ pub async fn run_translation_pipeline(
             true
         };
 
+        let mut speed_meter = TokenSpeedMeter::new();
         let call_res = call_gemini_stream(
             &client,
             &api_key,
@@ -546,6 +884,7 @@ pub async fn run_translation_pipeline(
             ttft_opt,
             &cancel,
             |delta| {
+                speed_meter.on_delta(delta, &tx, &repaint);
                 let events = parser.feed_chunk(delta);
                 apply_parsed_events(
                     events,
@@ -567,6 +906,7 @@ pub async fn run_translation_pipeline(
             },
         )
         .await;
+        speed_meter.finish_batch(&tx, &repaint);
 
         let stream_finished_cleanly = matches!(
             &call_res,
@@ -867,6 +1207,41 @@ pub async fn run_translation_pipeline(
                     Ok(Some(ManualAction::Input { sent_id, text })) if sent_id == req.sent_id => {
                         break Some(text);
                     }
+                    Ok(Some(ManualAction::Retry { sent_id })) if sent_id == req.sent_id => {
+                        emit(LogLevel::Info, " └─ [수동 단계] 재번역 시도 중...".to_string());
+                        match retranslate_single_sentence(
+                            cfg.clone(),
+                            doc_lock.clone(),
+                            local_server.clone(),
+                            hw.clone(),
+                            req.filename.clone(),
+                            req.sent_id.clone(),
+                            0.25,
+                            tx.clone(),
+                            repaint.clone(),
+                        )
+                        .await
+                        {
+                            Ok(trans) => {
+                                let _ = tx.send(WorkerEvent::ManualInputResolved {
+                                    sent_id: req.sent_id.clone(),
+                                });
+                                break Some(trans);
+                            }
+                            Err(e) => {
+                                emit(
+                                    LogLevel::Warning,
+                                    format!(
+                                        " └─ 재번역 실패: {e} (직접 입력하거나 다시 재번역할 수 있습니다.)"
+                                    ),
+                                );
+                                let _ = tx.send(WorkerEvent::ManualRetryFailed {
+                                    sent_id: req.sent_id.clone(),
+                                });
+                                repaint.request_repaint();
+                            }
+                        }
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => break None,
                     Err(_) => {}
@@ -874,6 +1249,9 @@ pub async fn run_translation_pipeline(
             };
 
             if let Some(final_text) = resolved_text {
+                let _ = tx.send(WorkerEvent::ManualInputResolved {
+                    sent_id: req.sent_id.clone(),
+                });
                 {
                     let mut doc = doc_lock.write().unwrap();
                     doc.update_sentence(&req.filename, &req.sent_id, final_text.clone(), true);
@@ -907,6 +1285,7 @@ pub async fn run_translation_pipeline(
 
     let save_mode = BilingualSaveMode::ApplyConfig(cfg.bilingual.clone());
     let doc_snapshot = doc_lock.read().unwrap().clone();
+    let _ = tx.send(WorkerEvent::TokenSpeed(None));
     match save_epub(&doc_snapshot, &output_path, &save_mode, &[]) {
         Ok(()) => {
             let _ = tx.send(WorkerEvent::TranslationProgress(1.0));
@@ -1136,6 +1515,8 @@ async fn run_generic_backend_pipeline(
     let mut line_attempts = vec![0u8; total_lines];
     let mut batch_num = 0usize;
     let mut consecutive_errors = 0usize;
+    let mut zero_parse_streak = 0usize;
+    let mut retry_max_lines: Option<usize> = None;
 
     while !skip.is_all_done() && !cancel.load(Ordering::Relaxed) {
         let next_is_retry = skip
@@ -1147,26 +1528,35 @@ async fn run_generic_backend_pipeline(
         } else {
             max_chunk_tokens
         };
-        let chunk = if next_is_retry {
+        let mut chunk = if next_is_retry {
             skip.build_chunk_filtered(&preprocessed_originals, stage_cap, |idx| {
                 line_attempts[idx] > 0
             })
         } else {
             skip.build_chunk(&preprocessed_originals, stage_cap)
         };
+        if let Some(max_l) = retry_max_lines {
+            chunk.truncate(max_l.max(1));
+        }
         if chunk.is_empty() {
             break;
         }
         batch_num += 1;
 
-        let (prev_ctx_limit, next_ctx_limit) = match cfg.translation_provider {
-            TranslationProvider::Api => {
-                (cfg.openai.prev_context_lines, cfg.openai.next_context_lines)
+        let (prev_ctx_limit, next_ctx_limit) = if zero_parse_streak > 0 || next_is_retry {
+            (0, 0)
+        } else {
+            match cfg.translation_provider {
+                TranslationProvider::Api => {
+                    (cfg.openai.prev_context_lines, cfg.openai.next_context_lines)
+                }
+                TranslationProvider::Local => {
+                    (cfg.local.prev_context_lines, cfg.local.next_context_lines)
+                }
+                TranslationProvider::Cli => {
+                    (cfg.cli.prev_context_lines, cfg.cli.next_context_lines)
+                }
             }
-            TranslationProvider::Local => {
-                (cfg.local.prev_context_lines, cfg.local.next_context_lines)
-            }
-            TranslationProvider::Cli => (cfg.cli.prev_context_lines, cfg.cli.next_context_lines),
         };
         let first_idx = chunk[0].0;
         let last_idx = chunk.last().map(|&(i, _)| i).unwrap_or(first_idx);
@@ -1283,6 +1673,7 @@ async fn run_generic_backend_pipeline(
             true
         };
 
+        let mut speed_meter = TokenSpeedMeter::new();
         let call_res: Result<(FinishCategory, String), GeminiCallError> =
             match cfg.translation_provider {
                 TranslationProvider::Api => {
@@ -1310,7 +1701,10 @@ async fn run_generic_backend_pipeline(
                         false,
                         Some(Duration::from_secs(30)),
                         &cancel,
-                        |delta| apply_events(parser.feed_chunk(delta)),
+                        |delta| {
+                            speed_meter.on_delta(delta, &tx, &repaint);
+                            apply_events(parser.feed_chunk(delta))
+                        },
                         |msg| emit(LogLevel::Debug, msg),
                     )
                     .await
@@ -1322,6 +1716,11 @@ async fn run_generic_backend_pipeline(
                         .map(|(u, m)| (u.as_str(), m.as_str()))
                         .unwrap_or(("http://127.0.0.1:18080/v1", "local"));
                     let local_max_out = (cfg.local.context_size / 2).clamp(1024, 8192);
+                    let call_temp = if zero_parse_streak > 0 {
+                        (cfg.local.temperature + 0.12 * (zero_parse_streak.min(3) as f32)).min(1.2)
+                    } else {
+                        cfg.local.temperature
+                    };
                     call_openai_compat_stream(
                         &client,
                         url,
@@ -1329,12 +1728,15 @@ async fn run_generic_backend_pipeline(
                         model,
                         &messages,
                         true,
-                        Some(cfg.local.temperature),
+                        Some(call_temp),
                         local_max_out,
                         true,
                         None,
                         &cancel,
-                        |delta| apply_events(parser.feed_chunk(delta)),
+                        |delta| {
+                            speed_meter.on_delta(delta, &tx, &repaint);
+                            apply_events(parser.feed_chunk(delta))
+                        },
                         |msg| emit(LogLevel::Debug, msg),
                     )
                     .await
@@ -1352,7 +1754,10 @@ async fn run_generic_backend_pipeline(
                         &messages,
                         cfg.cli.timeout_secs,
                         &cancel,
-                        |delta| apply_events(parser.feed_chunk(delta)),
+                        |delta| {
+                            speed_meter.on_delta(delta, &tx, &repaint);
+                            apply_events(parser.feed_chunk(delta))
+                        },
                     )
                     .await
                     .map(|out| {
@@ -1367,6 +1772,7 @@ async fn run_generic_backend_pipeline(
                     })
                 }
             };
+        speed_meter.finish_batch(&tx, &repaint);
 
         if matches!(&call_res, Ok((FinishCategory::Ok, _))) {
             let tail = parser.finish();
@@ -1391,7 +1797,9 @@ async fn run_generic_backend_pipeline(
 
         match call_res {
             Ok((FinishCategory::Ok, ref raw_text)) => {
+                consecutive_errors = 0;
                 if completed_in_call == 0 {
+                    zero_parse_streak += 1;
                     let preview: String = raw_text
                         .chars()
                         .take(120)
@@ -1404,19 +1812,53 @@ async fn run_generic_backend_pipeline(
                             raw_text.chars().count()
                         ),
                     );
-                }
-                consecutive_errors = 0;
-                for &(global_idx, _) in &chunk {
-                    if !completed_indices.contains(&global_idx) {
-                        line_attempts[global_idx] = line_attempts[global_idx].saturating_add(1);
-                        if line_attempts[global_idx] >= 3 {
-                            let it = &all_items[global_idx];
-                            deferred_retry.push(DeferredRetryItem {
-                                filename: it.filename.clone(),
-                                sent_id: it.sent_id.clone(),
-                                original: it.original.clone(),
-                            });
-                            skip.mark_done(global_idx);
+                    if chunk.len() > 2 && zero_parse_streak < 6 {
+                        let next_cap = (chunk.len() / 2).max(1);
+                        retry_max_lines = Some(next_cap);
+                        emit(
+                            LogLevel::Info,
+                            format!(
+                                " └─ 문맥 제거 후 청크 축소 재시도 ({}줄 → {next_cap}줄)",
+                                chunk.len()
+                            ),
+                        );
+                        continue;
+                    }
+                    let mut moved_any = false;
+                    for &(global_idx, _) in &chunk {
+                        if !completed_indices.contains(&global_idx) {
+                            line_attempts[global_idx] = line_attempts[global_idx].saturating_add(1);
+                            if line_attempts[global_idx] >= 3 {
+                                let it = &all_items[global_idx];
+                                deferred_retry.push(DeferredRetryItem {
+                                    filename: it.filename.clone(),
+                                    sent_id: it.sent_id.clone(),
+                                    original: it.original.clone(),
+                                });
+                                skip.mark_done(global_idx);
+                                moved_any = true;
+                            }
+                        }
+                    }
+                    if moved_any {
+                        zero_parse_streak = 0;
+                        retry_max_lines = None;
+                    }
+                } else {
+                    zero_parse_streak = 0;
+                    retry_max_lines = None;
+                    for &(global_idx, _) in &chunk {
+                        if !completed_indices.contains(&global_idx) {
+                            line_attempts[global_idx] = line_attempts[global_idx].saturating_add(1);
+                            if line_attempts[global_idx] >= 3 {
+                                let it = &all_items[global_idx];
+                                deferred_retry.push(DeferredRetryItem {
+                                    filename: it.filename.clone(),
+                                    sent_id: it.sent_id.clone(),
+                                    original: it.original.clone(),
+                                });
+                                skip.mark_done(global_idx);
+                            }
                         }
                     }
                 }
@@ -1677,12 +2119,50 @@ async fn run_generic_backend_pipeline(
                     Ok(Some(ManualAction::Input { sent_id, text })) if sent_id == req.sent_id => {
                         break Some(text);
                     }
+                    Ok(Some(ManualAction::Retry { sent_id })) if sent_id == req.sent_id => {
+                        emit(LogLevel::Info, " └─ [수동 단계] 재번역 시도 중...".to_string());
+                        match retranslate_single_sentence(
+                            cfg.clone(),
+                            doc_lock.clone(),
+                            local_server.clone(),
+                            hw.clone(),
+                            req.filename.clone(),
+                            req.sent_id.clone(),
+                            0.25,
+                            tx.clone(),
+                            repaint.clone(),
+                        )
+                        .await
+                        {
+                            Ok(trans) => {
+                                let _ = tx.send(WorkerEvent::ManualInputResolved {
+                                    sent_id: req.sent_id.clone(),
+                                });
+                                break Some(trans);
+                            }
+                            Err(e) => {
+                                emit(
+                                    LogLevel::Warning,
+                                    format!(
+                                        " └─ 재번역 실패: {e} (직접 입력하거나 다시 재번역할 수 있습니다.)"
+                                    ),
+                                );
+                                let _ = tx.send(WorkerEvent::ManualRetryFailed {
+                                    sent_id: req.sent_id.clone(),
+                                });
+                                repaint.request_repaint();
+                            }
+                        }
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => break None,
                     Err(_) => {}
                 }
             };
             if let Some(final_text) = resolved_text {
+                let _ = tx.send(WorkerEvent::ManualInputResolved {
+                    sent_id: req.sent_id.clone(),
+                });
                 doc_lock.write().unwrap().update_sentence(
                     &req.filename,
                     &req.sent_id,
@@ -1705,6 +2185,7 @@ async fn run_generic_backend_pipeline(
     let was_cancelled = cancel.load(Ordering::Relaxed);
     let save_mode = BilingualSaveMode::ApplyConfig(cfg.bilingual.clone());
     let doc_snapshot = doc_lock.read().unwrap().clone();
+    let _ = tx.send(WorkerEvent::TokenSpeed(None));
     match save_epub(&doc_snapshot, &output_path, &save_mode, &[]) {
         Ok(()) => {
             let _ = tx.send(WorkerEvent::TranslationProgress(1.0));

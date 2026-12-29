@@ -13,6 +13,7 @@ pub struct TranslateViewState<'a> {
     pub selected_file: &'a Option<PathBuf>,
     pub checkpoint: &'a Option<SessionCheckpoint>,
     pub progress: f32,
+    pub tok_per_sec: Option<f32>,
     pub is_translating: bool,
     pub is_extracting_nouns: bool,
     pub backend_ready: bool,
@@ -55,9 +56,9 @@ pub fn render_translate_view(
                 ui.label(RichText::new("번역 방식").size(12.5).color(TEXT_SECONDARY));
                 ui.add_space(12.0);
                 for (prov, lbl) in [
-                    (TranslationProvider::Api, "API"),
                     (TranslationProvider::Local, "로컬"),
                     (TranslationProvider::Cli, "CLI"),
+                    (TranslationProvider::Api, "API"),
                 ] {
                     let active = state.config.translation_provider == prov;
                     let font_id = if active {
@@ -152,12 +153,16 @@ pub fn render_translate_view(
             } else {
                 "대기 중"
             };
+            let right_label = match (state.is_translating, state.tok_per_sec) {
+                (true, Some(tps)) => format!("{tps:.1} tok/s · {pct:.0}%"),
+                _ => format!("{pct:.0}%"),
+            };
             progress_track(
                 ui,
                 "tr_main_prog",
                 state.progress,
                 status_label,
-                &format!("{pct:.0}%"),
+                &right_label,
             );
 
             ui.add_space(12.0);

@@ -694,6 +694,7 @@ pub struct AppConfig {
     pub api_cooldown_secs: f32,
     pub bilingual: BilingualConfig,
     pub show_log_panel: bool,
+    pub sidebar_collapsed: bool,
     pub models_custom_override: bool,
     pub reader_font_size: f32,
     pub reader_line_height: f32,
@@ -734,6 +735,7 @@ impl Default for AppConfig {
             api_cooldown_secs: 7.0,
             bilingual: BilingualConfig::default(),
             show_log_panel: true,
+            sidebar_collapsed: false,
             models_custom_override: false,
             reader_font_size: 16.0,
             reader_line_height: 1.68,
@@ -1073,15 +1075,27 @@ pub enum WorkerEvent {
     },
     ApiTestFinished(HashMap<String, bool>),
     TranslationProgress(f32),
+    TokenSpeed(Option<f32>),
     ChapterUpdated(String),
     SentenceRealtime {
         filename: String,
         sent_id: String,
     },
+    SingleRetranslateFinished {
+        filename: String,
+        sent_id: String,
+        result: Result<String, String>,
+    },
     RequestManualInput {
         sent_id: String,
         filename: String,
         original: String,
+    },
+    ManualInputResolved {
+        sent_id: String,
+    },
+    ManualRetryFailed {
+        sent_id: String,
     },
     TranslationFinished {
         output_path: Option<PathBuf>,

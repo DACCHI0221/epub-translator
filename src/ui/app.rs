@@ -11,7 +11,8 @@ use crate::ai::local_llm::{
 use crate::ai::noun_extractor::run_noun_extraction;
 use crate::ai::openai_compat::verify_openai_compatible;
 use crate::ai::translator::{
-    derive_edited_path, run_translation_pipeline, save_doc_checkpoint, ManualAction,
+    derive_edited_path, retranslate_single_sentence, run_translation_pipeline, save_doc_checkpoint,
+    ManualAction,
 };
 use crate::config::{load_config, resolve_portable_root, save_config};
 use crate::epub::{load_epub, save_epub};
@@ -25,11 +26,11 @@ use crate::models::{
 use crate::session::{delete_checkpoint, load_checkpoint, SessionCheckpoint};
 use crate::ui::direct_edit::{show_direct_edit_viewport, DirectEditSource, DirectEditState};
 use crate::ui::theme::{
-    action_button, ease_out_cubic, font_medium, install_fonts_and_theme, lerp_color, nav_item,
-    paint_svg_in_rect, singleline_input, status_dot_label, ButtonVariant, IconKind, ACCENT,
-    ACCENT_SOFT, BG_BASE, BG_CARD, BG_CHROME, BG_INPUT, BG_RAISED, BORDER_STRONG, CONTROL_HEIGHT,
-    ERROR, HAIRLINE_SOLID, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SUCCESS, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    action_button, ease_out_cubic, font_jp, font_medium, icon_button, install_fonts_and_theme,
+    lerp_color, nav_item, paint_svg_in_rect, singleline_input, status_dot_label, ButtonVariant,
+    IconKind, ACCENT, ACCENT_SOFT, BG_BASE, BG_CARD, BG_CHROME, BG_INPUT, BG_RAISED, BORDER_STRONG,
+    CONTROL_HEIGHT, ERROR, HAIRLINE_SOLID, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SUCCESS,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
 use crate::ui::views::changelog::{render_changelog_view, ChangelogAction, ChangelogViewState};
 use crate::ui::views::edit::{render_edit_view, EditAction, EditOutputChoice, EditViewState};
@@ -101,12 +102,15 @@ pub struct EpubTranslatorApp {
     is_checking_external: bool,
     external_server_status: Option<Result<String, String>>,
     cli_statuses: HashMap<CliTool, CliToolStatusInfo>,
-    cli_checking_tool: Option<CliTool>,
+    cli_checking_tools: HashSet<CliTool>,
     cli_installing_tool: Option<CliTool>,
     cli_logging_in_tool: Option<CliTool>,
     cli_action_message: Option<(CliTool, Result<String, String>)>,
     cli_session_tokens: HashMap<CliTool, CliSessionTokens>,
     cli_auto_checked: HashSet<CliTool>,
+    current_tok_per_sec: Option<f32>,
+    retranslating_sent: Option<(String, String)>,
+    manual_retrying: bool,
     active_tab: MainView,
     tab_changed_at: Option<Instant>,
     log_open_on_translate: bool,
@@ -259,12 +263,15 @@ impl EpubTranslatorApp {
             is_checking_external: false,
             external_server_status: None,
             cli_statuses: HashMap::new(),
-            cli_checking_tool: None,
+            cli_checking_tools: HashSet::new(),
             cli_installing_tool: None,
             cli_logging_in_tool: None,
             cli_action_message: None,
             cli_session_tokens: HashMap::new(),
             cli_auto_checked: HashSet::new(),
+            current_tok_per_sec: None,
+            retranslating_sent: None,
+            manual_retrying: false,
             active_tab: MainView::Translate,
             tab_changed_at: None,
             log_open_on_translate,
@@ -539,11 +546,10 @@ impl EpubTranslatorApp {
     }
 
     fn start_cli_status_refresh(&mut self, ctx: &egui::Context, tool: CliTool) {
-        if self.cli_checking_tool == Some(tool) {
+        if !self.cli_checking_tools.insert(tool) {
             return;
         }
         self.cli_auto_checked.insert(tool);
-        self.cli_checking_tool = Some(tool);
         let custom_path = self.config.cli.path_for(tool).to_string();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
@@ -1111,6 +1117,8 @@ impl EpubTranslatorApp {
         let (manual_tx, mut manual_rx) = unbounded_channel();
         self.translate_cancel = Some(cancel.clone());
         self.manual_tx = Some(manual_tx);
+        self.current_tok_per_sec = None;
+        self.manual_retrying = false;
 
         let cfg = self.config.clone();
         let local_server = self.local_server.clone();
@@ -1222,6 +1230,78 @@ impl EpubTranslatorApp {
                 WorkerEvent::TranslationProgress(p) => {
                     self.progress = p;
                 }
+                WorkerEvent::TokenSpeed(tps) => {
+                    self.current_tok_per_sec = tps;
+                }
+                WorkerEvent::SingleRetranslateFinished {
+                    filename,
+                    sent_id,
+                    result,
+                } => {
+                    if self.retranslating_sent.as_ref().map(|(f, s)| f == &filename && s == &sent_id)
+                        == Some(true)
+                    {
+                        self.retranslating_sent = None;
+                    }
+                    match result {
+                        Ok(text) => {
+                            let active_doc = self
+                                .translate_doc
+                                .clone()
+                                .or_else(|| self.reader_standalone_doc.clone())
+                                .or_else(|| self.edit_doc.clone());
+                            if let Some(doc_lock) = &active_doc {
+                                doc_lock.write().unwrap().update_sentence(
+                                    &filename,
+                                    &sent_id,
+                                    text.clone(),
+                                    false,
+                                );
+                                if let Some(ch_idx) = doc_lock
+                                    .read()
+                                    .unwrap()
+                                    .chapters
+                                    .iter()
+                                    .position(|c| c.filename == filename)
+                                {
+                                    self.reader_state.invalidate_chapter_heights(ch_idx);
+                                }
+                            }
+                            if self.translate_doc.is_some() {
+                                if let (Some(doc_lock), Some(src)) =
+                                    (&self.translate_doc, &self.selected_file)
+                                {
+                                    save_doc_checkpoint(doc_lock, src);
+                                }
+                            }
+                            self.direct_edit.row_heights.retain(|(ch, _), _| ch != &filename);
+                            self.push_log(LogLevel::Success, format!("[재번역] {text}"));
+                        }
+                        Err(err) => {
+                            self.push_log(LogLevel::Error, format!("[재번역 실패] {err}"));
+                        }
+                    }
+                }
+                WorkerEvent::ManualInputResolved { sent_id } => {
+                    if self
+                        .pending_manual
+                        .as_ref()
+                        .is_some_and(|(sid, _, _)| sid == &sent_id)
+                    {
+                        self.pending_manual = None;
+                        self.manual_input_text.clear();
+                        self.manual_retrying = false;
+                    }
+                }
+                WorkerEvent::ManualRetryFailed { sent_id } => {
+                    if self
+                        .pending_manual
+                        .as_ref()
+                        .is_some_and(|(sid, _, _)| sid == &sent_id)
+                    {
+                        self.manual_retrying = false;
+                    }
+                }
                 WorkerEvent::ChapterUpdated(fname) => {
                     self.direct_edit.row_heights.retain(|(ch, _), _| ch != &fname);
                     if let Some(doc_lock) = &self.translate_doc {
@@ -1266,14 +1346,15 @@ impl EpubTranslatorApp {
                         Some((filename.clone(), sent_id.clone()));
                     self.pending_manual = Some((sent_id, filename, original.clone()));
                     self.manual_input_text.clear();
+                    self.manual_retrying = false;
                     self.push_log(
                         LogLevel::Warning,
-                        "\n[수동 입력 필요] 5회 재시도 실패로 진행이 정지되었습니다.".to_string(),
+                        "\n[수동 입력 필요] 재시도 실패로 진행이 대기 중입니다.".to_string(),
                     );
                     self.push_log(LogLevel::Info, format!("원문: {original}"));
                     self.push_log(
                         LogLevel::Info,
-                        "하단 입력칸에 번역을 입력한 뒤 Enter를 눌러주세요.".to_string(),
+                        "하단에서 직접 입력하거나 재번역할 수 있습니다.".to_string(),
                     );
                 }
                 WorkerEvent::TranslationFinished {
@@ -1282,6 +1363,8 @@ impl EpubTranslatorApp {
                     error,
                 } => {
                     self.is_translating = false;
+                    self.current_tok_per_sec = None;
+                    self.manual_retrying = false;
                     self.pending_manual = None;
                     self.manual_tx = None;
 
@@ -1489,9 +1572,7 @@ impl EpubTranslatorApp {
                     self.persist_config();
                 }
                 WorkerEvent::CliStatusRefreshed { tool, info } => {
-                    if self.cli_checking_tool == Some(tool) {
-                        self.cli_checking_tool = None;
-                    }
+                    self.cli_checking_tools.remove(&tool);
                     self.cli_statuses.insert(tool, info);
                 }
                 WorkerEvent::CliInstallFinished { tool, ok, message } => {
@@ -1590,6 +1671,7 @@ impl EpubTranslatorApp {
             return;
         }
         if let Some((sent_id, fname, _)) = self.pending_manual.take() {
+            self.manual_retrying = false;
             if let Some(doc_lock) = &self.translate_doc {
                 {
                     let mut doc = doc_lock.write().unwrap();
@@ -1604,6 +1686,57 @@ impl EpubTranslatorApp {
             }
             self.manual_input_text.clear();
         }
+    }
+
+    fn retry_manual_input(&mut self) {
+        if self.manual_retrying {
+            return;
+        }
+        let Some((sent_id, _, _)) = self.pending_manual.clone() else {
+            return;
+        };
+        if let Some(tx) = &self.manual_tx {
+            self.manual_retrying = true;
+            let _ = tx.send(ManualAction::Retry { sent_id });
+        }
+    }
+
+    fn start_single_retranslate(
+        &mut self,
+        ctx: &egui::Context,
+        doc_lock: Arc<RwLock<EpubDocument>>,
+        filename: String,
+        sent_id: String,
+    ) {
+        if self.retranslating_sent.is_some() {
+            return;
+        }
+        self.retranslating_sent = Some((filename.clone(), sent_id.clone()));
+        let cfg = self.config.clone();
+        let local_server = self.local_server.clone();
+        let hw = self.hardware_info.clone();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            let result = retranslate_single_sentence(
+                cfg,
+                doc_lock,
+                local_server,
+                hw,
+                filename.clone(),
+                sent_id.clone(),
+                0.0,
+                tx.clone(),
+                repaint.clone(),
+            )
+            .await;
+            let _ = tx.send(WorkerEvent::SingleRetranslateFinished {
+                filename,
+                sent_id,
+                result,
+            });
+            repaint.request_repaint();
+        });
     }
 
     fn request_app_close(&mut self, ctx: &egui::Context) {
@@ -1836,42 +1969,109 @@ impl eframe::App for EpubTranslatorApp {
                 });
             });
 
-        // 2. Left Sidebar (180px fixed, clean 6 tabs, no duplicate Direct Edit button)
+        // 2. Left Sidebar (collapsible 180px <-> 56px, icons + hover tooltips when collapsed)
+        let target_sidebar_w = if self.config.sidebar_collapsed {
+            56.0_f32
+        } else {
+            180.0_f32
+        };
+        let anim_sidebar_w = ctx.animate_value_with_time(
+            Id::new("sidebar_width"),
+            target_sidebar_w,
+            0.14,
+        );
+        let collapsed_visual = anim_sidebar_w < 105.0;
+        let sidebar_margin = if collapsed_visual { 8 } else { 12 };
+
         egui::SidePanel::left("main_sidebar")
-            .exact_width(180.0)
+            .exact_width(anim_sidebar_w)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(BG_CHROME)
                     .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::same(sidebar_margin)),
             )
             .show(ctx, |ui| {
-                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.set_height(28.0);
+                    let toggle_icon = if self.config.sidebar_collapsed {
+                        IconKind::SidebarExpand
+                    } else {
+                        IconKind::SidebarCollapse
+                    };
+                    let toggle_tip = if self.config.sidebar_collapsed {
+                        "사이드바 펼치기"
+                    } else {
+                        "사이드바 접기"
+                    };
+                    if collapsed_visual {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                "sidebar_collapse_toggle",
+                                true,
+                                toggle_icon,
+                                Vec2::new(34.0, 28.0),
+                                toggle_tip,
+                            )
+                            .clicked()
+                            {
+                                self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
+                                self.persist_config();
+                            }
+                        });
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                "sidebar_collapse_toggle",
+                                true,
+                                toggle_icon,
+                                Vec2::new(28.0, 28.0),
+                                toggle_tip,
+                            )
+                            .clicked()
+                            {
+                                self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
+                                self.persist_config();
+                            }
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+
                 let nav_items = [
-                    (MainView::Translate, "번역", false),
-                    (MainView::Reader, "읽기", false),
-                    (MainView::Edit, "수정", false),
-                    (MainView::Settings, "설정", false),
-                    (MainView::Changelog, "업데이트", self.latest_is_newer),
-                    (MainView::Guide, "안내", false),
+                    (MainView::Translate, IconKind::NavTranslate, "번역", false),
+                    (MainView::Reader, IconKind::NavReader, "읽기", false),
+                    (MainView::Edit, IconKind::NavEdit, "수정", false),
+                    (MainView::Settings, IconKind::NavSettings, "설정", false),
+                    (
+                        MainView::Changelog,
+                        IconKind::NavChangelog,
+                        "업데이트",
+                        self.latest_is_newer,
+                    ),
+                    (MainView::Guide, IconKind::NavGuide, "안내", false),
                 ];
 
                 let mut active_center_y = None;
                 let mut sidebar_left_x = 0.0_f32;
                 let mut clicked_tab = None;
 
-                for (tab, label, dot) in nav_items {
+                for (tab, icon, label, dot) in nav_items {
                     let locked_during_translate =
                         self.is_translating && matches!(tab, MainView::Edit | MainView::Settings);
                     let is_sel = self.active_tab == tab;
                     let (resp, rect) = nav_item(
                         ui,
                         label,
+                        icon,
                         label,
                         is_sel,
                         !locked_during_translate,
                         dot,
+                        collapsed_visual,
                     );
                     if is_sel {
                         active_center_y = Some(rect.center().y);
@@ -1893,21 +2093,23 @@ impl eframe::App for EpubTranslatorApp {
                         0.15,
                     );
                     let rail_rect = Rect::from_center_size(
-                        Pos2::new(sidebar_left_x + 3.0, anim_y),
+                        Pos2::new(sidebar_left_x + 2.0, anim_y),
                         Vec2::new(2.5, 16.0),
                     );
                     ui.painter()
                         .rect_filled(rail_rect, CornerRadius::same(2), ACCENT);
                 }
 
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new("DACCHI0221")
-                            .monospace()
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                    );
-                });
+                if !collapsed_visual {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.label(
+                            RichText::new("DACCHI0221")
+                                .monospace()
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                }
             });
 
         // 3. Right Log Drawer (auto-shown on Translate tab; auto-hidden on other tabs unless toggled)
@@ -2002,30 +2204,61 @@ impl eframe::App for EpubTranslatorApp {
                         .show_separator_line(false)
                         .show_inside(ui, |ui| {
                             let manual_active = self.pending_manual.is_some();
+                            if let Some((_, _, ref orig)) = self.pending_manual {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(orig)
+                                            .font(font_jp(11.5))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(orig);
+                                ui.add_space(4.0);
+                            }
                             ui.horizontal(|ui| {
                                 ui.set_height(CONTROL_HEIGHT);
-                                let edit_w = (ui.available_width() - 58.0 - 8.0).max(80.0);
+                                let retry_btn_w = 58.0;
+                                let submit_btn_w = 48.0;
+                                let spacing = 8.0 * 2.0;
+                                let edit_w = (ui.available_width() - retry_btn_w - submit_btn_w - spacing)
+                                    .max(60.0);
+                                let input_enabled = manual_active && !self.manual_retrying;
                                 let resp = singleline_input(
                                     ui,
-                                    manual_active,
+                                    input_enabled,
                                     &mut self.manual_input_text,
-                                    if manual_active {
+                                    if self.manual_retrying {
+                                        "재번역 중..."
+                                    } else if manual_active {
                                         "수동 번역 입력"
                                     } else {
                                         "재시도 실패 시 수동 입력"
                                     },
                                     edit_w,
                                 );
-                                if manual_active
+                                if input_enabled
                                     && resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
                                     self.submit_manual_input();
                                 }
+                                let retry_label = if self.manual_retrying { "중..." } else { "재번역" };
+                                if action_button(
+                                    ui,
+                                    "manual_retry",
+                                    input_enabled,
+                                    ButtonVariant::Secondary,
+                                    retry_label,
+                                )
+                                .clicked()
+                                {
+                                    self.retry_manual_input();
+                                }
                                 if action_button(
                                     ui,
                                     "manual_submit",
-                                    manual_active,
+                                    input_enabled,
                                     ButtonVariant::Primary,
                                     "입력",
                                 )
@@ -2437,6 +2670,7 @@ impl eframe::App for EpubTranslatorApp {
                                 selected_file: &self.selected_file,
                                 checkpoint: &self.checkpoint,
                                 progress: self.progress,
+                                tok_per_sec: self.current_tok_per_sec,
                                 is_translating: self.is_translating,
                                 is_extracting_nouns: self.is_extracting_nouns,
                                 backend_ready,
@@ -2539,12 +2773,16 @@ impl eframe::App for EpubTranslatorApp {
                         } else {
                             None
                         };
+                        let (backend_ready, _) = self.is_active_backend_ready();
                         let actions = render_reader_view(
                             ui,
                             &mut self.reader_state,
                             active_doc.as_ref(),
                             cp_src,
                             self.is_translating,
+                            self.current_tok_per_sec,
+                            self.retranslating_sent.as_ref(),
+                            backend_ready,
                             rd_last_pos,
                             rd_manual_pos_owned.as_ref(),
                         );
@@ -2571,6 +2809,16 @@ impl eframe::App for EpubTranslatorApp {
                                         self.reader_state.spread_zero_one;
                                     self.config.reader_spread_rtl = self.reader_state.spread_rtl;
                                     self.persist_config();
+                                }
+                                ReaderAction::RetranslateSentence { filename, sent_id } => {
+                                    if let Some(doc_lock) = active_doc.clone() {
+                                        self.start_single_retranslate(
+                                            ctx,
+                                            doc_lock,
+                                            filename,
+                                            sent_id,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2626,9 +2874,7 @@ impl eframe::App for EpubTranslatorApp {
                                             == TranslationProvider::Cli
                                     {
                                         let active_tool = self.config.cli.tool;
-                                        if !self.cli_auto_checked.contains(&active_tool)
-                                            && self.cli_checking_tool.is_none()
-                                        {
+                                        if !self.cli_auto_checked.contains(&active_tool) {
                                             self.start_cli_status_refresh(ctx, active_tool);
                                         }
                                     }
@@ -2660,7 +2906,7 @@ impl eframe::App for EpubTranslatorApp {
                                             is_checking_external: self.is_checking_external,
                                             external_server_status: &self.external_server_status,
                                             cli_statuses: &self.cli_statuses,
-                                            cli_checking_tool: self.cli_checking_tool,
+                                            cli_checking_tools: &self.cli_checking_tools,
                                             cli_installing_tool: self.cli_installing_tool,
                                             cli_logging_in_tool: self.cli_logging_in_tool,
                                             cli_action_message: &self.cli_action_message,

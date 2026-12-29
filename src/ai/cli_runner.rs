@@ -24,6 +24,50 @@ pub struct CliStreamOutput {
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn ensure_node_in_path(cmd: &mut Command) {
+    let node_dir = Path::new(r"C:\Program Files\nodejs");
+    if !node_dir.is_dir() {
+        return;
+    }
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let has_node = std::env::split_paths(&existing)
+        .any(|p| p.to_string_lossy().eq_ignore_ascii_case(r"C:\Program Files\nodejs"));
+    if has_node {
+        return;
+    }
+    let mut paths: Vec<PathBuf> = std::env::split_paths(&existing).collect();
+    paths.push(node_dir.to_path_buf());
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_node_in_path(_cmd: &mut Command) {}
 
 pub fn detect_cli_binary(tool: CliTool, custom_path: &str) -> Option<PathBuf> {
     let trimmed = custom_path.trim();
@@ -307,6 +351,7 @@ fn build_command(exe_path: &Path, args: &[String]) -> Command {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    ensure_node_in_path(&mut cmd);
     cmd
 }
 
@@ -423,7 +468,8 @@ pub fn cli_usage_web_url(tool: CliTool) -> Option<&'static str> {
 }
 
 pub fn parse_claude_auth_status_json(stdout: &str) -> (Option<bool>, String) {
-    let trimmed = stdout.trim();
+    let cleaned = strip_ansi_escapes(stdout);
+    let trimmed = cleaned.trim();
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
         return (None, String::new());
     };
@@ -464,7 +510,9 @@ pub fn parse_claude_auth_status_json(stdout: &str) -> (Option<bool>, String) {
 }
 
 pub fn parse_codex_login_status(stdout: &str, stderr: &str, success: bool) -> (Option<bool>, String) {
-    let combined = format!("{}\n{}", stdout.trim(), stderr.trim());
+    let stdout_clean = strip_ansi_escapes(stdout);
+    let stderr_clean = strip_ansi_escapes(stderr);
+    let combined = format!("{}\n{}", stdout_clean.trim(), stderr_clean.trim());
     let first_line = combined
         .lines()
         .map(str::trim)
@@ -491,16 +539,23 @@ pub fn parse_agy_login_status(stdout: &str, stderr: &str, success: bool) -> (Opt
     if !success {
         return (Some(false), String::new());
     }
-    let combined = format!("{}\n{}", stdout.trim(), stderr.trim());
+    let stdout_clean = strip_ansi_escapes(stdout);
+    let stderr_clean = strip_ansi_escapes(stderr);
+    let combined = format!("{}\n{}", stdout_clean.trim(), stderr_clean.trim());
     let first_line = combined
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
-    let cleaned = first_line
+    let stripped = first_line
         .strip_prefix("Signed in as ")
         .unwrap_or(first_line)
         .trim_end_matches('.')
+        .trim();
+    let cleaned = stripped
+        .strip_suffix("(Google OAuth)")
+        .or_else(|| stripped.strip_suffix("(OAuth)"))
+        .unwrap_or(stripped)
         .trim();
     if cleaned.is_empty() {
         (Some(true), "로그인됨".to_string())
@@ -601,16 +656,20 @@ pub async fn inspect_cli_status(tool: CliTool, custom_path: &str) -> CliToolStat
     info.installed = true;
     info.binary_path = Some(exe.clone());
 
-    if let Ok(ver_out) = run_command_capture(
-        &exe,
-        &["--version".to_string()],
-        Duration::from_secs(10),
-        "버전 확인 시간 초과",
-    )
-    .await
-    {
-        let stdout = String::from_utf8_lossy(&ver_out.stdout);
-        let stderr = String::from_utf8_lossy(&ver_out.stderr);
+    let ver_args = ["--version".to_string()];
+    let auth_args: Vec<String> = match tool {
+        CliTool::ClaudeCode => vec!["auth".to_string(), "status".to_string(), "--json".to_string()],
+        CliTool::Codex => vec!["login".to_string(), "status".to_string()],
+        CliTool::Agy => vec!["login".to_string(), "--status".to_string()],
+    };
+    let (ver_res, auth_res) = tokio::join!(
+        run_command_capture(&exe, &ver_args, Duration::from_secs(10), "버전 확인 시간 초과"),
+        run_command_capture(&exe, &auth_args, Duration::from_secs(12), "계정 확인 시간 초과"),
+    );
+
+    if let Ok(ver_out) = ver_res {
+        let stdout = strip_ansi_escapes(&String::from_utf8_lossy(&ver_out.stdout));
+        let stderr = strip_ansi_escapes(&String::from_utf8_lossy(&ver_out.stderr));
         if let Some(line) = stdout
             .lines()
             .chain(stderr.lines())
@@ -624,25 +683,16 @@ pub async fn inspect_cli_status(tool: CliTool, custom_path: &str) -> CliToolStat
     match tool {
         CliTool::ClaudeCode => {
             info.quota_note = "CLI 단독 조회 미지원 · /usage 또는 웹에서 확인".to_string();
-            match run_command_capture(
-                &exe,
-                &[
-                    "auth".to_string(),
-                    "status".to_string(),
-                    "--json".to_string(),
-                ],
-                Duration::from_secs(12),
-                "계정 확인 시간 초과",
-            )
-            .await
-            {
+            match auth_res {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let (logged, label) = parse_claude_auth_status_json(&stdout);
                     info.logged_in = logged;
                     info.account_label = label;
                     if logged.is_none() {
-                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let err = strip_ansi_escapes(&String::from_utf8_lossy(&out.stderr))
+                            .trim()
+                            .to_string();
                         if !err.is_empty() {
                             info.error = Some(err.chars().take(160).collect());
                         }
@@ -653,14 +703,7 @@ pub async fn inspect_cli_status(tool: CliTool, custom_path: &str) -> CliToolStat
         }
         CliTool::Codex => {
             info.quota_note = "CLI 단독 조회 미지원 · /status 또는 웹에서 확인".to_string();
-            match run_command_capture(
-                &exe,
-                &["login".to_string(), "status".to_string()],
-                Duration::from_secs(12),
-                "계정 확인 시간 초과",
-            )
-            .await
-            {
+            match auth_res {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -673,14 +716,7 @@ pub async fn inspect_cli_status(tool: CliTool, custom_path: &str) -> CliToolStat
             }
         }
         CliTool::Agy => {
-            match run_command_capture(
-                &exe,
-                &["login".to_string(), "--status".to_string()],
-                Duration::from_secs(12),
-                "계정 확인 시간 초과",
-            )
-            .await
-            {
+            match auth_res {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -824,14 +860,41 @@ pub async fn login_cli_tool(tool: CliTool, custom_path: &str) -> Result<String, 
     let args_owned: Vec<String> = login_args.iter().map(|s| s.to_string()).collect();
 
     tokio::task::spawn_blocking(move || {
-        // Launch in a visible console window so browser OAuth / fallback URL prompts remain accessible.
-        let inner = format!(
-            "\"{}\" {}",
-            exe.display(),
-            args_owned.join(" ")
-        );
-        let child = Command::new("cmd.exe")
-            .args(["/C", &inner])
+        // Launch in a visible console window so browser login / fallback URL prompts remain accessible.
+        let is_script = exe
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            .unwrap_or(false);
+
+        let mut cmd = if is_script {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut c = Command::new("cmd.exe");
+                c.raw_arg(format!("/C \"\"{}\" {}\"", exe.display(), args_owned.join(" ")));
+                c.creation_flags(CREATE_NEW_CONSOLE);
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = Command::new(&exe);
+                c.args(&args_owned);
+                c
+            }
+        } else {
+            let mut c = Command::new(&exe);
+            c.args(&args_owned);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(CREATE_NEW_CONSOLE);
+            }
+            c
+        };
+        ensure_node_in_path(&mut cmd);
+
+        let child = cmd
             .spawn()
             .map_err(|e| format!("{tool_label} 로그인 실행 실패: {e}"))?;
         let mut guard = KillOnDrop::new(child);
@@ -1620,7 +1683,19 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
 
         assert_eq!(
             parse_agy_login_status("Signed in as gpopcn@gmail.com (Google OAuth).", "", true),
-            (Some(true), "gpopcn@gmail.com (Google OAuth)".to_string())
+            (Some(true), "gpopcn@gmail.com".to_string())
+        );
+        assert_eq!(
+            parse_agy_login_status(
+                "\x1b[32mSigned in as user@example.com (Google OAuth).\x1b[0m\n",
+                "",
+                true
+            ),
+            (Some(true), "user@example.com".to_string())
+        );
+        assert_eq!(
+            parse_codex_login_status("\x1b[32mLogged in using ChatGPT\x1b[0m", "", true),
+            (Some(true), "ChatGPT".to_string())
         );
         assert_eq!(
             parse_agy_login_status("", "Not signed in", false),

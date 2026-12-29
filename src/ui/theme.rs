@@ -84,6 +84,14 @@ pub enum IconKind {
     ZoomOut,
     GripVertical,
     Plus,
+    NavTranslate,
+    NavReader,
+    NavEdit,
+    NavSettings,
+    NavChangelog,
+    NavGuide,
+    SidebarCollapse,
+    SidebarExpand,
 }
 
 const SVG_BOOK_MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v14" stroke="#9E9E9E"/><path d="M3 5a2 2 0 0 1 2-2h5a3 3 0 0 1 2 1v16a3 3 0 0 0-2-1H5a2 2 0 0 1-2-2V5Z" stroke="#FFFFFF"/><path d="M21 5a2 2 0 0 0-2-2h-5a3 3 0 0 0-2 1v16a3 3 0 0 1 2-1h5a2 2 0 0 0 2-2V5Z" stroke="#FFFFFF"/></svg>"##;
@@ -127,6 +135,22 @@ const SVG_ZOOM_OUT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="
 const SVG_GRIP_VERTICAL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/></svg>"##;
 
 const SVG_PLUS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"##;
+
+const SVG_NAV_TRANSLATE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>"##;
+
+const SVG_NAV_READER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>"##;
+
+const SVG_NAV_EDIT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>"##;
+
+const SVG_NAV_SETTINGS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"##;
+
+const SVG_NAV_CHANGELOG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>"##;
+
+const SVG_NAV_GUIDE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>"##;
+
+const SVG_SIDEBAR_COLLAPSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/></svg>"##;
+
+const SVG_SIDEBAR_EXPAND: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/></svg>"##;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -315,6 +339,14 @@ fn svg_icon_spec(kind: IconKind) -> (&'static str, &'static [u8], bool) {
         IconKind::ZoomOut => ("bytes://icon/zoom_out.svg", SVG_ZOOM_OUT, true),
         IconKind::GripVertical => ("bytes://icon/grip_vertical.svg", SVG_GRIP_VERTICAL, true),
         IconKind::Plus => ("bytes://icon/plus.svg", SVG_PLUS, true),
+        IconKind::NavTranslate => ("bytes://icon/nav_translate.svg", SVG_NAV_TRANSLATE, true),
+        IconKind::NavReader => ("bytes://icon/nav_reader.svg", SVG_NAV_READER, true),
+        IconKind::NavEdit => ("bytes://icon/nav_edit.svg", SVG_NAV_EDIT, true),
+        IconKind::NavSettings => ("bytes://icon/nav_settings.svg", SVG_NAV_SETTINGS, true),
+        IconKind::NavChangelog => ("bytes://icon/nav_changelog.svg", SVG_NAV_CHANGELOG, true),
+        IconKind::NavGuide => ("bytes://icon/nav_guide.svg", SVG_NAV_GUIDE, true),
+        IconKind::SidebarCollapse => ("bytes://icon/sidebar_collapse.svg", SVG_SIDEBAR_COLLAPSE, true),
+        IconKind::SidebarExpand => ("bytes://icon/sidebar_expand.svg", SVG_SIDEBAR_EXPAND, true),
     }
 }
 
@@ -973,14 +1005,16 @@ pub fn progress_track(
 pub fn nav_item(
     ui: &mut Ui,
     id_salt: &str,
+    icon: IconKind,
     label: &str,
     selected: bool,
     enabled: bool,
     show_dot: bool,
+    collapsed: bool,
 ) -> (Response, Rect) {
     let desired = Vec2::new(ui.available_width(), 34.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    let (rect, mut response) = ui.allocate_exact_size(desired, sense);
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -1007,23 +1041,40 @@ pub fn nav_item(
         } else {
             lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, sel_t.max(hover_t * 0.7))
         };
-        let font = if selected {
-            font_medium(13.5)
-        } else {
-            FontId::proportional(13.5)
-        };
-        ui.painter().text(
-            Pos2::new(rect.left() + 14.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            font,
-            fg,
-        );
 
-        if show_dot {
-            ui.painter()
-                .circle_filled(Pos2::new(rect.right() - 10.0, rect.center().y), 2.5, ACCENT);
+        if collapsed {
+            paint_svg_in_rect(ui, rect, icon, 17.0, fg);
+            if show_dot {
+                ui.painter()
+                    .circle_filled(Pos2::new(rect.right() - 6.0, rect.top() + 8.0), 2.5, ACCENT);
+            }
+        } else {
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(rect.left() + 18.0, rect.center().y),
+                Vec2::splat(16.0),
+            );
+            paint_svg_in_rect(ui, icon_rect, icon, 16.0, fg);
+            let font = if selected {
+                font_medium(13.5)
+            } else {
+                FontId::proportional(13.5)
+            };
+            ui.painter().text(
+                Pos2::new(rect.left() + 34.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                font,
+                fg,
+            );
+            if show_dot {
+                ui.painter()
+                    .circle_filled(Pos2::new(rect.right() - 10.0, rect.center().y), 2.5, ACCENT);
+            }
         }
+    }
+
+    if collapsed {
+        response = response.on_hover_text(label);
     }
 
     (response, rect)

@@ -67,7 +67,7 @@ pub struct SettingsViewState<'a> {
     pub is_checking_external: bool,
     pub external_server_status: &'a Option<Result<String, String>>,
     pub cli_statuses: &'a std::collections::HashMap<CliTool, CliToolStatusInfo>,
-    pub cli_checking_tool: Option<CliTool>,
+    pub cli_checking_tools: &'a std::collections::HashSet<CliTool>,
     pub cli_installing_tool: Option<CliTool>,
     pub cli_logging_in_tool: Option<CliTool>,
     pub cli_action_message: &'a Option<(CliTool, Result<String, String>)>,
@@ -319,14 +319,16 @@ fn render_backend_tab(
     changed: &mut bool,
 ) {
     let prov_idx = match state.config.translation_provider {
-        TranslationProvider::Api => 0,
-        TranslationProvider::Local => 1,
-        TranslationProvider::Cli => 2,
+        TranslationProvider::Local => 0,
+        TranslationProvider::Cli => 1,
+        TranslationProvider::Api => 2,
     };
-    if let Some(new_idx) = underline_tabs(ui, "set_provider_tabs", !locked, prov_idx, &["API", "로컬", "CLI"]) {
+    if let Some(new_idx) =
+        underline_tabs(ui, "set_provider_tabs", !locked, prov_idx, &["로컬", "CLI", "API"])
+    {
         state.config.translation_provider = match new_idx {
-            1 => TranslationProvider::Local,
-            2 => TranslationProvider::Cli,
+            0 => TranslationProvider::Local,
+            1 => TranslationProvider::Cli,
             _ => TranslationProvider::Api,
         };
         *changed = true;
@@ -402,7 +404,7 @@ fn render_backend_tab(
             state.remote_cli_models,
             state.is_refreshing_agy_models,
             state.cli_statuses,
-            state.cli_checking_tool,
+            state.cli_checking_tools,
             state.cli_installing_tool,
             state.cli_logging_in_tool,
             state.cli_action_message,
@@ -1595,7 +1597,7 @@ fn render_cli_section(
     cli_catalog: &CliModelCatalog,
     is_refreshing_agy: bool,
     cli_statuses: &std::collections::HashMap<CliTool, CliToolStatusInfo>,
-    cli_checking_tool: Option<CliTool>,
+    cli_checking_tools: &std::collections::HashSet<CliTool>,
     cli_installing_tool: Option<CliTool>,
     cli_logging_in_tool: Option<CliTool>,
     cli_action_message: &Option<(CliTool, Result<String, String>)>,
@@ -1626,7 +1628,7 @@ fn render_cli_section(
         .and_then(|s| s.binary_path.clone())
         .or_else(|| detect_cli_binary(tool, cfg.cli.path_for(tool)));
     let is_installed = detected.is_some();
-    let is_checking = cli_checking_tool == Some(tool);
+    let is_checking = cli_checking_tools.contains(&tool);
     let is_installing = cli_installing_tool == Some(tool);
     let is_logging_in = cli_logging_in_tool == Some(tool);
     let any_cli_busy = is_checking || is_installing || is_logging_in;
@@ -1756,6 +1758,15 @@ fn render_cli_section(
                 }
             });
         });
+    }
+
+    if tool == CliTool::Agy {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("공식 agy CLI 실행 파일 직접 호출 · 별도 OAuth·토큰 추출 없음")
+                .size(11.0)
+                .color(TEXT_MUTED),
+        );
     }
 
     if let Some((t, res)) = cli_action_message {
