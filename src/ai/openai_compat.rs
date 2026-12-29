@@ -447,6 +447,7 @@ pub async fn generate_openai_compat_text(
     system_instruction: &str,
     prompt: &str,
     temperature: f32,
+    max_tokens: usize,
     disable_thinking: bool,
 ) -> Result<String, String> {
     let msgs = vec![
@@ -468,7 +469,7 @@ pub async fn generate_openai_compat_text(
         &msgs,
         false,
         Some(temperature),
-        8192,
+        max_tokens.max(64),
         disable_thinking,
         None,
         &cancel,

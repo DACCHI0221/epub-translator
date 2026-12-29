@@ -7,7 +7,8 @@ use crate::ai::engine::{
 use crate::ai::gemini::{build_http_client, call_gemini_stream, FinishCategory, GeminiCallError};
 use crate::ai::hardware::HardwareInfo;
 use crate::ai::local_llm::{
-    resolve_active_model_path, resolve_models_dir, scan_gguf_files, LocalServerManager,
+    detect_llama_server_exe, resolve_active_model_path, resolve_models_dir, scan_gguf_files,
+    LocalServerManager,
 };
 use crate::ai::openai_compat::call_openai_compat_stream;
 use crate::ai::rate_limit::KeyPool;
@@ -998,6 +999,13 @@ async fn run_generic_backend_pipeline(
                 }
                 local_endpoint = Some((url, model));
             } else {
+                let Some(exe_path) = detect_llama_server_exe(&cfg.local.llama_server_path) else {
+                    fail_finish(
+                        "llama-server.exe를 찾지 못했습니다. 설정 → 로컬 상단에서 파일 찾기 또는 자동 설치를 진행하세요."
+                            .to_string(),
+                    );
+                    return;
+                };
                 let scanned = scan_gguf_files(&resolve_models_dir(&cfg.local));
                 let Some((path, label, is_moe, size_gb)) =
                     resolve_active_model_path(&cfg.local, &scanned)
@@ -1005,7 +1013,15 @@ async fn run_generic_backend_pipeline(
                     fail_finish("선택된 로컬 GGUF 모델 파일이 없습니다.".to_string());
                     return;
                 };
-                let port = if let Some(p) = local_server.loaded_port_for(&path).await {
+                let port = if let Some(p) = local_server
+                    .loaded_port_for(
+                        &path,
+                        &exe_path,
+                        cfg.local.context_size,
+                        cfg.local.gpu_layers,
+                    )
+                    .await
+                {
                     p
                 } else {
                     match local_server
@@ -1031,7 +1047,10 @@ async fn run_generic_backend_pipeline(
                 };
                 local_endpoint = Some((format!("http://127.0.0.1:{port}/v1"), "local".to_string()));
             }
-            max_chunk_tokens = cfg.local.max_chunk_tokens;
+            max_chunk_tokens = cfg
+                .local
+                .max_chunk_tokens
+                .min((cfg.local.context_size * 45 / 100).max(512));
         }
         TranslationProvider::Cli => {
             let tool = cfg.cli.tool;
@@ -1300,6 +1319,7 @@ async fn run_generic_backend_pipeline(
                     .as_ref()
                     .map(|(u, m)| (u.as_str(), m.as_str()))
                     .unwrap_or(("http://127.0.0.1:18080/v1", "local"));
+                let local_max_out = (cfg.local.context_size / 2).clamp(1024, 8192);
                 call_openai_compat_stream(
                     &client,
                     url,
@@ -1308,7 +1328,7 @@ async fn run_generic_backend_pipeline(
                     &messages,
                     true,
                     Some(cfg.local.temperature),
-                    cfg.local.context_size.min(8192),
+                    local_max_out,
                     true,
                     None,
                     &cancel,
@@ -1391,9 +1411,15 @@ async fn run_generic_backend_pipeline(
             }
             Ok(_) | Err(GeminiCallError::Transient(_)) | Err(GeminiCallError::TtftTimeout) => {
                 consecutive_errors += 1;
+                let reason = match &call_res {
+                    Err(GeminiCallError::Transient(msg)) => msg.as_str(),
+                    Err(GeminiCallError::TtftTimeout) => "응답 시간 초과",
+                    Ok(_) => "서버 오류",
+                    _ => "일시 오류",
+                };
                 emit(
                     LogLevel::Warning,
-                    format!("[일시 오류] 재시도 ({consecutive_errors}/4)"),
+                    format!("[일시 오류] 재시도 ({consecutive_errors}/4): {reason}"),
                 );
                 if consecutive_errors >= 4 {
                     emit(LogLevel::Error, "[중단] 연속 오류 한도 초과".to_string());

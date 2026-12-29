@@ -291,8 +291,10 @@ impl Default for OpenAiConfig {
 pub struct LocalLlmConfig {
     pub model_family: LocalModelFamily,
     pub quant: LocalQuant,
+    pub llama_server_path: String,
     pub models_dir: String,
     pub custom_gguf_path: String,
+    pub custom_model_label: String,
     pub use_external_server: bool,
     pub external_server_url: String,
     pub external_model_name: String,
@@ -311,8 +313,10 @@ impl Default for LocalLlmConfig {
         Self {
             model_family: LocalModelFamily::Gemma4_12B,
             quant: LocalQuant::UdQ4KXl,
+            llama_server_path: String::new(),
             models_dir: String::new(),
             custom_gguf_path: String::new(),
+            custom_model_label: String::new(),
             use_external_server: false,
             external_server_url: "http://127.0.0.1:11434/v1".to_string(),
             external_model_name: String::new(),
@@ -813,11 +817,16 @@ impl AppConfig {
                 } else {
                     match self.local.model_family {
                         LocalModelFamily::CustomGguf => {
-                            let name = std::path::Path::new(&self.local.custom_gguf_path)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("사용자 GGUF");
-                            format!("로컬 · {name}")
+                            let label = self.local.custom_model_label.trim();
+                            if !label.is_empty() {
+                                format!("로컬 · {label}")
+                            } else {
+                                let name = std::path::Path::new(&self.local.custom_gguf_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("사용자 GGUF");
+                                format!("로컬 · {name}")
+                            }
                         }
                         LocalModelFamily::TranslateGemma4SubE4B => {
                             "로컬 · Translate Gemma 4 Sub E4B Q4_K_XL".to_string()

@@ -1,11 +1,11 @@
-﻿use crate::models::AppConfig;
+﻿use crate::models::{AppConfig, TranslationProvider};
 use crate::session::SessionCheckpoint;
 use crate::ui::theme::{
     action_button, font_medium, hairline_divider, progress_track, status_dot_label, ButtonVariant,
-    ACCENT, BG_DISABLED, BG_INPUT, HAIRLINE_SOLID, RADIUS_CONTROL, SUCCESS, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
+    ACCENT, BG_DISABLED, BG_INPUT, HAIRLINE_SOLID, RADIUS_CONTROL, SUCCESS, TEXT_DISABLED,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARNING,
 };
-use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
+use egui::{CornerRadius, CursorIcon, Frame, Id, Margin, Pos2, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2};
 use std::path::PathBuf;
 
 pub struct TranslateViewState<'a> {
@@ -31,6 +31,7 @@ pub enum TranslateAction {
     ResumeOrRetry,
     StopTranslation,
     OpenDirectEdit,
+    OpenBackendSettings,
     ConfigChanged,
 }
 
@@ -144,21 +145,11 @@ pub fn render_translate_view(
     egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("번역")
-                        .font(font_medium(20.0))
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(state.backend_summary)
-                            .monospace()
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                });
-            });
+            ui.label(
+                RichText::new("번역")
+                    .font(font_medium(20.0))
+                    .color(TEXT_PRIMARY),
+            );
             ui.add_space(16.0);
 
             if state.is_dragging_file {
@@ -250,7 +241,7 @@ pub fn render_translate_view(
             ui.add_space(14.0);
 
             let rem_h = ui.available_height();
-            let editor_h = (rem_h - 68.0).max(80.0);
+            let editor_h = (rem_h - 122.0).max(80.0);
 
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -320,6 +311,92 @@ pub fn render_translate_view(
                             }
                         });
                 });
+
+            ui.add_space(12.0);
+            hairline_divider(ui);
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                ui.set_height(32.0);
+                ui.label(RichText::new("번역 방식").size(12.5).color(TEXT_SECONDARY));
+                ui.add_space(12.0);
+                for (prov, lbl) in [
+                    (TranslationProvider::Api, "API"),
+                    (TranslationProvider::Local, "로컬"),
+                    (TranslationProvider::Cli, "CLI"),
+                ] {
+                    let active = state.config.translation_provider == prov;
+                    let font_id = if active {
+                        font_medium(12.5)
+                    } else {
+                        egui::FontId::proportional(12.5)
+                    };
+                    let fg = if busy {
+                        TEXT_DISABLED
+                    } else if active {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    };
+                    let g = ui
+                        .painter()
+                        .layout_no_wrap(lbl.to_string(), font_id.clone(), fg);
+                    let w = g.size().x + 8.0;
+                    let (r, resp) = ui.allocate_exact_size(
+                        Vec2::new(w, 24.0),
+                        if busy { Sense::hover() } else { Sense::click() },
+                    );
+                    if !busy && resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let draw_fg = if !busy && resp.hovered() && !active {
+                        TEXT_SECONDARY
+                    } else {
+                        fg
+                    };
+                    ui.painter()
+                        .text(r.center(), egui::Align2::CENTER_CENTER, lbl, font_id, draw_fg);
+                    if active {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(r.left() + 3.0, r.bottom() - 1.0),
+                                Pos2::new(r.right() - 3.0, r.bottom() - 1.0),
+                            ],
+                            Stroke::new(1.5_f32, if busy { TEXT_DISABLED } else { ACCENT }),
+                        );
+                    }
+                    let _ = Id::new(("tr_prov_quick", prov as u8));
+                    if !busy && resp.clicked() && !active {
+                        state.config.translation_provider = prov;
+                        actions.push(TranslateAction::ConfigChanged);
+                    }
+                    ui.add_space(6.0);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(
+                        ui,
+                        "tr_open_backend_settings",
+                        !busy,
+                        ButtonVariant::Secondary,
+                        "세부 설정",
+                    )
+                    .clicked()
+                    {
+                        actions.push(TranslateAction::OpenBackendSettings);
+                    }
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(state.backend_summary)
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
         });
 
     actions

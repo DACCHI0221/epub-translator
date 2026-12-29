@@ -3,7 +3,8 @@ use crate::ai::hardware::{
     evaluate_model_fit, lookup_artifact, recommend_local_model, HardwareInfo, PRESET_FAMILIES,
 };
 use crate::ai::local_llm::{
-    find_artifact_local_path, format_bytes_short, format_eta, resolve_models_dir,
+    detect_llama_server_exe, find_artifact_local_path, format_bytes_short, format_eta,
+    is_ollama_blob_path, resolve_llama_backend_dir, resolve_models_dir,
 };
 use crate::models::{
     default_model_profiles, default_openai_models, ApiProvider, AppConfig, BilingualMode,
@@ -88,6 +89,8 @@ pub enum SettingsAction {
     CheckCli(CliTool),
     PickCliBinary(CliTool),
     RefreshAgyModels,
+    InstallLlamaRuntime,
+    PickLlamaServerBinary,
 }
 
 pub fn render_settings_view(ui: &mut Ui, mut state: SettingsViewState<'_>) -> Vec<SettingsAction> {
@@ -949,32 +952,147 @@ fn render_local_section(
         });
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            let lbl = if is_checking_external {
-                "확인 중"
-            } else {
-                "연결 확인"
-            };
-            if action_button(
-                ui,
-                "loc_ext_check",
-                !locked && !is_checking_external,
-                ButtonVariant::Primary,
-                lbl,
-            )
-            .clicked()
-            {
-                actions.push(SettingsAction::CheckExternalServer);
-            }
             if let Some(res) = external_status {
-                ui.add_space(8.0);
                 match res {
                     Ok(msg) => status_dot_label(ui, msg, SUCCESS, TEXT_SECONDARY),
                     Err(err) => status_dot_label(ui, err, ERROR, ERROR),
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lbl = if is_checking_external {
+                    "확인 중"
+                } else {
+                    "연결 확인"
+                };
+                if action_button(
+                    ui,
+                    "loc_ext_check",
+                    !locked && !is_checking_external,
+                    ButtonVariant::Primary,
+                    lbl,
+                )
+                .clicked()
+                {
+                    actions.push(SettingsAction::CheckExternalServer);
+                }
+            });
         });
+
+        ui.add_space(14.0);
+        hairline_divider(ui);
+        ui.add_space(12.0);
+        render_local_generation_controls(ui, cfg, false, locked, changed);
     } else {
-        // 2. Preset Gemma 4 + Translate Gemma 4 Sub E4B list (inline quantization per row)
+        // 2. llama-server runtime & generation settings at TOP
+        let detected_exe = detect_llama_server_exe(&cfg.local.llama_server_path);
+        let has_custom_exe = !cfg.local.llama_server_path.trim().is_empty();
+        ui.horizontal(|ui| {
+            ui.set_height(CONTROL_HEIGHT);
+            ui.label(
+                RichText::new("llama-server")
+                    .font(font_medium(13.5))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if action_button(
+                    ui,
+                    "loc_llama_pick",
+                    !locked,
+                    ButtonVariant::Secondary,
+                    "파일 찾기",
+                )
+                .clicked()
+                {
+                    actions.push(SettingsAction::PickLlamaServerBinary);
+                }
+                if detected_exe.is_none() && download.is_none() {
+                    if action_button(
+                        ui,
+                        "loc_llama_install",
+                        !locked,
+                        ButtonVariant::Primary,
+                        "자동 설치",
+                    )
+                    .clicked()
+                    {
+                        actions.push(SettingsAction::InstallLlamaRuntime);
+                    }
+                }
+                if has_custom_exe
+                    && action_button(
+                        ui,
+                        "loc_llama_auto",
+                        !locked,
+                        ButtonVariant::Ghost,
+                        "자동 감지",
+                    )
+                    .clicked()
+                {
+                    cfg.local.llama_server_path.clear();
+                    *changed = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        match &detected_exe {
+            Some(exe) => {
+                let (_, backend_lbl) = resolve_llama_backend_dir(exe, hw);
+                status_dot_label(
+                    ui,
+                    &format!("{} · {backend_lbl}", exe.display()),
+                    SUCCESS,
+                    TEXT_SECONDARY,
+                );
+            }
+            None => {
+                status_dot_label(ui, "미설치", ERROR, TEXT_MUTED);
+            }
+        }
+
+        ui.add_space(10.0);
+        let dir_display = resolve_models_dir(&cfg.local).to_string_lossy().into_owned();
+        ui.horizontal(|ui| {
+            ui.set_height(CONTROL_HEIGHT);
+            ui.label(RichText::new("모델 폴더").size(12.5).color(TEXT_SECONDARY));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if action_button(ui, "loc_rescan", !locked, ButtonVariant::Ghost, "재스캔")
+                    .clicked()
+                {
+                    actions.push(SettingsAction::RescanModelsDir);
+                }
+                if action_button(
+                    ui,
+                    "loc_pick_dir",
+                    !locked,
+                    ButtonVariant::Secondary,
+                    "폴더 변경",
+                )
+                .clicked()
+                {
+                    actions.push(SettingsAction::PickModelsDir);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(dir_display)
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+        });
+
+        ui.add_space(10.0);
+        render_local_generation_controls(ui, cfg, true, locked, changed);
+
+        ui.add_space(14.0);
+        hairline_divider(ui);
+        ui.add_space(14.0);
+
+        // 3. Preset Gemma 4 + Translate Gemma 4 Sub E4B list (inline quantization per row)
         section_header(ui, "모델");
         for (i, fam) in PRESET_FAMILIES.iter().enumerate() {
             let selected_fam = cfg.local.model_family == *fam;
@@ -1002,7 +1120,10 @@ fn render_local_section(
                 (LocalServerStatus::Loaded { model_path, .. }, Some(lp)) if model_path == lp
             );
             let is_rec = rec.family == *fam && rec.quant == row_quant;
-            let mut status_parts = vec![format!("{:.2} GB", active_art.approx_size_gb), fit.label().to_string()];
+            let mut status_parts = vec![
+                format!("{:.2} GB", active_art.approx_size_gb),
+                fit.label().to_string(),
+            ];
             if is_loaded {
                 status_parts.push("로드됨".to_string());
             } else if row_path.is_some() {
@@ -1024,6 +1145,7 @@ fn render_local_section(
             );
             if let Some(new_q) = clicked_q {
                 cfg.local.model_family = *fam;
+                cfg.local.custom_model_label.clear();
                 cfg.local.quant = if *fam == LocalModelFamily::TranslateGemma4SubE4B {
                     LocalQuant::UdQ4KXl
                 } else {
@@ -1072,6 +1194,7 @@ fn render_local_section(
                 ) {
                     cfg.local.model_family = LocalModelFamily::CustomGguf;
                     cfg.local.custom_gguf_path = file.path.to_string_lossy().into_owned();
+                    cfg.local.custom_model_label = file.display_name.clone();
                     *changed = true;
                 }
                 if idx + 1 < extra_models.len() {
@@ -1082,7 +1205,7 @@ fn render_local_section(
 
         ui.add_space(14.0);
 
-        // 4. Download / Load / Unload control bar
+        // 4. Right-aligned Download / Load / Unload control bar
         if let Some(dl) = download {
             let ratio = dl
                 .total_bytes
@@ -1103,9 +1226,15 @@ fn render_local_section(
             );
             progress_track(ui, "loc_dl_prog", ratio, &dl.target_label, &right);
             ui.add_space(8.0);
-            if action_button(ui, "loc_dl_cancel", true, ButtonVariant::Danger, "중단").clicked() {
-                actions.push(SettingsAction::CancelLocalDownload);
-            }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, "loc_dl_cancel", true, ButtonVariant::Danger, "중단")
+                        .clicked()
+                    {
+                        actions.push(SettingsAction::CancelLocalDownload);
+                    }
+                });
+            });
         } else {
             let active_local_path = if cfg.local.model_family == LocalModelFamily::CustomGguf {
                 let p = std::path::PathBuf::from(cfg.local.custom_gguf_path.trim());
@@ -1115,6 +1244,9 @@ fn render_local_section(
                     .and_then(|a| find_artifact_local_path(&cfg.local, a, scanned))
             };
             let is_installed = active_local_path.is_some();
+            let is_ollama_blob = active_local_path
+                .as_deref()
+                .is_some_and(|p| is_ollama_blob_path(p, scanned));
             let is_starting = matches!(server_status, LocalServerStatus::Starting { .. });
             let is_loaded_same = matches!(
                 (server_status, &active_local_path),
@@ -1124,90 +1256,94 @@ fn render_local_section(
             ui.horizontal(|ui| {
                 ui.set_height(CONTROL_HEIGHT);
                 if is_starting {
-                    if action_button(
-                        ui,
-                        "loc_load_cancel",
-                        true,
-                        ButtonVariant::Danger,
-                        "로드 중단",
-                    )
-                    .clicked()
-                    {
-                        actions.push(SettingsAction::CancelLocalLoad);
-                    }
-                    ui.add_space(8.0);
                     status_dot_label(ui, "서버 시작 중", ACCENT, TEXT_SECONDARY);
-                } else if !is_installed && cfg.local.model_family != LocalModelFamily::CustomGguf {
-                    if action_button(
+                } else if let LocalServerStatus::Loaded { port, gpu_mode, .. } = server_status {
+                    status_dot_label(
                         ui,
-                        "loc_dl_start",
-                        !locked,
-                        ButtonVariant::Primary,
-                        "다운로드",
-                    )
-                    .clicked()
-                    {
-                        actions.push(SettingsAction::DownloadLocalModel);
-                    }
-                } else if is_loaded_same {
-                    if action_button(
-                        ui,
-                        "loc_unload",
-                        !locked,
-                        ButtonVariant::Secondary,
-                        "언로드",
-                    )
-                    .clicked()
-                    {
-                        actions.push(SettingsAction::UnloadLocalModel);
-                    }
-                    if let LocalServerStatus::Loaded { port, gpu_mode, .. } = server_status {
-                        ui.add_space(8.0);
-                        status_dot_label(
+                        &format!("로드됨 · {gpu_mode} · :{port}"),
+                        SUCCESS,
+                        TEXT_PRIMARY,
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if is_starting {
+                        if action_button(
                             ui,
-                            &format!("로드됨 · {gpu_mode} · :{port}"),
-                            SUCCESS,
-                            TEXT_PRIMARY,
-                        );
-                    }
-                } else {
-                    if action_button(
-                        ui,
-                        "loc_load",
-                        !locked && is_installed,
-                        ButtonVariant::Primary,
-                        "모델 로드",
-                    )
-                    .clicked()
+                            "loc_load_cancel",
+                            true,
+                            ButtonVariant::Danger,
+                            "로드 중단",
+                        )
+                        .clicked()
+                        {
+                            actions.push(SettingsAction::CancelLocalLoad);
+                        }
+                    } else if !is_installed
+                        && cfg.local.model_family != LocalModelFamily::CustomGguf
                     {
-                        actions.push(SettingsAction::LoadLocalModel);
-                    }
-                    if matches!(server_status, LocalServerStatus::Loaded { .. })
-                        && action_button(
+                        if action_button(
                             ui,
-                            "loc_unload_other",
+                            "loc_dl_start",
+                            !locked,
+                            ButtonVariant::Primary,
+                            "다운로드",
+                        )
+                        .clicked()
+                        {
+                            actions.push(SettingsAction::DownloadLocalModel);
+                        }
+                    } else if is_loaded_same {
+                        if action_button(
+                            ui,
+                            "loc_unload",
                             !locked,
                             ButtonVariant::Secondary,
                             "언로드",
                         )
                         .clicked()
-                    {
-                        actions.push(SettingsAction::UnloadLocalModel);
-                    }
-                    if is_installed
-                        && cfg.local.model_family != LocalModelFamily::CustomGguf
-                        && action_button(
+                        {
+                            actions.push(SettingsAction::UnloadLocalModel);
+                        }
+                    } else {
+                        if action_button(
                             ui,
-                            "loc_delete",
-                            !locked,
-                            ButtonVariant::Ghost,
-                            "삭제",
+                            "loc_load",
+                            !locked && is_installed && detected_exe.is_some(),
+                            ButtonVariant::Primary,
+                            "모델 로드",
                         )
                         .clicked()
-                    {
-                        actions.push(SettingsAction::DeleteLocalModel);
+                        {
+                            actions.push(SettingsAction::LoadLocalModel);
+                        }
+                        if matches!(server_status, LocalServerStatus::Loaded { .. })
+                            && action_button(
+                                ui,
+                                "loc_unload_other",
+                                !locked,
+                                ButtonVariant::Secondary,
+                                "언로드",
+                            )
+                            .clicked()
+                        {
+                            actions.push(SettingsAction::UnloadLocalModel);
+                        }
+                        if is_installed
+                            && !is_ollama_blob
+                            && cfg.local.model_family != LocalModelFamily::CustomGguf
+                            && action_button(
+                                ui,
+                                "loc_delete",
+                                !locked,
+                                ButtonVariant::Ghost,
+                                "삭제",
+                            )
+                            .clicked()
+                        {
+                            actions.push(SettingsAction::DeleteLocalModel);
+                        }
                     }
-                }
+                });
             });
         }
 
@@ -1222,49 +1358,16 @@ fn render_local_section(
             ui.add_space(4.0);
             ui.label(RichText::new(err).size(11.5).color(ERROR));
         }
-
-        ui.add_space(14.0);
-        hairline_divider(ui);
-        ui.add_space(14.0);
-
-        // 5. Models folder row
-        let dir_display = resolve_models_dir(&cfg.local).to_string_lossy().into_owned();
-        ui.horizontal(|ui| {
-            ui.set_height(CONTROL_HEIGHT);
-            ui.label(RichText::new("모델 폴더").size(12.5).color(TEXT_SECONDARY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if action_button(ui, "loc_rescan", !locked, ButtonVariant::Ghost, "재스캔")
-                    .clicked()
-                {
-                    actions.push(SettingsAction::RescanModelsDir);
-                }
-                if action_button(
-                    ui,
-                    "loc_pick_dir",
-                    !locked,
-                    ButtonVariant::Secondary,
-                    "폴더 변경",
-                )
-                .clicked()
-                {
-                    actions.push(SettingsAction::PickModelsDir);
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(dir_display)
-                                .monospace()
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        )
-                        .truncate(),
-                    );
-                });
-            });
-        });
     }
+}
 
-    ui.add_space(12.0);
+fn render_local_generation_controls(
+    ui: &mut Ui,
+    cfg: &mut AppConfig,
+    show_gpu_layers: bool,
+    locked: bool,
+    changed: &mut bool,
+) {
     inline_row(ui, "컨텍스트", |ui| {
         if ui
             .add_enabled(
@@ -1308,6 +1411,28 @@ fn render_local_section(
             ui.add_space(10.0);
         }
     });
+    if show_gpu_layers {
+        ui.add_space(6.0);
+        inline_row(ui, "GPU 레이어", |ui| {
+            if ui
+                .add_enabled(
+                    !locked,
+                    egui::DragValue::new(&mut cfg.local.gpu_layers)
+                        .range(-1..=128)
+                        .speed(1),
+                )
+                .changed()
+            {
+                *changed = true;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("-1 자동 · 0 CPU")
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            );
+        });
+    }
     ui.add_space(6.0);
     inline_row(ui, "본문 청크", |ui| {
         if ui
@@ -1367,26 +1492,6 @@ fn render_local_section(
         {
             *changed = true;
         }
-        ui.add_space(18.0);
-        ui.label(RichText::new("GPU 레이어").size(12.5).color(TEXT_SECONDARY));
-        ui.add_space(4.0);
-        if ui
-            .add_enabled(
-                !locked,
-                egui::DragValue::new(&mut cfg.local.gpu_layers)
-                    .range(-1..=128)
-                    .speed(1),
-            )
-            .changed()
-        {
-            *changed = true;
-        }
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("-1 자동 · 0 CPU")
-                .size(11.0)
-                .color(TEXT_MUTED),
-        );
     });
 }
 
@@ -2092,12 +2197,9 @@ fn render_local_preset_row(
     let h = 40.0_f32;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
 
-    let meta_galley = ui
-        .painter()
-        .layout_no_wrap(meta_txt.to_string(), egui::FontId::monospace(11.0), TEXT_MUTED);
-    let meta_w = meta_galley.size().x;
+    let meta_col_w = 196.0_f32;
     let q_zone_w = if fam.supports_q5() { 166.0_f32 } else { 70.0_f32 };
-    let body_right = (rect.right() - meta_w - q_zone_w - 22.0).max(rect.left() + 80.0);
+    let body_right = (rect.right() - meta_col_w - q_zone_w - 22.0).max(rect.left() + 80.0);
     let body_rect = Rect::from_min_max(rect.min, Pos2::new(body_right, rect.bottom()));
 
     let body_resp = ui.interact(
@@ -2164,8 +2266,8 @@ fn render_local_preset_row(
         });
     }
 
-    // Inline quantization toggles on each model row
-    let q_right = rect.right() - meta_w - 16.0;
+    // Inline quantization toggles on each model row (fixed column alignment)
+    let q_right = rect.right() - meta_col_w - 16.0;
     let quant_opts: &[(LocalQuant, &str, bool)] = if fam.supports_q5() {
         &[
             (LocalQuant::UdQ4KXl, "UD-Q4_K_XL", q4_installed),

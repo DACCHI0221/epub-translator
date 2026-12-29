@@ -91,7 +91,17 @@ pub fn save_checkpoint_at(
         .map_err(|e| format!("세션 직렬화 실패: {e}"))?;
     let tmp = checkpoint_path.with_extension("json.tmp");
     fs::write(&tmp, json.as_bytes()).map_err(|e| format!("임시 세션 쓰기 실패: {e}"))?;
-    fs::rename(&tmp, checkpoint_path).map_err(|e| format!("세션 파일 저장 실패: {e}"))?;
+    for attempt in 0..3 {
+        if fs::rename(&tmp, checkpoint_path).is_ok() {
+            return Ok(());
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    let write_res = fs::write(checkpoint_path, json.as_bytes());
+    let _ = fs::remove_file(&tmp);
+    write_res.map_err(|e| format!("세션 파일 저장 실패: {e}"))?;
     Ok(())
 }
 

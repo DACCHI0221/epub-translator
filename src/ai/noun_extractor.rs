@@ -1,7 +1,11 @@
 use crate::ai::cli_runner::generate_cli_text;
+use crate::ai::engine::estimate_tokens;
 use crate::ai::gemini::{build_http_client, generate_content_text};
 use crate::ai::hardware::HardwareInfo;
-use crate::ai::local_llm::{resolve_active_model_path, resolve_models_dir, scan_gguf_files, LocalServerManager};
+use crate::ai::local_llm::{
+    detect_llama_server_exe, resolve_active_model_path, resolve_models_dir, scan_gguf_files,
+    LocalServerManager,
+};
 use crate::ai::openai_compat::generate_openai_compat_text;
 use crate::ai::rate_limit::KeyPool;
 use crate::epub::parser::{parse_html_document, ruby_flattened_plain_text, unwrap_kobospans};
@@ -10,7 +14,7 @@ use crate::models::{
     ApiProvider, AppConfig, LogLevel, ModelProfile, TranslationProvider, WorkerEvent,
 };
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -110,7 +114,27 @@ pub async fn run_noun_extraction(
         return;
     }
 
-    let chunks = chunk_text_chars(&full_text, 30_000);
+    let is_local = cfg.translation_provider == TranslationProvider::Local;
+    let (extract_max_tokens, translate_max_tokens) = if is_local {
+        (
+            (cfg.local.context_size / 4).clamp(512, 1536),
+            (cfg.local.context_size / 2).clamp(1024, 3072),
+        )
+    } else {
+        (8192, 8192)
+    };
+
+    let chunks = match cfg.translation_provider {
+        TranslationProvider::Local => {
+            let input_budget = ((cfg.local.context_size as f64) * 0.42)
+                .round()
+                .clamp(1000.0, 5000.0) as usize;
+            chunk_text_by_token_budget(&full_text, input_budget)
+        }
+        TranslationProvider::Cli => chunk_text_by_token_budget(&full_text, 10_000),
+        TranslationProvider::Api => chunk_text_chars(&full_text, 30_000),
+    };
+
     let client = match build_http_client() {
         Ok(c) => c,
         Err(e) => {
@@ -125,13 +149,23 @@ pub async fn run_noun_extraction(
     let mut gemini_key_pool = KeyPool::new(cfg.api_keys.clone(), cfg.api_cooldown_secs);
     let mut openai_key_pool = KeyPool::new(cfg.openai.api_keys.clone(), cfg.openai.cooldown_secs);
     let gemini_models = cfg.noun_extraction_models();
-    let local_endpoint: Option<(String, String)> = if cfg.translation_provider == TranslationProvider::Local {
+    let local_endpoint: Option<(String, String)> = if is_local {
         if cfg.local.use_external_server {
             Some((
                 cfg.local.external_server_url.clone(),
                 cfg.local.external_model_name.clone(),
             ))
         } else {
+            let Some(exe_path) = detect_llama_server_exe(&cfg.local.llama_server_path) else {
+                let msg = "llama-server.exe를 찾지 못했습니다. 설정 → 로컬 상단에서 지정하거나 설치하세요.".to_string();
+                emit(LogLevel::Error, msg.clone());
+                let _ = tx.send(WorkerEvent::NounsExtracted {
+                    result: None,
+                    error: Some(msg),
+                });
+                repaint.request_repaint();
+                return;
+            };
             let scanned = scan_gguf_files(&resolve_models_dir(&cfg.local));
             let Some((path, label, is_moe, size_gb)) = resolve_active_model_path(&cfg.local, &scanned) else {
                 emit(LogLevel::Error, "로컬 모델 파일이 없습니다.".to_string());
@@ -142,7 +176,15 @@ pub async fn run_noun_extraction(
                 repaint.request_repaint();
                 return;
             };
-            let port = if let Some(p) = local_server.loaded_port_for(&path).await {
+            let port = if let Some(p) = local_server
+                .loaded_port_for(
+                    &path,
+                    &exe_path,
+                    cfg.local.context_size,
+                    cfg.local.gpu_layers,
+                )
+                .await
+            {
                 p
             } else {
                 match local_server
@@ -192,15 +234,27 @@ pub async fn run_noun_extraction(
             format!("\n고유 명사 추출 중... ({}/{})", i + 1, chunks.len()),
         );
 
-        let prompt = format!(
-            "Text:\n{chunk}\n\n\
-            Task: Extract ONLY 'Character Names' and 'Special Magic/Skills'. If the target has Furigana in parentheses, extract the parentheses together.\n\n\
-            RULES:\n\
-            1. NO Honorifics: Remove ちゃん, さん, くん, 様 completely (e.g., 城ケ崎 ノアちゃん -> 城ケ崎 ノア).\n\
-            2. NO Common Nouns/Verbs: Exclude everyday objects, emotions, verbs, and adjectives.\n\
-            3. MANDATORY PARENTHESES (Furigana): If a word includes ruby/furigana in parentheses, YOU MUST EXTRACT THE EXACT STRING INCLUDING PARENTHESES (e.g., 氷上(ひかみ) -> 氷上(ひかみ)). Do NOT strip the parentheses.\n\
-            4. Output: Comma-separated list ONLY. NO other text."
-        );
+        let prompt = if is_local {
+            format!(
+                "아래 일본어 소설 본문에서 '등장인물 이름', '고유 지명', '특수 마법/스킬명'만 추출하세요.\n\
+                규칙:\n\
+                1. 호칭(ちゃん, さん, くん, 様 등) 제거\n\
+                2. 일반 명사·동사·감정 표현 제외\n\
+                3. 괄호 후리가나가 있으면 그대로 유지 (예: 氷上(ひかみ))\n\
+                출력: 항목만 한 줄에 하나씩, 설명·번호·기호 없이 출력. 없으면 NONE.\n\n\
+                본문:\n{chunk}"
+            )
+        } else {
+            format!(
+                "Text:\n{chunk}\n\n\
+                Task: Extract ONLY 'Character Names' and 'Special Magic/Skills'. If the target has Furigana in parentheses, extract the parentheses together.\n\n\
+                RULES:\n\
+                1. NO Honorifics: Remove ちゃん, さん, くん, 様 completely (e.g., 城ケ崎 ノアちゃん -> 城ケ崎 ノア).\n\
+                2. NO Common Nouns/Verbs: Exclude everyday objects, emotions, verbs, and adjectives.\n\
+                3. MANDATORY PARENTHESES (Furigana): If a word includes ruby/furigana in parentheses, YOU MUST EXTRACT THE EXACT STRING INCLUDING PARENTHESES (e.g., 氷上(ひかみ) -> 氷上(ひかみ)). Do NOT strip the parentheses.\n\
+                4. Output: Comma-separated list ONLY. NO other text."
+            )
+        };
 
         if let Some(extracted) = call_noun_backend(
             &client,
@@ -210,6 +264,7 @@ pub async fn run_noun_extraction(
             &mut openai_key_pool,
             local_endpoint.as_ref(),
             &prompt,
+            extract_max_tokens,
             &cancel,
             &tx,
             &repaint,
@@ -219,11 +274,7 @@ pub async fn run_noun_extraction(
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let words: Vec<String> = extracted
-                .split(',')
-                .map(|w| w.trim().to_string())
-                .filter(|w| !w.is_empty())
-                .collect();
+            let words = parse_extracted_noun_items(&extracted);
             let preview: Vec<&str> = words.iter().take(5).map(|s| s.as_str()).collect();
             let suffix = if words.len() > 5 { "..." } else { "" };
             emit(
@@ -292,62 +343,92 @@ pub async fn run_noun_extraction(
         "\n발견된 단어들을 라이트노벨 형식에 맞춰 한국어로 번역 및 정리합니다...".to_string(),
     );
 
-    let final_prompt = format!(
-        "Nouns:\n{}\n\n\
-        Task: Translate JP Web Novel proper nouns to Korean.\n\n\
-        RULES:\n\
-        1. NO Honorifics: Drop ~쨩, ~씨, ~군, etc. Translate only the base name (e.g., 柚日咲(ゆびさき) めくる -> 유비사키 메쿠루).\n\
-        2. Names: Transliterate naturally by pronunciation. Add a space between Last and First name.\n\
-        3. Magic/Skills: Translate contextually.\n\
-        4. Exclude invalid words: Drop common nouns/verbs silently. Do not include them in the output.\n\
-        5. FURIGANA PRIORITY (CRITICAL): If the input includes parentheses (e.g., 氷上(ひかみ)), you MUST use the pronunciation inside the parentheses (ひかみ -> 히카미) for the Korean translation.\n\
-        6. Output Format: \"Original JP -> Translated KR\" strictly one per line. NO extra text.\n\n\
-        [Output Example]\n\
-        柚日咲(ゆびさき) めくる -> 유비사키 메쿠루\n\
-        氷上(ひかみ) -> 히카미",
-        filtered.join(", ")
-    );
+    let batch_size = if is_local { 40 } else { filtered.len().max(1) };
+    let total_batches = filtered.len().div_ceil(batch_size);
+    let mut final_lines: Vec<String> = Vec::new();
+    let mut seen_orig_keys: HashSet<String> = HashSet::new();
 
-    match call_noun_backend(
-        &client,
-        &cfg,
-        &mut gemini_key_pool,
-        &gemini_models,
-        &mut openai_key_pool,
-        local_endpoint.as_ref(),
-        &final_prompt,
-        &cancel,
-        &tx,
-        &repaint,
-    )
-    .await
-    {
-        Some(final_result) => {
+    for (b_idx, batch) in filtered.chunks(batch_size).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if total_batches > 1 {
+            emit(
+                LogLevel::Info,
+                format!(
+                    " └─ 고유명사 번역 정리 중... ({}/{})",
+                    b_idx + 1,
+                    total_batches
+                ),
+            );
+        }
+        let final_prompt = format!(
+            "Nouns:\n{}\n\n\
+            Task: Translate JP Web Novel proper nouns to Korean.\n\n\
+            RULES:\n\
+            1. NO Honorifics: Drop ~쨩, ~씨, ~군, etc. Translate only the base name (e.g., 柚日咲(ゆびさき) めくる -> 유비사키 메쿠루).\n\
+            2. Names: Transliterate naturally by pronunciation. Add a space between Last and First name.\n\
+            3. Magic/Skills: Translate contextually.\n\
+            4. Exclude invalid words: Drop common nouns/verbs silently. Do not include them in the output.\n\
+            5. FURIGANA PRIORITY (CRITICAL): If the input includes parentheses (e.g., 氷上(ひかみ)), you MUST use the pronunciation inside the parentheses (ひかみ -> 히카미) for the Korean translation.\n\
+            6. Output Format: \"Original JP -> Translated KR\" strictly one per line. NO extra text.\n\n\
+            [Output Example]\n\
+            柚日咲(ゆびさき) めくる -> 유비사키 메쿠루\n\
+            氷上(ひかみ) -> 히카미",
+            batch.join(", ")
+        );
+
+        if let Some(raw_res) = call_noun_backend(
+            &client,
+            &cfg,
+            &mut gemini_key_pool,
+            &gemini_models,
+            &mut openai_key_pool,
+            local_endpoint.as_ref(),
+            &final_prompt,
+            translate_max_tokens,
+            &cancel,
+            &tx,
+            &repaint,
+        )
+        .await
+        {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            emit(
-                LogLevel::Success,
-                "\n고유 명사 번역 및 추출이 성공적으로 완료되었습니다.".to_string(),
-            );
-            let _ = tx.send(WorkerEvent::NounsExtracted {
-                result: Some(final_result.trim().to_string()),
-                error: None,
-            });
-        }
-        None => {
-            if cancel.load(Ordering::Relaxed) {
-                return;
+            let normalized = parse_noun_translation_lines(&raw_res);
+            for line in normalized {
+                let key = line
+                    .split(" -> ")
+                    .next()
+                    .unwrap_or(&line)
+                    .trim()
+                    .to_string();
+                if seen_orig_keys.insert(key) {
+                    final_lines.push(line);
+                }
             }
-            emit(
-                LogLevel::Error,
-                "\n고유 명사 번역 정리 중 오류가 발생하여 작업을 완료하지 못했습니다.".to_string(),
-            );
-            let _ = tx.send(WorkerEvent::NounsExtracted {
-                result: None,
-                error: Some("번역 정리 실패".to_string()),
-            });
         }
+    }
+
+    if !final_lines.is_empty() {
+        emit(
+            LogLevel::Success,
+            "\n고유 명사 번역 및 추출이 성공적으로 완료되었습니다.".to_string(),
+        );
+        let _ = tx.send(WorkerEvent::NounsExtracted {
+            result: Some(final_lines.join("\n")),
+            error: None,
+        });
+    } else {
+        emit(
+            LogLevel::Error,
+            "\n고유 명사 번역 정리 중 오류가 발생하여 작업을 완료하지 못했습니다.".to_string(),
+        );
+        let _ = tx.send(WorkerEvent::NounsExtracted {
+            result: None,
+            error: Some("번역 정리 실패".to_string()),
+        });
     }
     repaint.request_repaint();
 }
@@ -361,6 +442,7 @@ async fn call_noun_backend(
     openai_key_pool: &mut KeyPool,
     local_endpoint: Option<&(String, String)>,
     prompt: &str,
+    max_tokens: usize,
     cancel: &Arc<AtomicBool>,
     tx: &UnboundedSender<WorkerEvent>,
     repaint: &egui::Context,
@@ -393,6 +475,7 @@ async fn call_noun_backend(
                         sys,
                         prompt,
                         0.2,
+                        max_tokens,
                         false,
                     )
                     .await
@@ -415,7 +498,19 @@ async fn call_noun_backend(
         },
         TranslationProvider::Local => {
             let (url, model) = local_endpoint?;
-            match generate_openai_compat_text(client, url, None, model, sys, prompt, 0.2, true).await {
+            match generate_openai_compat_text(
+                client,
+                url,
+                None,
+                model,
+                sys,
+                prompt,
+                0.2,
+                max_tokens,
+                true,
+            )
+            .await
+            {
                 Ok(text) => Some(text),
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Log {
@@ -538,6 +633,148 @@ async fn sleep_cancelable(total: Duration, cancel: &Arc<AtomicBool>) -> bool {
     cancel.load(Ordering::Relaxed)
 }
 
+fn strip_bullet_or_number_prefix(s: &str) -> &str {
+    let mut cur = s.trim();
+    for p in ["- ", "* ", "• ", "・ ", "· ", "— ", "– "] {
+        if let Some(rest) = cur.strip_prefix(p) {
+            cur = rest.trim();
+            return cur;
+        }
+    }
+    if let Some(pos) = cur.find(['.', ')']) {
+        if pos > 0 && pos <= 4 && cur[..pos].bytes().all(|b| b.is_ascii_digit()) {
+            let after = &cur[pos + 1..];
+            if after.starts_with(' ') || after.starts_with('\t') {
+                return after.trim();
+            }
+        }
+    }
+    cur
+}
+
+pub fn parse_extracted_noun_items(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        let cleaned_line = strip_bullet_or_number_prefix(trimmed);
+        for part in cleaned_line.split([',', '、']) {
+            let item = strip_bullet_or_number_prefix(part)
+                .trim_matches(['"', '\'', '`', '「', '」'])
+                .trim();
+            if item.is_empty() {
+                continue;
+            }
+            let low = item.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "none" | "n/a" | "null" | "없음" | "なし" | "該当なし" | "없습니다"
+            ) {
+                continue;
+            }
+            if item.chars().count() > 36
+                || item.contains("입니다")
+                || item.contains("합니다")
+                || low.contains("extracted")
+                || low.starts_with("note:")
+                || item.contains("다음과 같")
+                || item.contains("以下是")
+                || item.contains("以下は")
+            {
+                continue;
+            }
+            if seen.insert(item.to_string()) {
+                out.push(item.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_noun_translation_lines(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        let cleaned = strip_bullet_or_number_prefix(trimmed);
+        let parts = cleaned
+            .split_once("->")
+            .or_else(|| cleaned.split_once('→'))
+            .or_else(|| cleaned.split_once("=>"));
+        let Some((orig_raw, trans_raw)) = parts else {
+            continue;
+        };
+        let orig = orig_raw.trim().trim_matches(['"', '\'', '`']);
+        let trans = trans_raw.trim().trim_matches(['"', '\'', '`']);
+        if orig.is_empty() || trans.is_empty() {
+            continue;
+        }
+        if orig.chars().count() > 48 || trans.chars().count() > 48 {
+            continue;
+        }
+        if seen_keys.insert(orig.to_string()) {
+            out.push(format!("{orig} -> {trans}"));
+        }
+    }
+    out
+}
+
+fn chunk_text_by_token_budget(text: &str, max_tokens: usize) -> Vec<String> {
+    let budget = max_tokens.max(200) as f64;
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_tok = 0.0_f64;
+
+    let push_segment = |seg: &str,
+                        cur: &mut String,
+                        cur_tok: &mut f64,
+                        chunks: &mut Vec<String>| {
+        let seg_tok = estimate_tokens(seg);
+        let nl_tok = if cur.is_empty() { 0.0 } else { 1.0 };
+        if !cur.is_empty() && *cur_tok + nl_tok + seg_tok > budget {
+            chunks.push(std::mem::take(cur));
+            *cur_tok = 0.0;
+        }
+        if seg_tok > budget {
+            let chars: Vec<char> = seg.chars().collect();
+            let char_step = ((chars.len() as f64 * (budget / seg_tok.max(1.0))).floor() as usize)
+                .clamp(64, chars.len());
+            let mut idx = 0usize;
+            while idx < chars.len() {
+                let end = (idx + char_step).min(chars.len());
+                let slice: String = chars[idx..end].iter().collect();
+                chunks.push(slice);
+                idx = end;
+            }
+            return;
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+            *cur_tok += 1.0;
+        }
+        cur.push_str(seg);
+        *cur_tok += seg_tok;
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        push_segment(trimmed, &mut cur, &mut cur_tok, &mut chunks);
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
 fn chunk_text_chars(text: &str, max_chars: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut chunks = Vec::new();
@@ -555,4 +792,52 @@ fn chunk_text_chars(text: &str, max_chars: usize) -> Vec<String> {
         start = end;
     }
     chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_chunk_text_by_token_budget_respects_limit() {
+        let line = "これはテストの文章です。固有表現の抽出テストを行います。\n";
+        let text = line.repeat(200);
+        let chunks = chunk_text_by_token_budget(&text, 500);
+        assert!(chunks.len() > 2);
+        for c in &chunks {
+            assert!(estimate_tokens(c) <= 520.0);
+        }
+    }
+
+    #[test]
+    fn test_parse_extracted_noun_items_handles_bullets_and_commas() {
+        let raw = "\
+```text
+다음과 같습니다:
+- 氷上(ひかみ)
+1. 城ケ崎 ノア, 紅蓮斬
+• NONE
+Note: extracted from chapter 1
+이 문장은 너무 길어서 고유명사가 아닌 일반 설명 문장입니다. 반드시 제외되어야 합니다.
+```";
+        let items = parse_extracted_noun_items(raw);
+        assert_eq!(items, vec!["氷上(ひかみ)", "城ケ崎 ノア", "紅蓮斬"]);
+    }
+
+    #[test]
+    fn test_parse_noun_translation_lines_normalizes_arrows_and_filters_chatter() {
+        let raw = "\
+```
+번역 결과입니다.
+- 氷上(ひかみ) → 히카미
+1. 柚日咲(ゆびさき) めくる => 유비사키 메쿠루
+氷上(ひかみ) -> 중복무시
+설명 줄입니다
+```";
+        let lines = parse_noun_translation_lines(raw);
+        assert_eq!(
+            lines,
+            vec!["氷上(ひかみ) -> 히카미", "柚日咲(ゆびさき) めくる -> 유비사키 메쿠루"]
+        );
+    }
 }

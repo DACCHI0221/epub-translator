@@ -393,11 +393,23 @@ pub fn parse_codex_stream_line(line: &str) -> (Option<String>, Option<Result<Str
         "item.completed" => {
             let item_type = val.pointer("/item/type").and_then(|v| v.as_str()).unwrap_or("");
             if item_type == "agent_message" {
-                let text = val
-                    .pointer("/item/text")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                return (text, None);
+                if let Some(text) = val.pointer("/item/text").and_then(|v| v.as_str()) {
+                    return (Some(text.to_string()), None);
+                }
+                if let Some(arr) = val.pointer("/item/content").and_then(|v| v.as_array()) {
+                    let mut combined = String::new();
+                    for part in arr {
+                        let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if ptype == "output_text" || ptype == "text" {
+                            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                                combined.push_str(t);
+                            }
+                        }
+                    }
+                    if !combined.is_empty() {
+                        return (Some(combined), None);
+                    }
+                }
             }
             (None, None)
         }
@@ -843,6 +855,9 @@ mod tests {
 
         let codex_item = r#"{"type":"item.completed","item":{"type":"agent_message","text":"본문"}}"#;
         assert_eq!(parse_codex_stream_line(codex_item), (Some("본문".to_string()), None));
+
+        let codex_arr = r#"{"type":"item.completed","item":{"type":"agent_message","content":[{"type":"output_text","text":"배열본문"}]}}"#;
+        assert_eq!(parse_codex_stream_line(codex_arr), (Some("배열본문".to_string()), None));
 
         let codex_reason = r#"{"type":"item.completed","item":{"type":"reasoning","text":"생각"}}"#;
         assert_eq!(parse_codex_stream_line(codex_reason), (None, None));

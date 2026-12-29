@@ -29,6 +29,130 @@ pub fn llama_server_exe_path() -> PathBuf {
     local_bin_dir().join("llama-server.exe")
 }
 
+pub fn detect_llama_server_exe(custom_path: &str) -> Option<PathBuf> {
+    let trimmed = custom_path.trim();
+    if !trimmed.is_empty() {
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let managed = llama_server_exe_path();
+    if managed.is_file() {
+        return Some(managed);
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["llama-server.exe", "llama-server"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let prog_files = std::env::var("PROGRAMFILES").unwrap_or_default();
+        let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+        let candidates = [
+            PathBuf::from(&local_app)
+                .join("Programs")
+                .join("Ollama")
+                .join("lib")
+                .join("ollama")
+                .join("llama-server.exe"),
+            PathBuf::from(&prog_files)
+                .join("Ollama")
+                .join("lib")
+                .join("ollama")
+                .join("llama-server.exe"),
+            PathBuf::from(&local_app)
+                .join("llama.cpp")
+                .join("llama-server.exe"),
+            PathBuf::from(&user_profile)
+                .join("scoop")
+                .join("shims")
+                .join("llama-server.exe"),
+        ];
+        for c in candidates {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn resolve_llama_backend_dir(exe: &Path, hw: &HardwareInfo) -> (PathBuf, &'static str) {
+    let exe_dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let gpu_low = hw.gpu_name.to_ascii_lowercase();
+    let is_nvidia = gpu_low.contains("nvidia")
+        || gpu_low.contains("geforce")
+        || gpu_low.contains("rtx")
+        || gpu_low.contains("gtx")
+        || gpu_low.contains("quadro")
+        || gpu_low.contains("tesla");
+
+    let has_any_subdir = ["cuda_v12", "cuda_v13", "vulkan", "rocm_v7_1"]
+        .iter()
+        .any(|sub| exe_dir.join(sub).is_dir());
+
+    if has_any_subdir {
+        let order: &[(&str, &str)] = if is_nvidia {
+            &[
+                ("cuda_v12", "CUDA"),
+                ("cuda_v13", "CUDA"),
+                ("vulkan", "Vulkan"),
+            ]
+        } else if hw.has_dedicated_gpu || hw.vram_gb >= 2.0 {
+            &[("vulkan", "Vulkan"), ("rocm_v7_1", "ROCm")]
+        } else {
+            &[]
+        };
+        for &(sub, label) in order {
+            let candidate = exe_dir.join(sub);
+            if candidate.is_dir() {
+                return (candidate, label);
+            }
+        }
+    }
+
+    if exe_dir.join("ggml-cuda.dll").is_file() {
+        (exe_dir, "CUDA")
+    } else if exe_dir.join("ggml-vulkan.dll").is_file() {
+        (exe_dir, "Vulkan")
+    } else {
+        (exe_dir, "CPU")
+    }
+}
+
+pub fn is_ollama_blob_path(path: &Path, scanned: &[ScannedGgufModel]) -> bool {
+    if scanned.iter().any(|m| {
+        m.path == path && matches!(m.source_kind, ScannedModelKind::OllamaBlob { .. })
+    }) {
+        return true;
+    }
+    let parent_is_blobs = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("blobs"));
+    let name_is_sha256 = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with("sha256-"));
+    parent_is_blobs && name_is_sha256
+}
+
 pub fn default_models_dir() -> PathBuf {
     resolve_portable_root().join("local_llm").join("models")
 }
@@ -520,6 +644,106 @@ fn extract_llama_vulkan_zip(zip_path: &Path, bin_dir: &Path) -> Result<(), Strin
     Ok(())
 }
 
+pub async fn download_llama_runtime_only(
+    cancel: Arc<AtomicBool>,
+    tx: UnboundedSender<WorkerEvent>,
+    repaint: egui::Context,
+) {
+    let emit_log = |level: LogLevel, text: String| {
+        let _ = tx.send(WorkerEvent::Log { level, text });
+        repaint.request_repaint();
+    };
+    let client = match build_download_client() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(WorkerEvent::LocalDownloadFinished {
+                ok: false,
+                cancelled: false,
+                message: e,
+            });
+            repaint.request_repaint();
+            return;
+        }
+    };
+    emit_log(
+        LogLevel::Info,
+        "[로컬] llama-server (Vulkan) 런타임 조회 중...".to_string(),
+    );
+    let (asset_name, url) = match resolve_latest_llama_vulkan_url(&client).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.send(WorkerEvent::LocalDownloadFinished {
+                ok: false,
+                cancelled: false,
+                message: e,
+            });
+            repaint.request_repaint();
+            return;
+        }
+    };
+    let zip_part = local_bin_dir().join("llama-vulkan.zip.part");
+    emit_log(LogLevel::Info, format!("[로컬] 다운로드: {asset_name}"));
+    if let Err(e) = stream_file_with_progress(
+        &client,
+        &url,
+        &zip_part,
+        "llama-server (Vulkan)",
+        &cancel,
+        &tx,
+        &repaint,
+    )
+    .await
+    {
+        let cancelled = e == "__CANCELLED__";
+        let _ = tx.send(WorkerEvent::LocalDownloadFinished {
+            ok: false,
+            cancelled,
+            message: if cancelled {
+                "다운로드 중단됨".to_string()
+            } else {
+                e
+            },
+        });
+        repaint.request_repaint();
+        return;
+    }
+    let extract_res = tokio::task::spawn_blocking({
+        let zp = zip_part.clone();
+        let bd = local_bin_dir();
+        move || extract_llama_vulkan_zip(&zp, &bd)
+    })
+    .await;
+    let _ = fs::remove_file(&zip_part);
+    match extract_res {
+        Ok(Ok(())) => {
+            emit_log(
+                LogLevel::Success,
+                "[로컬] llama-server (Vulkan) 설치 완료".to_string(),
+            );
+            let _ = tx.send(WorkerEvent::LocalDownloadFinished {
+                ok: true,
+                cancelled: false,
+                message: "llama-server (Vulkan) 설치 완료".to_string(),
+            });
+        }
+        Ok(Err(e)) => {
+            let _ = tx.send(WorkerEvent::LocalDownloadFinished {
+                ok: false,
+                cancelled: false,
+                message: e,
+            });
+        }
+        Err(e) => {
+            let _ = tx.send(WorkerEvent::LocalDownloadFinished {
+                ok: false,
+                cancelled: false,
+                message: format!("압축 해제 작업 오류: {e}"),
+            });
+        }
+    }
+    repaint.request_repaint();
+}
+
 pub async fn download_runtime_and_model(
     cfg: LocalLlmConfig,
     artifact: LocalModelArtifact,
@@ -545,7 +769,7 @@ pub async fn download_runtime_and_model(
         }
     };
 
-    if !llama_server_exe_path().is_file() {
+    if detect_llama_server_exe(&cfg.llama_server_path).is_none() {
         emit_log(
             LogLevel::Info,
             "[로컬] llama-server (Vulkan) 런타임 조회 중...".to_string(),
@@ -760,6 +984,9 @@ pub fn compute_offload_args(
 struct RunningLocalServer {
     child: tokio::process::Child,
     model_path: PathBuf,
+    exe_path: PathBuf,
+    context_size: usize,
+    gpu_layers: i32,
     model_label: String,
     port: u16,
 }
@@ -788,11 +1015,21 @@ impl LocalServerManager {
         repaint.request_repaint();
     }
 
-    pub async fn loaded_port_for(&self, model_path: &Path) -> Option<u16> {
+    pub async fn loaded_port_for(
+        &self,
+        model_path: &Path,
+        exe_path: &Path,
+        context_size: usize,
+        gpu_layers: i32,
+    ) -> Option<u16> {
         let mut guard = self.inner.lock().await;
         if let Some(srv) = guard.as_mut() {
             if let Ok(None) = srv.child.try_wait() {
-                if srv.model_path == model_path {
+                if srv.model_path == model_path
+                    && srv.exe_path == exe_path
+                    && srv.context_size == context_size
+                    && srv.gpu_layers == gpu_layers
+                {
                     return Some(srv.port);
                 }
             } else {
@@ -815,13 +1052,12 @@ impl LocalServerManager {
         tx: UnboundedSender<WorkerEvent>,
         repaint: egui::Context,
     ) -> Result<(u16, String), String> {
-        let exe = llama_server_exe_path();
-        if !exe.is_file() {
-            let msg = "llama-server.exe가 설치되어 있지 않습니다. 먼저 모델을 다운로드하세요."
+        let Some(exe) = detect_llama_server_exe(&cfg.llama_server_path) else {
+            let msg = "llama-server.exe를 찾지 못했습니다. 상단에서 파일 찾기 또는 자동 설치를 진행하세요."
                 .to_string();
             self.set_status(LocalServerStatus::Error(msg.clone()), &tx, &repaint);
             return Err(msg);
-        }
+        };
         if !model_path.is_file() {
             let msg = format!("모델 파일이 없습니다: {}", model_path.display());
             self.set_status(LocalServerStatus::Error(msg.clone()), &tx, &repaint);
@@ -840,9 +1076,10 @@ impl LocalServerManager {
         let port = pick_free_port(cfg.port);
         let mut use_ot_fallback = false;
         let mut disable_thinking_flag = true;
+        let mut use_parallel_flag = true;
         let mut last_err = String::new();
 
-        for attempt in 0..3 {
+        for attempt in 0..4 {
             match self
                 .spawn_and_wait(
                     &exe,
@@ -856,6 +1093,7 @@ impl LocalServerManager {
                     model_size_gb,
                     use_ot_fallback,
                     disable_thinking_flag,
+                    use_parallel_flag,
                     &cancel,
                     &tx,
                     &repaint,
@@ -864,13 +1102,22 @@ impl LocalServerManager {
             {
                 Ok((p, mode)) => return Ok((p, mode)),
                 Err(err) => {
-                    let can_retry = attempt < 2
+                    let can_retry = attempt < 3
                         && err.contains("unknown argument")
                         && !cancel.load(Ordering::Relaxed);
                     if !can_retry {
                         return Err(err);
                     }
                     let mut adjusted = false;
+                    if use_parallel_flag && err.contains("parallel") {
+                        use_parallel_flag = false;
+                        adjusted = true;
+                        let _ = tx.send(WorkerEvent::Log {
+                            level: LogLevel::Warning,
+                            text: "[로컬] --parallel 미지원 버전 감지, 옵션 제외 후 재시도합니다."
+                                .to_string(),
+                        });
+                    }
                     if disable_thinking_flag
                         && (err.contains("chat-template-kwargs") || err.contains("enable_thinking"))
                     {
@@ -916,14 +1163,36 @@ impl LocalServerManager {
         model_size_gb: f64,
         use_ot_fallback: bool,
         disable_thinking_flag: bool,
+        use_parallel_flag: bool,
         cancel: &Arc<AtomicBool>,
         tx: &UnboundedSender<WorkerEvent>,
         repaint: &egui::Context,
     ) -> Result<(u16, String), String> {
-        let (offload_args, gpu_mode) =
+        let (work_dir, backend_label) = resolve_llama_backend_dir(exe, hw);
+        let exe_dir = exe
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| work_dir.clone());
+        let (offload_args, offload_mode) =
             compute_offload_args(gpu_layers, hw, is_moe, model_size_gb, use_ot_fallback);
+        let gpu_mode = if offload_mode == "CPU" {
+            "CPU".to_string()
+        } else {
+            format!("{backend_label} · {offload_mode}")
+        };
 
         let mut cmd = tokio::process::Command::new(exe);
+        cmd.current_dir(&work_dir);
+        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut path_entries = vec![exe_dir.clone()];
+        if work_dir != exe_dir {
+            path_entries.push(work_dir.clone());
+        }
+        path_entries.extend(std::env::split_paths(&existing_path));
+        if let Ok(joined) = std::env::join_paths(path_entries) {
+            cmd.env("PATH", joined);
+        }
+
         cmd.arg("--model")
             .arg(model_path)
             .arg("--host")
@@ -933,6 +1202,9 @@ impl LocalServerManager {
             .arg("--ctx-size")
             .arg(context_size.to_string())
             .arg("--jinja");
+        if use_parallel_flag {
+            cmd.arg("--parallel").arg("1");
+        }
         if disable_thinking_flag {
             cmd.arg("--chat-template-kwargs")
                 .arg(r#"{"enable_thinking":false}"#);
@@ -1034,6 +1306,9 @@ impl LocalServerManager {
                     *guard = Some(RunningLocalServer {
                         child,
                         model_path: model_path.to_path_buf(),
+                        exe_path: exe.to_path_buf(),
+                        context_size,
+                        gpu_layers,
                         model_label: model_label.to_string(),
                         port,
                     });
@@ -1198,6 +1473,44 @@ mod tests {
         let art = lookup_artifact(LocalModelFamily::Gemma4_12B, LocalQuant::UdQ4KXl).unwrap();
         let matched = find_artifact_local_path(&cfg, art, &found);
         assert_eq!(matched.as_deref(), Some(blob1.as_path()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_llama_backend_dir_and_ollama_blob_guard() {
+        let dir = std::env::temp_dir().join(format!("epub_tr_backend_dir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cuda_v12")).unwrap();
+        fs::create_dir_all(dir.join("vulkan")).unwrap();
+        let exe = dir.join("llama-server.exe");
+        fs::write(&exe, b"bin").unwrap();
+
+        let nv = HardwareInfo {
+            gpu_name: "NVIDIA GeForce RTX 4060 Laptop GPU".to_string(),
+            vram_gb: 7.8,
+            total_ram_gb: 31.2,
+            avail_ram_gb: 20.0,
+            has_dedicated_gpu: true,
+        };
+        let (nv_dir, nv_lbl) = resolve_llama_backend_dir(&exe, &nv);
+        assert_eq!(nv_dir, dir.join("cuda_v12"));
+        assert_eq!(nv_lbl, "CUDA");
+
+        let amd = HardwareInfo {
+            gpu_name: "AMD Radeon 780M".to_string(),
+            vram_gb: 4.0,
+            total_ram_gb: 31.2,
+            avail_ram_gb: 20.0,
+            has_dedicated_gpu: true,
+        };
+        let (amd_dir, amd_lbl) = resolve_llama_backend_dir(&exe, &amd);
+        assert_eq!(amd_dir, dir.join("vulkan"));
+        assert_eq!(amd_lbl, "Vulkan");
+
+        let blob = dir.join("blobs").join("sha256-123456");
+        assert!(is_ollama_blob_path(&blob, &[]));
+        assert!(!is_ollama_blob_path(&dir.join("model.gguf"), &[]));
 
         let _ = fs::remove_dir_all(&dir);
     }

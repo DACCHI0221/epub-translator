@@ -136,6 +136,8 @@ pub fn load_config_from(path: &Path) -> AppConfig {
             cfg.openai.next_context_lines = cfg.openai.next_context_lines.clamp(0, 30);
             cfg.openai.cooldown_secs = cfg.openai.cooldown_secs.clamp(0.0, 60.0);
 
+            cfg.local.llama_server_path = cfg.local.llama_server_path.trim().to_string();
+            cfg.local.custom_model_label = cfg.local.custom_model_label.trim().to_string();
             if cfg.local.external_server_url.trim().is_empty() {
                 cfg.local.external_server_url = "http://127.0.0.1:11434/v1".to_string();
             } else {
@@ -155,6 +157,21 @@ pub fn load_config_from(path: &Path) -> AppConfig {
                 cfg.local.port = 18080;
             }
 
+            if cfg.cli.claude_model.trim().is_empty() {
+                cfg.cli.claude_model = "claude-haiku-5-5".to_string();
+            } else {
+                cfg.cli.claude_model = cfg.cli.claude_model.trim().to_string();
+            }
+            if cfg.cli.codex_model.trim().is_empty() {
+                cfg.cli.codex_model = "gpt-6-luna".to_string();
+            } else {
+                cfg.cli.codex_model = cfg.cli.codex_model.trim().to_string();
+            }
+            if cfg.cli.agy_model.trim().is_empty() {
+                cfg.cli.agy_model = "gemini-helium".to_string();
+            } else {
+                cfg.cli.agy_model = cfg.cli.agy_model.trim().to_string();
+            }
             cfg.cli.claude_chunk_tokens = cfg.cli.claude_chunk_tokens.clamp(1024, 65535);
             cfg.cli.codex_chunk_tokens = cfg.cli.codex_chunk_tokens.clamp(1024, 65535);
             cfg.cli.agy_chunk_tokens = cfg.cli.agy_chunk_tokens.clamp(1024, 65535);
@@ -229,5 +246,27 @@ mod tests {
         assert_eq!(cfg.local.context_size, 8192);
         assert_eq!(cfg.cli.tool, CliTool::ClaudeCode);
         assert_eq!(cfg.api_keys, vec!["k1"]);
+    }
+
+    #[test]
+    fn test_load_legacy_empty_cli_models_populates_defaults() {
+        let legacy = r#"{
+            "cli": {
+                "claude_model": "",
+                "codex_model": "   ",
+                "agy_model": ""
+            }
+        }"#;
+        let tmp_path = std::env::temp_dir().join(format!(
+            "epub_tr_legacy_cli_cfg_{}.json",
+            std::process::id()
+        ));
+        fs::write(&tmp_path, legacy).unwrap();
+        let cfg = load_config_from(&tmp_path);
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(cfg.cli.claude_model, "claude-haiku-5-5");
+        assert_eq!(cfg.cli.codex_model, "gpt-6-luna");
+        assert_eq!(cfg.cli.agy_model, "gemini-helium");
     }
 }

@@ -2,8 +2,9 @@
 use crate::ai::gemini::{build_http_client, verify_api_key};
 use crate::ai::hardware::{detect_hardware, lookup_artifact, recommend_local_model, HardwareInfo};
 use crate::ai::local_llm::{
-    download_runtime_and_model, find_artifact_local_path, resolve_active_model_path,
-    resolve_models_dir, scan_gguf_files, LocalServerManager,
+    default_models_dir, detect_llama_server_exe, download_llama_runtime_only,
+    download_runtime_and_model, find_artifact_local_path, is_ollama_blob_path,
+    resolve_active_model_path, resolve_models_dir, scan_gguf_files, LocalServerManager,
 };
 use crate::ai::noun_extractor::run_noun_extraction;
 use crate::ai::openai_compat::verify_openai_compatible;
@@ -175,11 +176,26 @@ impl EpubTranslatorApp {
 
         let mut config = load_config();
         let hardware_info = detect_hardware();
+        let mut config_dirty = false;
         if !config.local.auto_recommended_applied {
             let rec = recommend_local_model(&hardware_info);
             config.local.model_family = rec.family;
             config.local.quant = rec.quant;
             config.local.auto_recommended_applied = true;
+            config_dirty = true;
+        }
+        if config.local.models_dir.trim().is_empty()
+            && scan_gguf_files(&default_models_dir()).is_empty()
+        {
+            if let Ok(env_dir) = std::env::var("OLLAMA_MODELS") {
+                let p = PathBuf::from(env_dir.trim());
+                if p.is_dir() {
+                    config.local.models_dir = p.to_string_lossy().into_owned();
+                    config_dirty = true;
+                }
+            }
+        }
+        if config_dirty {
             let _ = save_config(&config);
         }
         let scanned_gguf_files = scan_gguf_files(&resolve_models_dir(&config.local));
@@ -395,10 +411,12 @@ impl EpubTranslatorApp {
         match self.config.translation_provider {
             TranslationProvider::Api => match self.config.api_provider {
                 ApiProvider::Gemini => {
-                    if self.all_keys_verified() {
-                        (true, String::new())
-                    } else {
+                    if !self.all_keys_verified() {
                         (false, "설정에서 Gemini API 키 확인 필요".to_string())
+                    } else if self.config.active_model_profiles().is_empty() {
+                        (false, "설정에서 Gemini 모델 활성화 필요".to_string())
+                    } else {
+                        (true, String::new())
                     }
                 }
                 ApiProvider::ChatGpt => {
@@ -409,10 +427,12 @@ impl EpubTranslatorApp {
                             .api_keys
                             .iter()
                             .all(|k| *self.config.openai.verified_keys.get(k).unwrap_or(&false));
-                    if ok {
-                        (true, String::new())
-                    } else {
+                    if !ok {
                         (false, "설정에서 OpenAI API 키 확인 필요".to_string())
+                    } else if self.config.openai.model.trim().is_empty() {
+                        (false, "설정에서 ChatGPT 모델 선택 필요".to_string())
+                    } else {
+                        (true, String::new())
                     }
                 }
             },
@@ -425,6 +445,8 @@ impl EpubTranslatorApp {
                     } else {
                         (false, "설정에서 외부 서버 URL·모델명 입력 필요".to_string())
                     }
+                } else if detect_llama_server_exe(&self.config.local.llama_server_path).is_none() {
+                    (false, "설정에서 llama-server 설치/지정 필요".to_string())
                 } else if resolve_active_model_path(&self.config.local, &self.scanned_gguf_files)
                     .is_some()
                 {
@@ -551,6 +573,27 @@ impl EpubTranslatorApp {
         });
     }
 
+    fn start_llama_runtime_install(&mut self, ctx: &egui::Context) {
+        if self.local_download.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.local_download_cancel = Some(cancel.clone());
+        self.local_last_message = None;
+        self.local_download = Some(LocalDownloadState {
+            target_label: "llama-server (Vulkan)".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0.0,
+            eta_secs: None,
+        });
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            download_llama_runtime_only(cancel, tx, repaint).await;
+        });
+    }
+
     fn start_local_download(&mut self, ctx: &egui::Context) {
         if self.local_download.is_some() {
             return;
@@ -627,6 +670,13 @@ impl EpubTranslatorApp {
                 self.local_last_message = Some(Err("로드 중인 모델은 먼저 언로드하세요.".to_string()));
                 return;
             }
+        }
+        if is_ollama_blob_path(&path, &self.scanned_gguf_files) {
+            self.local_last_message = Some(Err(
+                "Ollama 저장소 blob 파일은 여기서 삭제할 수 없습니다 (ollama rm 사용)."
+                    .to_string(),
+            ));
+            return;
         }
         match fs::remove_file(&path) {
             Ok(()) => {
@@ -2331,6 +2381,10 @@ impl eframe::App for EpubTranslatorApp {
                                     self.direct_edit.source = DirectEditSource::Translate;
                                     self.direct_edit.is_open = true;
                                 }
+                                TranslateAction::OpenBackendSettings => {
+                                    self.settings_tab = SettingsTab::Backend;
+                                    self.switch_tab(MainView::Settings);
+                                }
                                 TranslateAction::ConfigChanged => {
                                     self.persist_config();
                                 }
@@ -2553,6 +2607,19 @@ impl eframe::App for EpubTranslatorApp {
                                             }
                                             SettingsAction::RefreshAgyModels => {
                                                 self.start_agy_models_refresh(ctx);
+                                            }
+                                            SettingsAction::InstallLlamaRuntime => {
+                                                self.start_llama_runtime_install(ctx);
+                                            }
+                                            SettingsAction::PickLlamaServerBinary => {
+                                                if let Some(p) = rfd::FileDialog::new()
+                                                    .add_filter("Executable", &["exe"])
+                                                    .pick_file()
+                                                {
+                                                    self.config.local.llama_server_path =
+                                                        p.to_string_lossy().into_owned();
+                                                    self.persist_config();
+                                                }
                                             }
                                         }
                                     }

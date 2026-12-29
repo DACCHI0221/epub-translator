@@ -374,6 +374,42 @@ fn p_strip_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?is)</?p(?:\s[^>]*)?>").expect("valid p_strip_re"))
 }
 
+fn main_strip_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)</?main(?:\s[^>]*)?>").expect("valid main_strip_re"))
+}
+
+fn split_compact_xml_lines(line: &str) -> Vec<String> {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("</p>") {
+        return vec![line.to_string()];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("</p>") {
+        let close_end = search + rel + 4;
+        let rest_trimmed = line[close_end..].trim_start();
+        let rest_low = rest_trimmed.to_ascii_lowercase();
+        if rest_low.starts_with("<p>") || rest_low.starts_with("<p ") {
+            let ws_len = line[close_end..].len() - rest_trimmed.len();
+            parts.push(line[start..close_end].to_string());
+            start = close_end + ws_len;
+            search = start;
+        } else {
+            search = close_end;
+        }
+    }
+    if start < line.len() {
+        parts.push(line[start..].to_string());
+    }
+    if parts.is_empty() {
+        vec![line.to_string()]
+    } else {
+        parts
+    }
+}
+
 fn has_closing_p(s: &str) -> bool {
     s.to_ascii_lowercase().contains("</p>")
 }
@@ -433,35 +469,17 @@ impl XmlLineStreamParser {
         while let Some(nl_pos) = self.line_buf.find('\n') {
             let raw_line = self.line_buf[..nl_pos].trim_end_matches('\r').to_string();
             self.line_buf.drain(..=nl_pos);
-            let trimmed = raw_line.trim();
 
-            if self.pending_p.is_some() {
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if starts_tag_boundary(trimmed) {
-                    let prev = self.pending_p.take().unwrap_or_default();
-                    if let Some(ev) = self.process_line(&prev) {
-                        let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
-                        events.push(ev);
-                        if is_sep {
-                            self.stopped = true;
-                            break;
-                        }
+            for seg in split_compact_xml_lines(&raw_line) {
+                let trimmed = seg.trim();
+
+                if self.pending_p.is_some() {
+                    if trimmed.is_empty() {
+                        continue;
                     }
-                    // Fall through to handle `trimmed` normally
-                } else {
-                    if let Some(buf) = self.pending_p.as_mut() {
-                        buf.push(' ');
-                        buf.push_str(trimmed);
-                    }
-                    let is_closed = self
-                        .pending_p
-                        .as_deref()
-                        .is_some_and(has_closing_p);
-                    if is_closed {
-                        let completed = self.pending_p.take().unwrap_or_default();
-                        if let Some(ev) = self.process_line(&completed) {
+                    if starts_tag_boundary(trimmed) {
+                        let prev = self.pending_p.take().unwrap_or_default();
+                        if let Some(ev) = self.process_line(&prev) {
                             let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
                             events.push(ev);
                             if is_sep {
@@ -469,30 +487,54 @@ impl XmlLineStreamParser {
                                 break;
                             }
                         }
+                        // Fall through to handle `trimmed` normally
+                    } else {
+                        if let Some(buf) = self.pending_p.as_mut() {
+                            buf.push(' ');
+                            buf.push_str(trimmed);
+                        }
+                        let is_closed = self
+                            .pending_p
+                            .as_deref()
+                            .is_some_and(has_closing_p);
+                        if is_closed {
+                            let completed = self.pending_p.take().unwrap_or_default();
+                            if let Some(ev) = self.process_line(&completed) {
+                                let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
+                                events.push(ev);
+                                if is_sep {
+                                    self.stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
                     }
+                }
+
+                if trimmed.is_empty() {
                     continue;
                 }
-            }
-
-            if trimmed.is_empty() {
-                continue;
-            }
-            if p_line_re().is_match(trimmed)
-                && !has_closing_p(trimmed)
-                && !trimmed.to_ascii_lowercase().contains("</main>")
-                && !trimmed.to_ascii_lowercase().contains("<hr")
-            {
-                self.pending_p = Some(trimmed.to_string());
-                continue;
-            }
-
-            if let Some(ev) = self.process_line(trimmed) {
-                let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
-                events.push(ev);
-                if is_sep {
-                    self.stopped = true;
-                    break;
+                if p_line_re().is_match(trimmed)
+                    && !has_closing_p(trimmed)
+                    && !trimmed.to_ascii_lowercase().contains("</main>")
+                    && !trimmed.to_ascii_lowercase().contains("<hr")
+                {
+                    self.pending_p = Some(trimmed.to_string());
+                    continue;
                 }
+
+                if let Some(ev) = self.process_line(trimmed) {
+                    let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
+                    events.push(ev);
+                    if is_sep {
+                        self.stopped = true;
+                        break;
+                    }
+                }
+            }
+            if self.stopped {
+                break;
             }
         }
         events
@@ -531,35 +573,50 @@ impl XmlLineStreamParser {
         {
             return Some(StreamLineEvent::ChapterSeparator);
         }
-        if trimmed.contains("</main>") {
+        let lower = trimmed.to_ascii_lowercase();
+        let ends_main = lower.contains("</main>");
+        let has_p_tag = lower.contains("<p>") || lower.contains("<p ");
+        if ends_main && !has_p_tag && !main_open_re().is_match(trimmed) {
             self.in_section = None;
             return None;
         }
-        if let Some(caps) = main_open_re().captures(trimmed) {
-            let sec_id = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
-            let rest = caps.get(2).map(|m| m.as_str()).unwrap_or("").trim();
-            self.in_section = Some(sec_id);
-            if rest.is_empty() || rest == "</main>" {
-                if rest == "</main>" {
-                    self.in_section = None;
-                }
-                return None;
-            }
-            return self.extract_p_line(rest);
-        }
+        let stripped = if ends_main {
+            main_strip_re().replace_all(trimmed, "")
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        let work_line = stripped.trim();
 
-        // Ignore echoed source or lookahead reference sections
-        if matches!(self.in_section.as_deref(), Some("원문") | Some("후속원문")) {
-            return None;
+        let res = if let Some(caps) = main_open_re().captures(trimmed) {
+            let sec_id = caps.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
+            let rest_raw = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let rest_clean = main_strip_re().replace_all(rest_raw, "");
+            let rest = rest_clean.trim();
+            self.in_section = Some(sec_id);
+            if rest.is_empty()
+                || matches!(self.in_section.as_deref(), Some("원문") | Some("후속원문"))
+            {
+                None
+            } else {
+                self.extract_p_line(rest)
+            }
+        } else if matches!(self.in_section.as_deref(), Some("원문") | Some("후속원문")) {
+            None
+        } else {
+            self.extract_p_line(work_line)
+        };
+        if ends_main {
+            self.in_section = None;
         }
-        self.extract_p_line(trimmed)
+        res
     }
 
     fn extract_p_line(&self, line: &str) -> Option<StreamLineEvent> {
         let caps = p_line_re().captures(line)?;
         let raw_id = caps.get(1).map(|m| m.as_str());
         let body = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        let cleaned = p_strip_re().replace_all(body, "").trim().to_string();
+        let without_p = p_strip_re().replace_all(body, "");
+        let cleaned = main_strip_re().replace_all(&without_p, "").trim().to_string();
 
         if let Some(id_str) = raw_id {
             if let Some(decoded) = parse_line_id(id_str) {
@@ -1161,6 +1218,59 @@ mod tests {
                 rel_idx: Some(0),
                 text: "첫번역".to_string()
             }]
+        );
+    }
+
+    #[test]
+    fn test_stream_parser_handles_inline_closing_main_tag() {
+        let mut p1 = XmlLineStreamParser::new(0);
+        let evs1 = p1.feed_chunk("<main id=\"번역\"><p id=\"1\">단일줄</p></main>\n");
+        assert_eq!(
+            evs1,
+            vec![StreamLineEvent::Translated {
+                rel_idx: Some(0),
+                text: "단일줄".to_string()
+            }]
+        );
+
+        let mut p2 = XmlLineStreamParser::new(0);
+        let evs2 = p2.feed_chunk("<p id=\"1\">첫줄</p>\n<p id=\"2\">둘째줄</p></main>\n");
+        assert_eq!(
+            evs2,
+            vec![
+                StreamLineEvent::Translated {
+                    rel_idx: Some(0),
+                    text: "첫줄".to_string()
+                },
+                StreamLineEvent::Translated {
+                    rel_idx: Some(1),
+                    text: "둘째줄".to_string()
+                }
+            ]
+        );
+
+        let mut p3 = XmlLineStreamParser::new(0);
+        assert!(p3
+            .feed_chunk("<main id=\"후속원문\"><p>참고</p></main>\n")
+            .is_empty());
+    }
+
+    #[test]
+    fn test_stream_parser_handles_multiple_p_tags_on_one_line() {
+        let mut p = XmlLineStreamParser::new(0);
+        let evs = p.feed_chunk("<p id=\"1\">첫째</p><p id=\"2\">둘째</p>\n");
+        assert_eq!(
+            evs,
+            vec![
+                StreamLineEvent::Translated {
+                    rel_idx: Some(0),
+                    text: "첫째".to_string()
+                },
+                StreamLineEvent::Translated {
+                    rel_idx: Some(1),
+                    text: "둘째".to_string()
+                }
+            ]
         );
     }
 }
