@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "DACCHI0221/epub-translator";
-pub const UPDATE_EXIT_CODE: i32 = 42;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TranslationProvider {
@@ -21,7 +20,7 @@ pub enum ApiProvider {
     ChatGpt,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum CliTool {
     #[default]
     ClaudeCode,
@@ -1041,6 +1040,31 @@ pub struct LogEntry {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CliQuotaBucket {
+    pub label: String,
+    pub remaining_pct: f32,
+    pub reset_text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CliToolStatusInfo {
+    pub installed: bool,
+    pub binary_path: Option<PathBuf>,
+    pub version_text: String,
+    pub logged_in: Option<bool>,
+    pub account_label: String,
+    pub quota_buckets: Vec<CliQuotaBucket>,
+    pub quota_note: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CliSessionTokens {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
     Log {
@@ -1096,10 +1120,24 @@ pub enum WorkerEvent {
         error: Option<String>,
     },
     OpenAiTestFinished(HashMap<String, bool>),
-    CliCheckFinished {
+    CliStatusRefreshed {
+        tool: CliTool,
+        info: CliToolStatusInfo,
+    },
+    CliInstallFinished {
         tool: CliTool,
         ok: bool,
-        detail: String,
+        message: String,
+    },
+    CliLoginFinished {
+        tool: CliTool,
+        ok: bool,
+        message: String,
+    },
+    CliTokensRecorded {
+        tool: CliTool,
+        input_tokens: u64,
+        output_tokens: u64,
     },
     LocalDownloadProgress {
         target_label: String,

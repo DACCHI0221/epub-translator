@@ -1,4 +1,4 @@
-﻿use crate::ai::cli_runner::detect_cli_binary;
+﻿use crate::ai::cli_runner::{cli_usage_web_url, detect_cli_binary};
 use crate::ai::hardware::{
     evaluate_model_fit, lookup_artifact, recommend_local_model, HardwareInfo, PRESET_FAMILIES,
 };
@@ -8,8 +8,9 @@ use crate::ai::local_llm::{
 };
 use crate::models::{
     default_model_profiles, default_openai_models, ApiProvider, AppConfig, BilingualMode,
-    CliModelCatalog, CliTool, LocalModelFamily, LocalQuant, LocalServerStatus, ModelProfile,
-    OpenAiModelPreset, ScannedGgufModel, ScannedModelKind, TranslationProvider,
+    CliModelCatalog, CliSessionTokens, CliTool, CliToolStatusInfo, LocalModelFamily, LocalQuant,
+    LocalServerStatus, ModelProfile, OpenAiModelPreset, ScannedGgufModel, ScannedModelKind,
+    TranslationProvider,
 };
 use crate::ui::theme::{
     action_button, action_button_icon, action_button_sized, font_jp, font_medium,
@@ -65,8 +66,12 @@ pub struct SettingsViewState<'a> {
     pub local_last_message: &'a Option<Result<String, String>>,
     pub is_checking_external: bool,
     pub external_server_status: &'a Option<Result<String, String>>,
-    pub is_checking_cli: bool,
-    pub cli_check_status: &'a Option<(CliTool, Result<String, String>)>,
+    pub cli_statuses: &'a std::collections::HashMap<CliTool, CliToolStatusInfo>,
+    pub cli_checking_tool: Option<CliTool>,
+    pub cli_installing_tool: Option<CliTool>,
+    pub cli_logging_in_tool: Option<CliTool>,
+    pub cli_action_message: &'a Option<(CliTool, Result<String, String>)>,
+    pub cli_session_tokens: &'a std::collections::HashMap<CliTool, CliSessionTokens>,
     pub busy_translating: bool,
 }
 
@@ -87,6 +92,8 @@ pub enum SettingsAction {
     RescanModelsDir,
     CheckExternalServer,
     CheckCli(CliTool),
+    InstallCli(CliTool),
+    LoginCli(CliTool),
     PickCliBinary(CliTool),
     RefreshAgyModels,
     InstallLlamaRuntime,
@@ -394,8 +401,12 @@ fn render_backend_tab(
             state.config,
             state.remote_cli_models,
             state.is_refreshing_agy_models,
-            state.is_checking_cli,
-            state.cli_check_status,
+            state.cli_statuses,
+            state.cli_checking_tool,
+            state.cli_installing_tool,
+            state.cli_logging_in_tool,
+            state.cli_action_message,
+            state.cli_session_tokens,
             locked,
             changed,
         ),
@@ -1583,8 +1594,12 @@ fn render_cli_section(
     cfg: &mut AppConfig,
     cli_catalog: &CliModelCatalog,
     is_refreshing_agy: bool,
-    is_checking: bool,
-    check_status: &Option<(CliTool, Result<String, String>)>,
+    cli_statuses: &std::collections::HashMap<CliTool, CliToolStatusInfo>,
+    cli_checking_tool: Option<CliTool>,
+    cli_installing_tool: Option<CliTool>,
+    cli_logging_in_tool: Option<CliTool>,
+    cli_action_message: &Option<(CliTool, Result<String, String>)>,
+    cli_session_tokens: &std::collections::HashMap<CliTool, CliSessionTokens>,
     locked: bool,
     changed: &mut bool,
 ) {
@@ -1606,42 +1621,241 @@ fn render_cli_section(
     ui.add_space(16.0);
 
     let tool = cfg.cli.tool;
-    let detected = detect_cli_binary(tool, cfg.cli.path_for(tool));
+    let status_opt = cli_statuses.get(&tool);
+    let detected = status_opt
+        .and_then(|s| s.binary_path.clone())
+        .or_else(|| detect_cli_binary(tool, cfg.cli.path_for(tool)));
+    let is_installed = detected.is_some();
+    let is_checking = cli_checking_tool == Some(tool);
+    let is_installing = cli_installing_tool == Some(tool);
+    let is_logging_in = cli_logging_in_tool == Some(tool);
+    let any_cli_busy = is_checking || is_installing || is_logging_in;
 
+    // 1. CLI binary row
     ui.horizontal(|ui| {
         ui.set_height(CONTROL_HEIGHT);
-        match &detected {
-            Some(path) => {
-                status_dot_label(ui, &path.to_string_lossy(), SUCCESS, TEXT_SECONDARY);
-            }
-            None => {
-                status_dot_label(ui, "미설치", ERROR, TEXT_MUTED);
-            }
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let lbl = if is_checking { "확인 중" } else { "연결 확인" };
-            if action_button(
-                ui,
-                "cli_check_btn",
-                !locked && !is_checking,
-                ButtonVariant::Primary,
-                lbl,
-            )
-            .clicked()
-            {
-                actions.push(SettingsAction::CheckCli(tool));
+            if is_installed {
+                let lbl = if is_checking { "확인 중" } else { "새로고침" };
+                if action_button(
+                    ui,
+                    "cli_check_btn",
+                    !locked && !any_cli_busy,
+                    ButtonVariant::Secondary,
+                    lbl,
+                )
+                .clicked()
+                {
+                    actions.push(SettingsAction::CheckCli(tool));
+                }
+            } else {
+                let inst_lbl = if is_installing { "설치 중..." } else { "설치" };
+                if action_button(
+                    ui,
+                    "cli_install_btn",
+                    !locked && !any_cli_busy,
+                    ButtonVariant::Primary,
+                    inst_lbl,
+                )
+                .clicked()
+                {
+                    actions.push(SettingsAction::InstallCli(tool));
+                }
+                if action_button(
+                    ui,
+                    "cli_check_btn_ghost",
+                    !locked && !any_cli_busy,
+                    ButtonVariant::Ghost,
+                    if is_checking { "확인 중" } else { "새로고침" },
+                )
+                .clicked()
+                {
+                    actions.push(SettingsAction::CheckCli(tool));
+                }
             }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                match &detected {
+                    Some(path) => {
+                        let ver = status_opt
+                            .map(|s| s.version_text.as_str())
+                            .filter(|s| !s.is_empty());
+                        let label = match ver {
+                            Some(v) => format!("{} · {v}", path.display()),
+                            None => path.display().to_string(),
+                        };
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(dot_r.center(), 3.0, SUCCESS);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(label)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    None => {
+                        status_dot_label(ui, "미설치", ERROR, TEXT_MUTED);
+                    }
+                }
+            });
         });
     });
 
-    if let Some((t, res)) = check_status {
+    // 2. Account row (when installed)
+    if is_installed {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.set_height(CONTROL_HEIGHT);
+            ui.label(RichText::new("계정").size(12.5).color(TEXT_SECONDARY));
+            ui.add_space(8.0);
+            let logged_in = status_opt.and_then(|s| s.logged_in);
+            let account_label = status_opt
+                .map(|s| s.account_label.as_str())
+                .unwrap_or("");
+            if is_checking {
+                status_dot_label(ui, "확인 중...", TEXT_MUTED, TEXT_MUTED);
+            } else {
+                match logged_in {
+                    Some(true) => {
+                        let txt = if account_label.is_empty() {
+                            "로그인됨".to_string()
+                        } else {
+                            format!("로그인됨 · {account_label}")
+                        };
+                        status_dot_label(ui, &txt, SUCCESS, TEXT_PRIMARY);
+                    }
+                    Some(false) => {
+                        status_dot_label(ui, "로그아웃됨", WARNING, WARNING);
+                    }
+                    None => {
+                        status_dot_label(ui, "미확인", TEXT_MUTED, TEXT_MUTED);
+                    }
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (btn_lbl, variant) = if is_logging_in {
+                    ("로그인 중...", ButtonVariant::Secondary)
+                } else if logged_in == Some(true) {
+                    ("재로그인", ButtonVariant::Secondary)
+                } else {
+                    ("로그인", ButtonVariant::Primary)
+                };
+                if action_button(
+                    ui,
+                    "cli_login_btn",
+                    !locked && !any_cli_busy,
+                    variant,
+                    btn_lbl,
+                )
+                .clicked()
+                {
+                    actions.push(SettingsAction::LoginCli(tool));
+                }
+            });
+        });
+    }
+
+    if let Some((t, res)) = cli_action_message {
         if *t == tool {
             ui.add_space(6.0);
             match res {
-                Ok(msg) => ui.label(RichText::new(msg).size(11.5).color(SUCCESS)),
+                Ok(msg) => ui.label(RichText::new(msg).size(11.5).color(TEXT_SECONDARY)),
                 Err(err) => ui.label(RichText::new(err).size(11.5).color(ERROR)),
             };
         }
+    } else if let Some(err) = status_opt.and_then(|s| s.error.as_deref()) {
+        ui.add_space(4.0);
+        ui.label(RichText::new(err).size(11.5).color(ERROR));
+    }
+
+    // 3. Quota section
+    ui.add_space(14.0);
+    hairline_divider(ui);
+    ui.add_space(12.0);
+
+    ui.horizontal(|ui| {
+        ui.set_height(22.0);
+        ui.label(
+            RichText::new("할당량")
+                .font(font_medium(13.5))
+                .color(TEXT_PRIMARY),
+        );
+        if let Some(tok) = cli_session_tokens.get(&tool) {
+            if tok.input_tokens > 0 || tok.output_tokens > 0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "이번 세션 입력 {} / 출력 {} tok",
+                            tok.input_tokens, tok.output_tokens
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            }
+        }
+    });
+    ui.add_space(8.0);
+
+    if !is_installed {
+        ui.label(
+            RichText::new("CLI 설치 후 확인할 수 있습니다.")
+                .size(12.0)
+                .color(TEXT_MUTED),
+        );
+    } else if let Some(s) = status_opt.filter(|s| !s.quota_buckets.is_empty()) {
+        for (i, b) in s.quota_buckets.iter().enumerate() {
+            let right_txt = if b.reset_text.is_empty() {
+                format!("{:.0}%", b.remaining_pct)
+            } else {
+                format!("{:.0}% · {}", b.remaining_pct, b.reset_text)
+            };
+            progress_track(
+                ui,
+                &format!("cli_q_{}_{}", tool as u8, i),
+                (b.remaining_pct / 100.0).clamp(0.0, 1.0),
+                &b.label,
+                &right_txt,
+            );
+            if i + 1 < s.quota_buckets.len() {
+                ui.add_space(8.0);
+            }
+        }
+    } else if status_opt.and_then(|s| s.logged_in) == Some(false) {
+        ui.label(
+            RichText::new("로그인 후 할당량을 확인할 수 있습니다.")
+                .size(12.0)
+                .color(TEXT_MUTED),
+        );
+    } else {
+        ui.horizontal(|ui| {
+            ui.set_height(CONTROL_HEIGHT);
+            let note = status_opt
+                .map(|s| s.quota_note.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("새로고침을 눌러 확인하세요.");
+            ui.label(RichText::new(note).size(12.0).color(TEXT_MUTED));
+            if let Some(url) = cli_usage_web_url(tool) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button_icon(
+                        ui,
+                        &format!("cli_open_usage_{}", tool as u8),
+                        true,
+                        ButtonVariant::Secondary,
+                        IconKind::ExternalLink,
+                        "웹에서 확인",
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().open_url(OpenUrl::new_tab(url));
+                    }
+                });
+            }
+        });
     }
 
     ui.add_space(14.0);

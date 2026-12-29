@@ -2,7 +2,6 @@ use crate::config::{resolve_app_exe_dir, resolve_portable_root};
 use crate::models::{
     default_cli_model_catalog, default_openai_models, CliModelCatalog, CliModelPreset,
     ModelProfile, OpenAiModelPreset, ReleaseInfo, RemoteModelsCatalog, APP_VERSION, GITHUB_REPO,
-    UPDATE_EXIT_CODE,
 };
 use futures_util::StreamExt;
 use semver::Version;
@@ -484,15 +483,17 @@ pub fn parse_sha256_from_checksum_text(text: &str) -> Option<String> {
 
 /// Triggers safe self-replacement via `실행 파일.bat` and exits the process.
 pub fn apply_staged_update_and_exit() -> ! {
-    let launched_by_bat = std::env::var("EPUB_TRANSLATOR_LAUNCHER").as_deref() == Ok("1");
-    if launched_by_bat {
-        std::process::exit(UPDATE_EXIT_CODE);
-    }
-
     let bat_path = resolve_portable_root().join("실행 파일.bat");
     if bat_path.is_file() {
         let cmd_arg = format!("\"{}\" --apply-update", bat_path.display());
-        let _ = Command::new("cmd").args(["/C", &cmd_arg]).spawn();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", &cmd_arg]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let _ = cmd.spawn();
     }
     std::process::exit(0);
 }

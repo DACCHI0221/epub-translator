@@ -1,8 +1,12 @@
 use crate::ai::engine::PromptMessage;
 use crate::ai::gemini::GeminiCallError;
 use crate::ai::openai_compat::ThoughtTagFilter;
-use crate::ai::win_process::{assign_child_to_kill_on_close_job, create_sync_pipe};
-use crate::models::{CliModelPreset, CliTool};
+use crate::ai::win_process::{
+    assign_child_to_kill_on_close_job, create_sync_pipe, kill_child_process_tree, wait_for_cancel,
+    ScopedChildJob,
+};
+use crate::models::{CliModelPreset, CliQuotaBucket, CliTool, CliToolStatusInfo};
+use chrono::{DateTime, Local};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +14,13 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct CliStreamOutput {
+    pub text: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -55,6 +66,7 @@ pub fn detect_cli_binary(tool: CliTool, custom_path: &str) -> Option<PathBuf> {
             ],
             CliTool::Codex => vec![
                 PathBuf::from(&app_data).join("npm").join("codex.cmd"),
+                PathBuf::from(&local_app).join("Programs").join("codex").join("codex.exe"),
                 PathBuf::from(&user_profile).join(".local").join("bin").join("codex.exe"),
             ],
         };
@@ -236,13 +248,36 @@ pub fn parse_agy_stream_line(line: &str) -> (Option<String>, Option<Result<Strin
     }
 }
 
-struct KillOnDrop(Option<Child>);
+struct KillOnDrop {
+    child: Option<Child>,
+    job: Option<ScopedChildJob>,
+}
+
+impl KillOnDrop {
+    fn new(child: Child) -> Self {
+        let job = ScopedChildJob::new_for_child(&child);
+        if job.is_none() {
+            assign_child_to_kill_on_close_job(&child);
+        }
+        Self {
+            child: Some(child),
+            job,
+        }
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            kill_child_process_tree(&mut c, &mut self.job);
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+        }
+    }
+}
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-        }
+        self.kill_now();
     }
 }
 
@@ -310,8 +345,7 @@ async fn run_command_capture(
         .stderr(stderr_stdio);
 
     let child = cmd.spawn().map_err(|e| format!("실행 오류: {e}"))?;
-    assign_child_to_kill_on_close_job(&child);
-    let mut guard = KillOnDrop(Some(child));
+    let mut guard = KillOnDrop::new(child);
 
     let (stdout_tx, stdout_rx) = tokio::sync::oneshot::channel();
     let (stderr_tx, stderr_rx) = tokio::sync::oneshot::channel();
@@ -333,7 +367,7 @@ async fn run_command_capture(
     }
     #[cfg(not(windows))]
     {
-        if let Some(mut reader) = guard.0.as_mut().and_then(|c| c.stdout.take()) {
+        if let Some(mut reader) = guard.child.as_mut().and_then(|c| c.stdout.take()) {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = reader.read_to_end(&mut buf);
@@ -342,7 +376,7 @@ async fn run_command_capture(
         } else {
             let _ = stdout_tx.send(Vec::new());
         }
-        if let Some(mut reader) = guard.0.as_mut().and_then(|c| c.stderr.take()) {
+        if let Some(mut reader) = guard.child.as_mut().and_then(|c| c.stderr.take()) {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = reader.read_to_end(&mut buf);
@@ -355,26 +389,20 @@ async fn run_command_capture(
 
     let deadline = tokio::time::Instant::now() + timeout;
     let status = loop {
-        let wait_res = guard.0.as_mut().and_then(|c| c.try_wait().transpose());
+        let wait_res = guard.child.as_mut().and_then(|c| c.try_wait().transpose());
         match wait_res {
             Some(Ok(st)) => break st,
             Some(Err(e)) => return Err(format!("실행 대기 오류: {e}")),
             None => {}
         }
         if tokio::time::Instant::now() >= deadline {
-            if let Some(mut c) = guard.0.take() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                })
-                .await;
-            }
+            guard.kill_now();
             return Err(timeout_msg.to_string());
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
 
-    if let Some(mut c) = guard.0.take() {
+    if let Some(mut c) = guard.child.take() {
         let _ = tokio::task::spawn_blocking(move || c.wait()).await;
     }
     let stdout = stdout_rx.await.unwrap_or_default();
@@ -386,49 +414,451 @@ async fn run_command_capture(
     })
 }
 
-pub async fn verify_cli_tool(
-    tool: CliTool,
-    custom_path: &str,
-    model: &str,
-) -> Result<String, String> {
-    let Some(exe) = detect_cli_binary(tool, custom_path) else {
-        return Err(format!("{} 실행 파일을 찾지 못했습니다.", tool.label()));
+pub fn cli_usage_web_url(tool: CliTool) -> Option<&'static str> {
+    match tool {
+        CliTool::ClaudeCode => Some("https://claude.ai/settings/usage"),
+        CliTool::Codex => Some("https://chatgpt.com/codex/settings/usage"),
+        CliTool::Agy => None,
+    }
+}
+
+pub fn parse_claude_auth_status_json(stdout: &str) -> (Option<bool>, String) {
+    let trimmed = stdout.trim();
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return (None, String::new());
+    };
+    let Some(logged_in) = val.get("loggedIn").and_then(|v| v.as_bool()) else {
+        return (None, String::new());
+    };
+    if !logged_in {
+        return (Some(false), String::new());
+    }
+    let email = val
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sub = val
+        .get("subscriptionType")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let org = val
+        .get("orgName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let method = val
+        .get("authMethod")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none");
+
+    let label = match (email, sub.or(org)) {
+        (Some(em), Some(plan)) => format!("{em} ({plan})"),
+        (Some(em), None) => em.to_string(),
+        (None, Some(plan)) => plan.to_string(),
+        (None, None) => method.unwrap_or("로그인됨").to_string(),
+    };
+    (Some(true), label)
+}
+
+pub fn parse_codex_login_status(stdout: &str, stderr: &str, success: bool) -> (Option<bool>, String) {
+    let combined = format!("{}\n{}", stdout.trim(), stderr.trim());
+    let first_line = combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let low = combined.to_ascii_lowercase();
+    if low.contains("not logged in") || !success {
+        return (Some(false), String::new());
+    }
+    let cleaned = first_line
+        .strip_prefix("Logged in using ")
+        .or_else(|| first_line.strip_prefix("Signed in as "))
+        .unwrap_or(first_line)
+        .trim_end_matches('.')
+        .trim();
+    if cleaned.is_empty() {
+        (Some(true), "로그인됨".to_string())
+    } else {
+        (Some(true), cleaned.to_string())
+    }
+}
+
+pub fn parse_agy_login_status(stdout: &str, stderr: &str, success: bool) -> (Option<bool>, String) {
+    if !success {
+        return (Some(false), String::new());
+    }
+    let combined = format!("{}\n{}", stdout.trim(), stderr.trim());
+    let first_line = combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned = first_line
+        .strip_prefix("Signed in as ")
+        .unwrap_or(first_line)
+        .trim_end_matches('.')
+        .trim();
+    if cleaned.is_empty() {
+        (Some(true), "로그인됨".to_string())
+    } else {
+        (Some(true), cleaned.to_string())
+    }
+}
+
+fn format_reset_time_local(rfc3339: Option<&str>) -> String {
+    let Some(raw) = rfc3339.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let Ok(dt) = DateTime::parse_from_rfc3339(raw) else {
+        return String::new();
+    };
+    let local = dt.with_timezone(&Local);
+    let diff_hours = local.signed_duration_since(Local::now()).num_hours();
+    if diff_hours < 24 {
+        format!("{} 초기화", local.format("%H:%M"))
+    } else {
+        format!("{} 초기화", local.format("%m/%d %H:%M"))
+    }
+}
+
+pub fn parse_agy_usage_json(stdout: &str) -> Result<Vec<CliQuotaBucket>, String> {
+    let val: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("AGY 할당량 JSON 파싱 실패: {e}"))?;
+    let Some(groups) = val
+        .pointer("/command/data/groups")
+        .and_then(|v| v.as_array())
+    else {
+        return Err("AGY 할당량 데이터 없음".to_string());
     };
 
-    let version_args = vec!["--version".to_string()];
+    let gemini_groups: Vec<&Value> = groups
+        .iter()
+        .filter(|g| {
+            g.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("gemini"))
+        })
+        .collect();
+    let target_groups: Vec<&Value> = if gemini_groups.is_empty() {
+        groups.iter().collect()
+    } else {
+        gemini_groups
+    };
+
+    let mut ranked: Vec<(u8, CliQuotaBucket)> = Vec::new();
+    for grp in target_groups {
+        let Some(buckets) = grp.get("buckets").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for b in buckets {
+            let window = b
+                .get("window")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (rank, label) = match window.as_str() {
+                "5h" => (0u8, "5시간 잔여".to_string()),
+                "weekly" => (1u8, "주간 잔여".to_string()),
+                _ => {
+                    let name = b
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("잔여")
+                        .to_string();
+                    (2u8, name)
+                }
+            };
+            let frac = b
+                .get("remaining_fraction")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let remaining_pct = ((frac * 100.0) as f32).clamp(0.0, 100.0);
+            let reset_text =
+                format_reset_time_local(b.get("reset_time").and_then(|v| v.as_str()));
+            ranked.push((
+                rank,
+                CliQuotaBucket {
+                    label,
+                    remaining_pct,
+                    reset_text,
+                },
+            ));
+        }
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    Ok(ranked.into_iter().map(|(_, b)| b).collect())
+}
+
+pub async fn inspect_cli_status(tool: CliTool, custom_path: &str) -> CliToolStatusInfo {
+    let mut info = CliToolStatusInfo::default();
+    let Some(exe) = detect_cli_binary(tool, custom_path) else {
+        return info;
+    };
+    info.installed = true;
+    info.binary_path = Some(exe.clone());
+
+    if let Ok(ver_out) = run_command_capture(
+        &exe,
+        &["--version".to_string()],
+        Duration::from_secs(10),
+        "버전 확인 시간 초과",
+    )
+    .await
+    {
+        let stdout = String::from_utf8_lossy(&ver_out.stdout);
+        let stderr = String::from_utf8_lossy(&ver_out.stderr);
+        if let Some(line) = stdout
+            .lines()
+            .chain(stderr.lines())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+        {
+            info.version_text = line.chars().take(48).collect();
+        }
+    }
+
+    match tool {
+        CliTool::ClaudeCode => {
+            info.quota_note = "CLI 단독 조회 미지원 · /usage 또는 웹에서 확인".to_string();
+            match run_command_capture(
+                &exe,
+                &[
+                    "auth".to_string(),
+                    "status".to_string(),
+                    "--json".to_string(),
+                ],
+                Duration::from_secs(12),
+                "계정 확인 시간 초과",
+            )
+            .await
+            {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let (logged, label) = parse_claude_auth_status_json(&stdout);
+                    info.logged_in = logged;
+                    info.account_label = label;
+                    if logged.is_none() {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        if !err.is_empty() {
+                            info.error = Some(err.chars().take(160).collect());
+                        }
+                    }
+                }
+                Err(e) => info.error = Some(e),
+            }
+        }
+        CliTool::Codex => {
+            info.quota_note = "CLI 단독 조회 미지원 · /status 또는 웹에서 확인".to_string();
+            match run_command_capture(
+                &exe,
+                &["login".to_string(), "status".to_string()],
+                Duration::from_secs(12),
+                "계정 확인 시간 초과",
+            )
+            .await
+            {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let (logged, label) =
+                        parse_codex_login_status(&stdout, &stderr, out.status.success());
+                    info.logged_in = logged;
+                    info.account_label = label;
+                }
+                Err(e) => info.error = Some(e),
+            }
+        }
+        CliTool::Agy => {
+            match run_command_capture(
+                &exe,
+                &["login".to_string(), "--status".to_string()],
+                Duration::from_secs(12),
+                "계정 확인 시간 초과",
+            )
+            .await
+            {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let (logged, label) =
+                        parse_agy_login_status(&stdout, &stderr, out.status.success());
+                    info.logged_in = logged;
+                    info.account_label = label;
+                }
+                Err(e) => info.error = Some(e),
+            }
+
+            if info.logged_in == Some(true) {
+                match run_command_capture(
+                    &exe,
+                    &["usage".to_string(), "--json".to_string()],
+                    Duration::from_secs(12),
+                    "할당량 조회 시간 초과",
+                )
+                .await
+                {
+                    Ok(out) => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        match parse_agy_usage_json(&stdout) {
+                            Ok(buckets) => info.quota_buckets = buckets,
+                            Err(e) => info.quota_note = e,
+                        }
+                    }
+                    Err(e) => info.quota_note = e,
+                }
+            }
+        }
+    }
+
+    info
+}
+
+fn find_npm_cmd() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("npm.cmd");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let pf = PathBuf::from(r"C:\Program Files\nodejs\npm.cmd");
+        if pf.is_file() {
+            return Some(pf);
+        }
+    }
+    None
+}
+
+pub async fn install_cli_tool(tool: CliTool) -> Result<String, String> {
+    let (exe, args): (PathBuf, Vec<String>) = match tool {
+        CliTool::ClaudeCode => (
+            PathBuf::from("powershell.exe"),
+            vec![
+                "-NoProfile".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-Command".to_string(),
+                "irm https://claude.ai/install.ps1 | iex".to_string(),
+            ],
+        ),
+        CliTool::Codex => {
+            if let Some(npm) = find_npm_cmd() {
+                (
+                    npm,
+                    vec![
+                        "install".to_string(),
+                        "-g".to_string(),
+                        "@openai/codex".to_string(),
+                    ],
+                )
+            } else {
+                (
+                    PathBuf::from("powershell.exe"),
+                    vec![
+                        "-NoProfile".to_string(),
+                        "-ExecutionPolicy".to_string(),
+                        "Bypass".to_string(),
+                        "-Command".to_string(),
+                        "irm https://chatgpt.com/codex/install.ps1 | iex".to_string(),
+                    ],
+                )
+            }
+        }
+        CliTool::Agy => (
+            PathBuf::from("powershell.exe"),
+            vec![
+                "-NoProfile".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-Command".to_string(),
+                "irm https://antigravity.google/cli/install.ps1 | iex".to_string(),
+            ],
+        ),
+    };
+
     let output = run_command_capture(
         &exe,
-        &version_args,
-        Duration::from_secs(15),
-        "버전 확인 시간 초과 (15초)",
+        &args,
+        Duration::from_secs(180),
+        "설치 시간 초과 (180초)",
     )
     .await?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let ver_line = stdout
-        .lines()
-        .next()
-        .or_else(|| stderr.lines().next())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    if !output.status.success() && ver_line.is_empty() {
-        return Err(format!("실행 실패 ({})", output.status));
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let tail_src = if !stderr.is_empty() { stderr } else { stdout };
+        let short: String = tail_src.chars().take(200).collect();
+        return Err(if short.is_empty() {
+            format!("{} 설치 실패 ({})", tool.label(), output.status)
+        } else {
+            format!("{} 설치 실패: {short}", tool.label())
+        });
     }
 
-    let suffix = if model.trim().is_empty() {
-        String::new()
+    if let Some(found) = detect_cli_binary(tool, "") {
+        Ok(format!("설치 완료 · {}", found.display()))
     } else {
-        format!(" · {}", model.trim())
+        Ok(format!("{} 설치 명령 완료 (재실행 또는 경로 지정 필요)", tool.label()))
+    }
+}
+
+pub async fn login_cli_tool(tool: CliTool, custom_path: &str) -> Result<String, String> {
+    let Some(exe) = detect_cli_binary(tool, custom_path) else {
+        return Err(format!("{} 실행 파일을 찾지 못했습니다.", tool.label()));
     };
-    if ver_line.is_empty() {
-        Ok(format!("감지됨{suffix}"))
-    } else {
-        let short: String = ver_line.chars().take(48).collect();
-        Ok(format!("감지됨 · {short}{suffix}"))
-    }
+    let login_args: &[&str] = match tool {
+        CliTool::ClaudeCode => &["auth", "login"],
+        CliTool::Codex => &["login"],
+        CliTool::Agy => &["login"],
+    };
+
+    let tool_label = tool.label().to_string();
+    let args_owned: Vec<String> = login_args.iter().map(|s| s.to_string()).collect();
+
+    tokio::task::spawn_blocking(move || {
+        // Launch in a visible console window so browser OAuth / fallback URL prompts remain accessible.
+        let inner = format!(
+            "\"{}\" {}",
+            exe.display(),
+            args_owned.join(" ")
+        );
+        let child = Command::new("cmd.exe")
+            .args(["/C", &inner])
+            .spawn()
+            .map_err(|e| format!("{tool_label} 로그인 실행 실패: {e}"))?;
+        let mut guard = KillOnDrop::new(child);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            match guard.child.as_mut().and_then(|c| c.try_wait().transpose()) {
+                Some(Ok(st)) => {
+                    let _ = guard.child.take();
+                    return if st.success() {
+                        Ok(format!("{tool_label} 로그인 완료"))
+                    } else {
+                        Err(format!("{tool_label} 로그인 취소 또는 실패 ({st})"))
+                    };
+                }
+                Some(Err(e)) => return Err(format!("{tool_label} 로그인 대기 오류: {e}")),
+                None => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                guard.kill_now();
+                return Err(format!("{tool_label} 로그인 시간 초과 (5분)"));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    })
+    .await
+    .map_err(|e| format!("로그인 작업 오류: {e}"))?
 }
 
 pub fn parse_claude_stream_line(line: &str) -> (Option<String>, Option<Result<String, String>>) {
@@ -690,7 +1120,7 @@ pub async fn call_cli_stream<F>(
     timeout_secs: u64,
     cancel: &Arc<AtomicBool>,
     mut on_delta: F,
-) -> Result<String, GeminiCallError>
+) -> Result<CliStreamOutput, GeminiCallError>
 where
     F: FnMut(&str) -> bool,
 {
@@ -725,8 +1155,7 @@ where
     let child = cmd
         .spawn()
         .map_err(|e| GeminiCallError::Fatal(format!("{} 실행 실패: {e}", tool.label())))?;
-    assign_child_to_kill_on_close_job(&child);
-    let mut child_guard = KillOnDrop(Some(child));
+    let mut child_guard = KillOnDrop::new(child);
 
     let prompt_text = format_cli_prompt(messages);
     let stdin_payload = if tool == CliTool::Agy {
@@ -745,7 +1174,7 @@ where
         drop(writer);
     });
     #[cfg(not(windows))]
-    if let Some(mut writer) = child_guard.0.as_mut().and_then(|c| c.stdin.take()) {
+    if let Some(mut writer) = child_guard.child.as_mut().and_then(|c| c.stdin.take()) {
         std::thread::spawn(move || {
             if let Err(e) =
                 writer.write_all(stdin_payload.as_bytes()).and_then(|()| writer.flush())
@@ -765,7 +1194,7 @@ where
         let _ = stderr_tx.send(String::from_utf8_lossy(&buf).trim().to_string());
     });
     #[cfg(not(windows))]
-    if let Some(mut reader) = child_guard.0.as_mut().and_then(|c| c.stderr.take()) {
+    if let Some(mut reader) = child_guard.child.as_mut().and_then(|c| c.stderr.take()) {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = reader.read_to_end(&mut buf);
@@ -789,7 +1218,7 @@ where
     #[cfg(not(windows))]
     {
         let stdout = child_guard
-            .0
+            .child
             .as_mut()
             .and_then(|c| c.stdout.take())
             .ok_or_else(|| GeminiCallError::Transient("CLI stdout 파이프 없음".to_string()))?;
@@ -805,6 +1234,8 @@ where
     }
 
     let mut raw_text = String::new();
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
     let mut stream_error: Option<String> = None;
     let mut abort_early = false;
     let mut saw_codex_delta = false;
@@ -813,34 +1244,20 @@ where
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            if let Some(mut c) = child_guard.0.take() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                })
-                .await;
-            }
+            child_guard.kill_now();
             return Err(GeminiCallError::Cancelled);
         }
         if abort_early {
-            if let Some(mut c) = child_guard.0.take() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                })
-                .await;
-            }
+            child_guard.kill_now();
             break;
         }
         let next_line = tokio::select! {
+            _ = wait_for_cancel(cancel) => {
+                child_guard.kill_now();
+                return Err(GeminiCallError::Cancelled);
+            }
             _ = tokio::time::sleep_until(deadline) => {
-                if let Some(mut c) = child_guard.0.take() {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    })
-                    .await;
-                }
+                child_guard.kill_now();
                 return Err(GeminiCallError::Transient(format!(
                     "{} 응답 시간 초과 ({}초)",
                     tool.label(),
@@ -854,6 +1271,13 @@ where
         };
         let line = line_res
             .map_err(|e| GeminiCallError::Transient(format!("CLI stdout 읽기 실패: {e}")))?;
+        let (in_tok, out_tok) = extract_stream_usage(tool, &line);
+        if in_tok > 0 {
+            input_tokens = in_tok;
+        }
+        if out_tok > 0 {
+            output_tokens = out_tok;
+        }
         let (delta_opt, result_opt) = match tool {
             CliTool::ClaudeCode => parse_claude_stream_line(&line),
             CliTool::Codex => {
@@ -902,6 +1326,11 @@ where
         }
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        child_guard.kill_now();
+        return Err(GeminiCallError::Cancelled);
+    }
+
     if !abort_early {
         let tail = filter.flush();
         if !tail.is_empty() {
@@ -910,7 +1339,7 @@ where
         }
     }
 
-    let status = if let Some(mut c) = child_guard.0.take() {
+    let status = if let Some(mut c) = child_guard.child.take() {
         tokio::task::spawn_blocking(move || c.wait())
             .await
             .ok()
@@ -938,7 +1367,53 @@ where
             tool.label()
         )));
     }
-    Ok(raw_text)
+    Ok(CliStreamOutput {
+        text: raw_text,
+        input_tokens,
+        output_tokens,
+    })
+}
+
+fn extract_stream_usage(tool: CliTool, line: &str) -> (u64, u64) {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return (0, 0);
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return (0, 0);
+    };
+    match tool {
+        CliTool::ClaudeCode => {
+            if val.get("type").and_then(|v| v.as_str()) == Some("result") {
+                let inp = val.pointer("/usage/input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let out = val.pointer("/usage/output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                return (inp, out);
+            }
+        }
+        CliTool::Codex => {
+            if val.get("type").and_then(|v| v.as_str()) == Some("turn.completed") {
+                let inp = val.pointer("/usage/input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let out = val.pointer("/usage/output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                return (inp, out);
+            }
+        }
+        CliTool::Agy => {
+            if val.get("event").and_then(|v| v.as_str()) == Some("result") {
+                let inp = val
+                    .pointer("/usage/input_tokens")
+                    .or_else(|| val.pointer("/result/usage/input_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let out = val
+                    .pointer("/usage/output_tokens")
+                    .or_else(|| val.pointer("/result/usage/output_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                return (inp, out);
+            }
+        }
+    }
+    (0, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -974,7 +1449,7 @@ pub async fn generate_cli_text(
     )
     .await
     {
-        Ok(text) if !text.trim().is_empty() => Ok(text),
+        Ok(out) if !out.text.trim().is_empty() => Ok(out.text),
         Ok(_) => Err("빈 응답을 받았습니다.".to_string()),
         Err(GeminiCallError::DailyQuota(m))
         | Err(GeminiCallError::RateLimited(m))
@@ -1121,5 +1596,58 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
         assert_eq!(models[0].supported_efforts, vec!["low", "medium", "high"]);
         assert_eq!(models[0].max_chunk_tokens, 24576);
         assert!(models[0].default);
+    }
+
+    #[test]
+    fn test_parse_cli_auth_status_parsers() {
+        let claude_out = r#"{"loggedIn":false,"authMethod":"none"}"#;
+        assert_eq!(parse_claude_auth_status_json(claude_out), (Some(false), String::new()));
+
+        let claude_in = r#"{"loggedIn":true,"email":"a@b.com","subscriptionType":"max"}"#;
+        assert_eq!(
+            parse_claude_auth_status_json(claude_in),
+            (Some(true), "a@b.com (max)".to_string())
+        );
+
+        assert_eq!(
+            parse_codex_login_status("Logged in using ChatGPT", "", true),
+            (Some(true), "ChatGPT".to_string())
+        );
+        assert_eq!(
+            parse_codex_login_status("Not logged in", "", false),
+            (Some(false), String::new())
+        );
+
+        assert_eq!(
+            parse_agy_login_status("Signed in as gpopcn@gmail.com (Google OAuth).", "", true),
+            (Some(true), "gpopcn@gmail.com (Google OAuth)".to_string())
+        );
+        assert_eq!(
+            parse_agy_login_status("", "Not signed in", false),
+            (Some(false), String::new())
+        );
+    }
+
+    #[test]
+    fn test_parse_agy_usage_json() {
+        let sample = r#"{
+            "status":"SUCCESS",
+            "command":{"name":"usage","data":{"groups":[
+                {"name":"Gemini Models","buckets":[
+                    {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5785,"reset_time":"2027-01-03T06:23:54Z"},
+                    {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.3085,"reset_time":"2026-12-29T18:17:00Z"}
+                ]},
+                {"name":"Claude and GPT models","buckets":[
+                    {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1.0}
+                ]}
+            ]}}
+        }"#;
+        let buckets = parse_agy_usage_json(sample).expect("parse agy usage");
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].label, "5시간 잔여");
+        assert!((buckets[0].remaining_pct - 30.85).abs() < 0.2);
+        assert!(!buckets[0].reset_text.is_empty());
+        assert_eq!(buckets[1].label, "주간 잔여");
+        assert!((buckets[1].remaining_pct - 57.85).abs() < 0.2);
     }
 }

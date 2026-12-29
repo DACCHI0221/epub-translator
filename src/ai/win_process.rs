@@ -1,6 +1,8 @@
 use std::io;
 use std::process::{Child, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -41,6 +43,114 @@ fn get_or_init_kill_on_close_job() -> Option<usize> {
             Some(job.0 as usize)
         }
     })
+}
+
+pub async fn wait_for_cancel(cancel: &Arc<AtomicBool>) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub struct ScopedChildJob {
+    #[cfg(windows)]
+    handle: Option<usize>,
+}
+
+impl ScopedChildJob {
+    pub fn new_for_child(child: &Child) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use std::mem::size_of;
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            };
+
+            unsafe {
+                let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+                .is_err()
+                {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                if AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())).is_err() {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                Some(Self {
+                    handle: Some(job.0 as usize),
+                })
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Some(Self {})
+        }
+    }
+
+    pub fn terminate(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(raw) = self.handle.take() {
+                use std::ffi::c_void;
+                use windows::Win32::Foundation::{CloseHandle, HANDLE};
+                use windows::Win32::System::JobObjects::TerminateJobObject;
+                unsafe {
+                    let h = HANDLE(raw as *mut c_void);
+                    let _ = TerminateJobObject(h, 1);
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ScopedChildJob {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(raw) = self.handle.take() {
+                use std::ffi::c_void;
+                use windows::Win32::Foundation::{CloseHandle, HANDLE};
+                unsafe {
+                    let _ = CloseHandle(HANDLE(raw as *mut c_void));
+                }
+            }
+        }
+    }
+}
+
+pub fn kill_child_process_tree(child: &mut Child, job: &mut Option<ScopedChildJob>) {
+    let had_job = job.is_some();
+    if let Some(mut j) = job.take() {
+        j.terminate();
+    }
+    let _ = child.kill();
+    #[cfg(windows)]
+    if !had_job {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = had_job;
 }
 
 pub fn assign_child_to_kill_on_close_job(child: &Child) {
@@ -171,5 +281,22 @@ mod tests {
         assign_child_to_kill_on_close_job(&child);
         let status = child.wait().expect("wait cmd");
         assert!(status.success());
+    }
+
+    #[test]
+    fn test_scoped_child_job_terminates_process() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 10 127.0.0.1 >nul"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn long cmd");
+        let mut job = ScopedChildJob::new_for_child(&child);
+        assert!(job.is_some());
+        let start = std::time::Instant::now();
+        kill_child_process_tree(&mut child, &mut job);
+        let _ = child.wait();
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }

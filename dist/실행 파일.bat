@@ -8,10 +8,8 @@ set "APP_DIR=%~dp0app"
 set "EXE_PATH=%APP_DIR%\epub-translator.exe"
 set "NEW_EXE=%APP_DIR%\epub-translator.new.exe"
 set "BAK_EXE=%APP_DIR%\epub-translator.exe.bak"
-set "EPUB_TRANSLATOR_LAUNCHER=1"
 
 if /i "%~1"=="--apply-update" (
-    timeout /t 2 /nobreak >nul
     call :apply_update
     shift
 )
@@ -34,45 +32,20 @@ if errorlevel 1 (
 )
 
 :launch_app
-"%EXE_PATH%" %*
-set "EXIT_CODE=%ERRORLEVEL%"
-
-if "%EXIT_CODE%"=="42" (
-    if exist "%NEW_EXE%" (
-        echo.
-        echo [업데이트] 새 버전을 적용하는 중입니다...
-        timeout /t 1 /nobreak >nul
-        call :apply_update
-        if errorlevel 1 (
-            echo [오류] 업데이트 교체에 실패했습니다. 기존 버전으로 복구합니다.
-            pause
-        )
-        goto :launch_app
-    )
-)
-
-if not "%EXIT_CODE%"=="0" (
-    echo.
-    echo [오류] 프로그램이 비정상 종료되었습니다. (종료 코드: %EXIT_CODE%^)
-    echo.
-    pause
-    exit /b %EXIT_CODE%
-)
-
+start "" "%EXE_PATH%" %*
 exit /b 0
 
 :apply_update
 if not exist "%NEW_EXE%" exit /b 0
-if exist "%BAK_EXE%" del /f /q "%BAK_EXE%" >nul 2>&1
-if exist "%EXE_PATH%" (
-    move /y "%EXE_PATH%" "%BAK_EXE%" >nul 2>&1
-    if errorlevel 1 exit /b 1
+for /L %%i in (1,1,8) do (
+    if exist "%BAK_EXE%" del /f /q "%BAK_EXE%" >nul 2>&1
+    if exist "%EXE_PATH%" move /y "%EXE_PATH%" "%BAK_EXE%" >nul 2>&1
+    if exist "%NEW_EXE%" move /y "%NEW_EXE%" "%EXE_PATH%" >nul 2>&1
+    if exist "%EXE_PATH%" if not exist "%NEW_EXE%" (
+        if exist "%BAK_EXE%" del /f /q "%BAK_EXE%" >nul 2>&1
+        exit /b 0
+    )
+    if exist "%BAK_EXE%" if not exist "%EXE_PATH%" move /y "%BAK_EXE%" "%EXE_PATH%" >nul 2>&1
+    timeout /t 1 /nobreak >nul
 )
-move /y "%NEW_EXE%" "%EXE_PATH%" >nul 2>&1
-if errorlevel 1 (
-    if exist "%BAK_EXE%" move /y "%BAK_EXE%" "%EXE_PATH%" >nul 2>&1
-    exit /b 1
-)
-if exist "%BAK_EXE%" del /f /q "%BAK_EXE%" >nul 2>&1
-echo [업데이트] 새 버전 적용 완료. 다시 실행합니다...
-exit /b 0
+exit /b 1

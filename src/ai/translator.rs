@@ -1355,7 +1355,16 @@ async fn run_generic_backend_pipeline(
                         |delta| apply_events(parser.feed_chunk(delta)),
                     )
                     .await
-                    .map(|raw| (FinishCategory::Ok, raw))
+                    .map(|out| {
+                        if out.input_tokens > 0 || out.output_tokens > 0 {
+                            let _ = tx.send(WorkerEvent::CliTokensRecorded {
+                                tool,
+                                input_tokens: out.input_tokens,
+                                output_tokens: out.output_tokens,
+                            });
+                        }
+                        (FinishCategory::Ok, out.text)
+                    })
                 }
             };
 
@@ -1580,7 +1589,15 @@ async fn run_generic_backend_pipeline(
                         },
                     )
                     .await
-                    .map(|_| ())
+                    .map(|out| {
+                        if out.input_tokens > 0 || out.output_tokens > 0 {
+                            let _ = tx.send(WorkerEvent::CliTokensRecorded {
+                                tool,
+                                input_tokens: out.input_tokens,
+                                output_tokens: out.output_tokens,
+                            });
+                        }
+                    })
                 }
             };
             if res.is_ok() && parsed.is_none() {

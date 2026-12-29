@@ -416,13 +416,17 @@ where
     let mut resp = match ttft_deadline {
         Some(dl) if stream => {
             tokio::select! {
+                _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
                 _ = tokio::time::sleep_until(dl) => return Err(GeminiCallError::TtftTimeout),
                 r = send_req(&url, &body) => r.map_err(|e| GeminiCallError::Transient(format!("API 연결 오류: {e}")))?,
             }
         }
-        _ => send_req(&url, &body)
-            .await
-            .map_err(|e| GeminiCallError::Transient(format!("API 연결 오류: {e}")))?,
+        _ => {
+            tokio::select! {
+                _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+                r = send_req(&url, &body) => r.map_err(|e| GeminiCallError::Transient(format!("API 연결 오류: {e}")))?,
+            }
+        }
     };
 
     if !resp.status().is_success() {
@@ -444,13 +448,17 @@ where
             resp = match ttft_deadline {
                 Some(dl) if stream => {
                     tokio::select! {
+                        _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
                         _ = tokio::time::sleep_until(dl) => return Err(GeminiCallError::TtftTimeout),
                         r = send_req(&url, &body) => r.map_err(|e| GeminiCallError::Transient(format!("API 연결 오류: {e}")))?,
                     }
                 }
-                _ => send_req(&url, &body)
-                    .await
-                    .map_err(|e| GeminiCallError::Transient(format!("API 연결 오류: {e}")))?,
+                _ => {
+                    tokio::select! {
+                        _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+                        r = send_req(&url, &body) => r.map_err(|e| GeminiCallError::Transient(format!("API 연결 오류: {e}")))?,
+                    }
+                }
             };
             if !resp.status().is_success() {
                 let s2 = resp.status();
@@ -463,10 +471,10 @@ where
     }
 
     if !stream {
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| GeminiCallError::Transient(format!("응답 JSON 파싱 실패: {e}")))?;
+        let val: Value = tokio::select! {
+            _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+            r = resp.json() => r.map_err(|e| GeminiCallError::Transient(format!("응답 JSON 파싱 실패: {e}")))?,
+        };
 
         let block_reason = val
             .pointer("/promptFeedback/blockReason")
@@ -513,14 +521,21 @@ where
         let next_chunk = if !got_first_token {
             if let Some(dl) = ttft_deadline {
                 tokio::select! {
+                    _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
                     _ = tokio::time::sleep_until(dl) => return Err(GeminiCallError::TtftTimeout),
                     item = byte_stream.next() => item,
                 }
             } else {
-                byte_stream.next().await
+                tokio::select! {
+                    _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+                    item = byte_stream.next() => item,
+                }
             }
         } else {
-            byte_stream.next().await
+            tokio::select! {
+                _ = crate::ai::win_process::wait_for_cancel(cancel) => return Err(GeminiCallError::Cancelled),
+                item = byte_stream.next() => item,
+            }
         };
 
         let Some(chunk_res) = next_chunk else {

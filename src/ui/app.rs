@@ -1,4 +1,6 @@
-﻿use crate::ai::cli_runner::{detect_cli_binary, fetch_live_agy_models, verify_cli_tool};
+﻿use crate::ai::cli_runner::{
+    detect_cli_binary, fetch_live_agy_models, inspect_cli_status, install_cli_tool, login_cli_tool,
+};
 use crate::ai::gemini::{build_http_client, verify_api_key};
 use crate::ai::hardware::{detect_hardware, lookup_artifact, recommend_local_model, HardwareInfo};
 use crate::ai::local_llm::{
@@ -15,9 +17,10 @@ use crate::config::{load_config, resolve_portable_root, save_config};
 use crate::epub::{load_epub, save_epub};
 use crate::models::{
     default_cli_model_catalog, default_model_profiles, default_openai_models, ApiProvider,
-    AppConfig, BilingualConfig, BilingualSaveMode, CliModelCatalog, CliTool, EpubDocument,
-    LocalServerStatus, LogEntry, LogLevel, ModelProfile, OpenAiModelPreset, ReleaseInfo,
-    ScannedGgufModel, TranslationProvider, WorkerEvent, APP_VERSION,
+    AppConfig, BilingualConfig, BilingualSaveMode, CliModelCatalog, CliSessionTokens, CliTool,
+    CliToolStatusInfo, EpubDocument, LocalServerStatus, LogEntry, LogLevel, ModelProfile,
+    OpenAiModelPreset, ReleaseInfo, ScannedGgufModel, TranslationProvider, WorkerEvent,
+    APP_VERSION,
 };
 use crate::session::{delete_checkpoint, load_checkpoint, SessionCheckpoint};
 use crate::ui::direct_edit::{show_direct_edit_viewport, DirectEditSource, DirectEditState};
@@ -47,7 +50,7 @@ use egui::{
     Color32, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Modifiers, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, Vec2, ViewportCommand,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -97,8 +100,13 @@ pub struct EpubTranslatorApp {
     local_last_message: Option<Result<String, String>>,
     is_checking_external: bool,
     external_server_status: Option<Result<String, String>>,
-    is_checking_cli: bool,
-    cli_check_status: Option<(CliTool, Result<String, String>)>,
+    cli_statuses: HashMap<CliTool, CliToolStatusInfo>,
+    cli_checking_tool: Option<CliTool>,
+    cli_installing_tool: Option<CliTool>,
+    cli_logging_in_tool: Option<CliTool>,
+    cli_action_message: Option<(CliTool, Result<String, String>)>,
+    cli_session_tokens: HashMap<CliTool, CliSessionTokens>,
+    cli_auto_checked: HashSet<CliTool>,
     active_tab: MainView,
     tab_changed_at: Option<Instant>,
     log_open_on_translate: bool,
@@ -250,8 +258,13 @@ impl EpubTranslatorApp {
             local_last_message: None,
             is_checking_external: false,
             external_server_status: None,
-            is_checking_cli: false,
-            cli_check_status: None,
+            cli_statuses: HashMap::new(),
+            cli_checking_tool: None,
+            cli_installing_tool: None,
+            cli_logging_in_tool: None,
+            cli_action_message: None,
+            cli_session_tokens: HashMap::new(),
+            cli_auto_checked: HashSet::new(),
             active_tab: MainView::Translate,
             tab_changed_at: None,
             log_open_on_translate,
@@ -525,27 +538,75 @@ impl EpubTranslatorApp {
         });
     }
 
-    fn start_cli_check(&mut self, ctx: &egui::Context, tool: CliTool) {
-        self.persist_config();
-        self.is_checking_cli = true;
+    fn start_cli_status_refresh(&mut self, ctx: &egui::Context, tool: CliTool) {
+        if self.cli_checking_tool == Some(tool) {
+            return;
+        }
+        self.cli_auto_checked.insert(tool);
+        self.cli_checking_tool = Some(tool);
         let custom_path = self.config.cli.path_for(tool).to_string();
-        let model = self.config.cli.model_for(tool).to_string();
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         self.rt.spawn(async move {
-            match verify_cli_tool(tool, &custom_path, &model).await {
-                Ok(detail) => {
-                    let _ = tx.send(WorkerEvent::CliCheckFinished {
+            let info = inspect_cli_status(tool, &custom_path).await;
+            let _ = tx.send(WorkerEvent::CliStatusRefreshed { tool, info });
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_cli_install(&mut self, ctx: &egui::Context, tool: CliTool) {
+        if self.cli_installing_tool.is_some() {
+            return;
+        }
+        self.cli_installing_tool = Some(tool);
+        self.cli_action_message = Some((tool, Ok("설치 진행 중...".to_string())));
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            match install_cli_tool(tool).await {
+                Ok(message) => {
+                    let _ = tx.send(WorkerEvent::CliInstallFinished {
                         tool,
                         ok: true,
-                        detail,
+                        message,
                     });
                 }
-                Err(err) => {
-                    let _ = tx.send(WorkerEvent::CliCheckFinished {
+                Err(message) => {
+                    let _ = tx.send(WorkerEvent::CliInstallFinished {
                         tool,
                         ok: false,
-                        detail: err,
+                        message,
+                    });
+                }
+            }
+            repaint.request_repaint();
+        });
+    }
+
+    fn start_cli_login(&mut self, ctx: &egui::Context, tool: CliTool) {
+        if self.cli_logging_in_tool.is_some() {
+            return;
+        }
+        self.persist_config();
+        self.cli_logging_in_tool = Some(tool);
+        self.cli_action_message = Some((tool, Ok("로그인 창에서 인증을 진행하세요...".to_string())));
+        let custom_path = self.config.cli.path_for(tool).to_string();
+        let tx = self.tx.clone();
+        let repaint = ctx.clone();
+        self.rt.spawn(async move {
+            match login_cli_tool(tool, &custom_path).await {
+                Ok(message) => {
+                    let _ = tx.send(WorkerEvent::CliLoginFinished {
+                        tool,
+                        ok: true,
+                        message,
+                    });
+                }
+                Err(message) => {
+                    let _ = tx.send(WorkerEvent::CliLoginFinished {
+                        tool,
+                        ok: false,
+                        message,
                     });
                 }
             }
@@ -1412,12 +1473,12 @@ impl EpubTranslatorApp {
                     if let Some(list) = models {
                         let cnt = list.len();
                         self.remote_cli_models.agy = list;
-                        self.cli_check_status = Some((
+                        self.cli_action_message = Some((
                             CliTool::Agy,
                             Ok(format!("모델 {cnt}개 갱신됨")),
                         ));
                     } else if let Some(err) = error {
-                        self.cli_check_status = Some((CliTool::Agy, Err(err)));
+                        self.cli_action_message = Some((CliTool::Agy, Err(err)));
                     }
                 }
                 WorkerEvent::OpenAiTestFinished(results) => {
@@ -1427,12 +1488,55 @@ impl EpubTranslatorApp {
                     }
                     self.persist_config();
                 }
-                WorkerEvent::CliCheckFinished { tool, ok, detail } => {
-                    self.is_checking_cli = false;
-                    self.cli_check_status = Some((
+                WorkerEvent::CliStatusRefreshed { tool, info } => {
+                    if self.cli_checking_tool == Some(tool) {
+                        self.cli_checking_tool = None;
+                    }
+                    self.cli_statuses.insert(tool, info);
+                }
+                WorkerEvent::CliInstallFinished { tool, ok, message } => {
+                    if self.cli_installing_tool == Some(tool) {
+                        self.cli_installing_tool = None;
+                    }
+                    self.push_log(
+                        if ok { LogLevel::Success } else { LogLevel::Error },
+                        format!("[CLI 설치] {message}"),
+                    );
+                    self.cli_action_message = Some((
                         tool,
-                        if ok { Ok(detail) } else { Err(detail) },
+                        if ok { Ok(message) } else { Err(message) },
                     ));
+                    if ok {
+                        self.start_cli_status_refresh(ctx, tool);
+                    }
+                }
+                WorkerEvent::CliLoginFinished { tool, ok, message } => {
+                    if self.cli_logging_in_tool == Some(tool) {
+                        self.cli_logging_in_tool = None;
+                    }
+                    self.push_log(
+                        if ok { LogLevel::Success } else { LogLevel::Warning },
+                        format!("[CLI 로그인] {message}"),
+                    );
+                    self.cli_action_message = Some((
+                        tool,
+                        if ok { Ok(message) } else { Err(message) },
+                    ));
+                    if ok {
+                        self.start_cli_status_refresh(ctx, tool);
+                        if tool == CliTool::Agy && self.remote_cli_models.agy.is_empty() {
+                            self.start_agy_models_refresh(ctx);
+                        }
+                    }
+                }
+                WorkerEvent::CliTokensRecorded {
+                    tool,
+                    input_tokens,
+                    output_tokens,
+                } => {
+                    let entry = self.cli_session_tokens.entry(tool).or_default();
+                    entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+                    entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
                 }
                 WorkerEvent::LocalDownloadProgress {
                     target_label,
@@ -2517,6 +2621,17 @@ impl eframe::App for EpubTranslatorApp {
                                     }
                                 }
                                 MainView::Settings => {
+                                    if self.settings_tab == SettingsTab::Backend
+                                        && self.config.translation_provider
+                                            == TranslationProvider::Cli
+                                    {
+                                        let active_tool = self.config.cli.tool;
+                                        if !self.cli_auto_checked.contains(&active_tool)
+                                            && self.cli_checking_tool.is_none()
+                                        {
+                                            self.start_cli_status_refresh(ctx, active_tool);
+                                        }
+                                    }
                                     let actions = render_settings_view(
                                         ui,
                                         SettingsViewState {
@@ -2544,8 +2659,12 @@ impl eframe::App for EpubTranslatorApp {
                                             local_last_message: &self.local_last_message,
                                             is_checking_external: self.is_checking_external,
                                             external_server_status: &self.external_server_status,
-                                            is_checking_cli: self.is_checking_cli,
-                                            cli_check_status: &self.cli_check_status,
+                                            cli_statuses: &self.cli_statuses,
+                                            cli_checking_tool: self.cli_checking_tool,
+                                            cli_installing_tool: self.cli_installing_tool,
+                                            cli_logging_in_tool: self.cli_logging_in_tool,
+                                            cli_action_message: &self.cli_action_message,
+                                            cli_session_tokens: &self.cli_session_tokens,
                                             busy_translating: self.is_translating,
                                         },
                                     );
@@ -2614,7 +2733,15 @@ impl eframe::App for EpubTranslatorApp {
                                                 self.start_external_server_check(ctx);
                                             }
                                             SettingsAction::CheckCli(tool) => {
-                                                self.start_cli_check(ctx, tool);
+                                                self.persist_config();
+                                                self.cli_action_message = None;
+                                                self.start_cli_status_refresh(ctx, tool);
+                                            }
+                                            SettingsAction::InstallCli(tool) => {
+                                                self.start_cli_install(ctx, tool);
+                                            }
+                                            SettingsAction::LoginCli(tool) => {
+                                                self.start_cli_login(ctx, tool);
                                             }
                                             SettingsAction::PickCliBinary(tool) => {
                                                 if let Some(p) = rfd::FileDialog::new()
@@ -2624,6 +2751,8 @@ impl eframe::App for EpubTranslatorApp {
                                                     *self.config.cli.path_for_mut(tool) =
                                                         p.to_string_lossy().into_owned();
                                                     self.persist_config();
+                                                    self.cli_auto_checked.remove(&tool);
+                                                    self.start_cli_status_refresh(ctx, tool);
                                                 }
                                             }
                                             SettingsAction::RefreshAgyModels => {
