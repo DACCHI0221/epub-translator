@@ -14,7 +14,7 @@ use crate::models::{
     ApiProvider, AppConfig, LogLevel, ModelProfile, TranslationProvider, WorkerEvent,
 };
 use regex::Regex;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -213,6 +213,113 @@ pub async fn run_noun_extraction(
         LogLevel::Info,
         format!("[고유명사 추출] 방식: {}", cfg.active_backend_summary()),
     );
+
+    if is_local {
+        let candidates = mine_local_noun_candidates(&full_text);
+        if candidates.len() >= 12 {
+            let batch_size = 35usize;
+            let total_batches = candidates.len().div_ceil(batch_size);
+            let fast_max_tokens = (cfg.local.context_size / 3).clamp(768, 2048);
+            emit(
+                LogLevel::Info,
+                format!(
+                    "[로컬 고속 추출] 본문 스캔으로 후보 {}개 선별 → {}개 배치로 필터·번역합니다.",
+                    candidates.len(),
+                    total_batches
+                ),
+            );
+            let mut final_lines: Vec<String> = Vec::new();
+            let mut seen_orig_keys: HashSet<String> = HashSet::new();
+            for (b_idx, batch) in candidates.chunks(batch_size).enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    emit(LogLevel::Warning, "고유 명사 추출이 중지되었습니다.".to_string());
+                    let _ = tx.send(WorkerEvent::NounsExtracted {
+                        result: None,
+                        error: None,
+                    });
+                    repaint.request_repaint();
+                    return;
+                }
+                emit(
+                    LogLevel::Info,
+                    format!(
+                        " └─ 후보 필터·번역 중... ({}/{})",
+                        b_idx + 1,
+                        total_batches
+                    ),
+                );
+                let combined_prompt = format!(
+                    "아래 후보 목록에서 일본어 소설의 '등장인물 이름', '고유 지명', '작품/조직명', '특수 마법/스킬명'만 골라 한국어로 번역하세요.\n\
+                    규칙:\n\
+                    1. 일반 명사·외래어·감탄사·동사 등은 조용히 제외하고 출력하지 말 것.\n\
+                    2. 호칭(ちゃん, さん, くん, 様 등) 제거.\n\
+                    3. 괄호 후리가나가 있으면 괄호 안 발음을 최우선으로 번역 (예: 氷上(ひかみ) -> 히카미).\n\
+                    4. 출력 형식: \"원문 -> 번역\" 한 줄에 하나씩만 출력. 설명·번호·기호 금지.\n\n\
+                    후보:\n{}",
+                    batch.join("\n")
+                );
+                if let Some(raw_res) = call_noun_backend(
+                    &client,
+                    &cfg,
+                    &mut gemini_key_pool,
+                    &gemini_models,
+                    &mut openai_key_pool,
+                    local_endpoint.as_ref(),
+                    &combined_prompt,
+                    fast_max_tokens,
+                    0.1,
+                    &cancel,
+                    &tx,
+                    &repaint,
+                )
+                .await
+                {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    for line in parse_noun_translation_lines(&raw_res) {
+                        let key = line
+                            .split(" -> ")
+                            .next()
+                            .unwrap_or(&line)
+                            .trim()
+                            .to_string();
+                        if seen_orig_keys.insert(key) {
+                            final_lines.push(line);
+                        }
+                    }
+                }
+            }
+            if !final_lines.is_empty() {
+                emit(
+                    LogLevel::Success,
+                    format!(
+                        "\n고유 명사 고속 추출이 완료되었습니다 ({}개).",
+                        final_lines.len()
+                    ),
+                );
+                let _ = tx.send(WorkerEvent::NounsExtracted {
+                    result: Some(final_lines.join("\n")),
+                    error: None,
+                });
+            } else {
+                emit(LogLevel::Warning, "\n추출된 고유 명사가 없습니다.".to_string());
+                let _ = tx.send(WorkerEvent::NounsExtracted {
+                    result: None,
+                    error: None,
+                });
+            }
+            repaint.request_repaint();
+            return;
+        }
+    }
+
+    let chunks = if is_local {
+        let all_chunks = chunk_text_by_token_budget(&full_text, 2400);
+        sample_evenly_spaced_chunks(all_chunks, 4)
+    } else {
+        chunks
+    };
     emit(
         LogLevel::Info,
         format!("총 {}개 구간 분석", chunks.len()),
@@ -265,6 +372,7 @@ pub async fn run_noun_extraction(
             local_endpoint.as_ref(),
             &prompt,
             extract_max_tokens,
+            0.2,
             &cancel,
             &tx,
             &repaint,
@@ -387,6 +495,7 @@ pub async fn run_noun_extraction(
             local_endpoint.as_ref(),
             &final_prompt,
             translate_max_tokens,
+            0.2,
             &cancel,
             &tx,
             &repaint,
@@ -443,6 +552,7 @@ async fn call_noun_backend(
     local_endpoint: Option<&(String, String)>,
     prompt: &str,
     max_tokens: usize,
+    temperature: f32,
     cancel: &Arc<AtomicBool>,
     tx: &UnboundedSender<WorkerEvent>,
     repaint: &egui::Context,
@@ -474,7 +584,7 @@ async fn call_noun_backend(
                         &cfg.openai.model,
                         sys,
                         prompt,
-                        0.2,
+                        temperature,
                         max_tokens,
                         false,
                     )
@@ -505,7 +615,7 @@ async fn call_noun_backend(
                 model,
                 sys,
                 prompt,
-                0.2,
+                temperature,
                 max_tokens,
                 true,
             )
@@ -725,6 +835,190 @@ pub fn parse_noun_translation_lines(raw: &str) -> Vec<String> {
     out
 }
 
+fn sample_evenly_spaced_chunks(chunks: Vec<String>, max_count: usize) -> Vec<String> {
+    if chunks.len() <= max_count || max_count == 0 {
+        return chunks;
+    }
+    if max_count == 1 {
+        return vec![chunks[0].clone()];
+    }
+    let last = chunks.len() - 1;
+    let mut picked = Vec::with_capacity(max_count);
+    for i in 0..max_count {
+        let idx = (i * last) / (max_count - 1);
+        picked.push(chunks[idx].clone());
+    }
+    picked
+}
+
+const KATAKANA_STOPWORDS: &[&str] = &[
+    "ドア", "ベッド", "テーブル", "スマホ", "クラス", "トイレ", "テレビ", "パソコン", "メール",
+    "カード", "ゲーム", "レベル", "ボタン", "ライト", "カメラ", "ガラス", "ショック", "チャンス",
+    "タイミング", "イメージ", "ダメージ", "バランス", "パターン", "ポイント", "ページ", "リスト",
+    "ルール", "スタート", "ストップ", "クリア", "チェック", "ノイズ", "バッグ", "ポケット",
+    "ジャケット", "スカート", "シャツ", "ネクタイ", "メガネ", "コーヒー", "ジュース", "パン",
+    "ケーキ", "ミルク", "ソファー", "カーテン", "キッチン", "リビング", "マンション", "アパート",
+    "エレベーター", "ホテル", "カフェ", "コンビニ", "スーパー", "バス", "タクシー", "バイク",
+    "ニュース", "メッセージ", "ビデオ", "データ", "システム", "モニター", "マイク", "フロア",
+    "ロビー", "ステージ", "ルーム", "エリア", "ゾーン", "マップ", "ナイフ", "ロープ", "チェーン",
+    "ボックス", "ケース", "ボトル", "カップ", "グラス", "タオル", "シャワー", "マスク", "ブーツ",
+    "コート", "リボン", "リング", "ベルト", "スイッチ", "ランプ", "チャイム", "アラーム", "ミラー",
+    "ハンカチ", "メモ", "アニメ", "マンガ", "ドラマ", "ネット", "サイト", "アプリ", "ファイル",
+    "パスワード", "ロック", "ピンチ", "トラブル", "プレゼント", "テンション", "リアクション",
+    "アクション", "ポーズ", "サイン", "メンバー", "チーム", "グループ", "リーダー", "パートナー",
+    "ライバル", "ターゲット", "ミッション", "イベント", "シーン", "タイトル", "キャラ", "セリフ",
+    "ボイス", "リズム", "スタイル", "サイズ", "カラー", "デザイン", "セット", "タイプ", "モード",
+    "パワー", "スピード", "エネルギー", "ベッドルーム", "バスルーム",
+];
+
+const HONORIFIC_STOPWORDS: &[&str] = &[
+    "お兄", "お姉", "お母", "お父", "おじい", "おばあ", "みなさん", "お客", "お嬢", "ご主人",
+    "みんな", "兄", "姉", "母", "父", "旦那", "奥", "お巡り", "お医者",
+];
+
+pub fn mine_local_noun_candidates(full_text: &str) -> Vec<String> {
+    static RE_KANJI_KATA: OnceLock<Regex> = OnceLock::new();
+    static RE_RUBY_TERM: OnceLock<Regex> = OnceLock::new();
+    static RE_HONORIFIC: OnceLock<Regex> = OnceLock::new();
+    static RE_BRACKET: OnceLock<Regex> = OnceLock::new();
+    static RE_KATA: OnceLock<Regex> = OnceLock::new();
+
+    let re_kanji_kata = RE_KANJI_KATA.get_or_init(|| {
+        Regex::new(r"([一-龯々ヶヵ][一-龯々ヶヵケ]{0,3})[\s　]?([ァ-ヶー・]{2,8})")
+            .expect("valid kanji_kata regex")
+    });
+    let re_ruby = RE_RUBY_TERM.get_or_init(|| {
+        Regex::new(r"([一-龯々ヶヵ][一-龯々ヶヵケ]{0,7}\([ぁ-んァ-ヶー]{1,14}\)(?:[\s　]+[一-龯ぁ-んァ-ヶー]{1,8}|[ァ-ヶー]{2,8})?)")
+            .expect("valid ruby regex")
+    });
+    let re_hon = RE_HONORIFIC.get_or_init(|| {
+        Regex::new(r"([一-龯々ヶヵァ-ヶー・]{2,10})(?:ちゃん|くん|さん|様|殿|先輩|先生|嬢)")
+            .expect("valid honorific regex")
+    });
+    let re_bracket = RE_BRACKET.get_or_init(|| {
+        Regex::new(r"『([^』\n]{2,20})』|《([^》\n]{2,20})》|〈([^〉\n]{2,20})〉|【([^】\n]{2,20})】")
+            .expect("valid bracket regex")
+    });
+    let re_kata = RE_KATA
+        .get_or_init(|| Regex::new(r"[ァ-ヶー・]{2,12}").expect("valid kata regex"));
+
+    let mut counts: HashMap<String, (usize, usize, bool)> = HashMap::new();
+    let mut bump = |term: &str, weight: usize, keep_single: bool| {
+        let t = term.trim().trim_matches('・');
+        if t.chars().count() < 2 {
+            return;
+        }
+        let entry = counts.entry(t.to_string()).or_insert((0, 0, false));
+        entry.0 += 1;
+        if weight > entry.1 {
+            entry.1 = weight;
+        }
+        if keep_single {
+            entry.2 = true;
+        }
+    };
+
+    for caps in re_kanji_kata.captures_iter(full_text) {
+        let full = caps.get(0).map(|m| m.as_str()).unwrap_or("").trim();
+        let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let keep_single = prefix.chars().count() >= 2;
+        bump(full, 10, keep_single);
+    }
+
+    for caps in re_ruby.captures_iter(full_text) {
+        let full = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+        let has_katakana = full
+            .chars()
+            .any(|c| matches!(c, '\u{30A0}'..='\u{30FF}'));
+        let has_space_given = full.contains(' ') || full.contains('　');
+        bump(full, 7, has_katakana || has_space_given);
+    }
+
+    for caps in re_hon.captures_iter(full_text) {
+        let base = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+        if base.is_empty() || HONORIFIC_STOPWORDS.iter().any(|&s| base == s) {
+            continue;
+        }
+        bump(base, 8, true);
+    }
+
+    for caps in re_bracket.captures_iter(full_text) {
+        let inner = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .or_else(|| caps.get(4))
+            .map(|m| m.as_str())
+            .unwrap_or("")
+            .trim();
+        if inner.is_empty()
+            || inner.contains(['。', '、', '？', '！', '…', '「', '」'])
+        {
+            continue;
+        }
+        bump(inner, 5, true);
+    }
+
+    for m in re_kata.find_iter(full_text) {
+        let w = m.as_str().trim_matches('・');
+        if w.chars().count() < 2 || KATAKANA_STOPWORDS.iter().any(|&sw| w == sw) {
+            continue;
+        }
+        let entry = counts.entry(w.to_string()).or_insert((0, 0, false));
+        entry.0 += 1;
+        if 3 > entry.1 {
+            entry.1 = 3;
+        }
+    }
+
+    let mut ranked: Vec<(String, usize)> = counts
+        .into_iter()
+        .filter(|(term, (cnt, weight, keep_single))| match *weight {
+            10 => *keep_single || *cnt >= 2,
+            7 => *keep_single || *cnt >= 2,
+            8 | 5 => *cnt >= 1,
+            _ => *cnt >= 3 && !KATAKANA_STOPWORDS.iter().any(|&sw| term == sw),
+        })
+        .map(|(term, (cnt, weight, _))| (term, cnt * weight))
+        .collect();
+
+    // Sort by score descending, then prefer ruby forms and longer names
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.0.contains('(').cmp(&a.0.contains('(')))
+            .then_with(|| b.0.chars().count().cmp(&a.0.chars().count()))
+    });
+
+    let mut selected: Vec<String> = Vec::new();
+    for (term, _) in ranked {
+        let norm_t = normalize_paren_re().replace_all(&term, "").into_owned();
+        if norm_t.is_empty() {
+            continue;
+        }
+        if let Some(pos) = selected.iter().position(|existing| {
+            let norm_e = normalize_paren_re().replace_all(existing, "");
+            norm_e == norm_t
+        }) {
+            if term.contains('(') && !selected[pos].contains('(') {
+                selected[pos] = term;
+            }
+            continue;
+        }
+        let covered = selected.iter().any(|existing| {
+            let norm_e = normalize_paren_re().replace_all(existing, "");
+            norm_e.contains(&norm_t)
+        });
+        if covered {
+            continue;
+        }
+        selected.push(term);
+        if selected.len() >= 100 {
+            break;
+        }
+    }
+    selected
+}
+
 fn chunk_text_by_token_budget(text: &str, max_tokens: usize) -> Vec<String> {
     let budget = max_tokens.max(200) as f64;
     let mut chunks = Vec::new();
@@ -839,5 +1133,26 @@ Note: extracted from chapter 1
             lines,
             vec!["氷上(ひかみ) -> 히카미", "柚日咲(ゆびさき) めくる -> 유비사키 메쿠루"]
         );
+    }
+
+    #[test]
+    fn test_mine_local_noun_candidates_finds_names_ruby_and_skills() {
+        let sample = "\
+『魔法少女ノ魔女裁判』が始まる。
+城ケ崎ノアはドアを開けてベッドを見た。
+桜羽エマと氷上(ひかみ)メルルが廊下を歩く。
+アンアンちゃんとココちゃんが笑う。ココちゃんも手を振った。
+ゴクチョーが言った。ゴクチョーの声だ。ゴクチョーは頷く。
+ドア。ドア。ドア。ベッド。ベッド。ベッド。";
+        let cands = mine_local_noun_candidates(sample);
+        assert!(cands.iter().any(|c| c == "魔法少女ノ魔女裁判"));
+        assert!(cands.iter().any(|c| c == "城ケ崎ノア"));
+        assert!(cands.iter().any(|c| c == "桜羽エマ"));
+        assert!(cands.iter().any(|c| c == "氷上(ひかみ)メルル"));
+        assert!(cands.iter().any(|c| c == "アンアン"));
+        assert!(cands.iter().any(|c| c == "ココ"));
+        assert!(cands.iter().any(|c| c == "ゴクチョー"));
+        assert!(!cands.iter().any(|c| c == "ドア"));
+        assert!(!cands.iter().any(|c| c == "ベッド"));
     }
 }

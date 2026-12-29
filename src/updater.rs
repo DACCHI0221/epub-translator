@@ -601,12 +601,23 @@ mod tests {
         let cat = parse_remote_models_catalog(raw).expect("models.json must parse");
         assert_eq!(cat.gemini_models.len(), 6);
         assert_eq!(cat.openai_models.len(), 6);
-        assert_eq!(cat.cli_models.claude_code.len(), 3);
-        assert_eq!(cat.cli_models.codex.len(), 4);
-        assert_eq!(cat.cli_models.agy.len(), 6);
+        assert_eq!(cat.cli_models.claude_code.len(), 4);
+        assert_eq!(cat.cli_models.codex.len(), 5);
+        assert_eq!(cat.cli_models.agy.len(), 4);
         assert_eq!(cat.openai_models[0].id, "gpt-6-luna");
         assert_eq!(cat.cli_models.claude_code[0].id, "claude-haiku-5-5");
+        assert!(cat
+            .cli_models
+            .claude_code
+            .iter()
+            .any(|m| m.id == "claude-fable-5-2"));
         assert_eq!(cat.cli_models.codex[0].id, "gpt-6-luna");
+        assert!(cat.cli_models.codex.iter().any(|m| m.id == "gpt-6.3-astra"));
         assert_eq!(cat.cli_models.agy[0].id, "gemini-helium");
+        assert!(cat
+            .cli_models
+            .agy
+            .iter()
+            .all(|m| !m.id.to_ascii_lowercase().starts_with("claude-")));
     }
 }

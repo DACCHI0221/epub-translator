@@ -1049,6 +1049,117 @@ fn render_local_section(
             }
         }
 
+        // Precompute selected model status so top loaded-server bar & bottom bar stay in sync
+        let active_local_path = if cfg.local.model_family == LocalModelFamily::CustomGguf {
+            let p = std::path::PathBuf::from(cfg.local.custom_gguf_path.trim());
+            p.is_file().then_some(p)
+        } else {
+            lookup_artifact(cfg.local.model_family, cfg.local.quant)
+                .and_then(|a| find_artifact_local_path(&cfg.local, a, scanned))
+        };
+        let is_installed = active_local_path.is_some();
+        let is_ollama_blob = active_local_path
+            .as_deref()
+            .is_some_and(|p| is_ollama_blob_path(p, scanned));
+        let is_starting = matches!(server_status, LocalServerStatus::Starting { .. });
+        let is_loaded_same = matches!(
+            (server_status, &active_local_path),
+            (LocalServerStatus::Loaded { model_path, .. }, Some(lp)) if model_path == lp
+        );
+
+        ui.add_space(6.0);
+        // Dedicated Loaded-Server Bar (always interactive even while downloading)
+        ui.horizontal(|ui| {
+            ui.set_height(CONTROL_HEIGHT);
+            match server_status {
+                LocalServerStatus::Loaded {
+                    model_label,
+                    port,
+                    gpu_mode,
+                    ..
+                } => {
+                    let (dot_r, _) =
+                        ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 3.0, SUCCESS);
+                    ui.label(
+                        RichText::new(format!("로드됨 · {model_label}"))
+                            .font(font_medium(12.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("{gpu_mode} · :{port}"))
+                            .monospace()
+                            .size(11.5)
+                            .color(SUCCESS),
+                    );
+                }
+                LocalServerStatus::Starting { model_label } => {
+                    status_dot_label(
+                        ui,
+                        &format!("로드 중 · {model_label}"),
+                        ACCENT,
+                        TEXT_PRIMARY,
+                    );
+                }
+                LocalServerStatus::Error(_) => {
+                    status_dot_label(ui, "서버 오류", ERROR, ERROR);
+                }
+                LocalServerStatus::Stopped => {
+                    status_dot_label(ui, "로드된 모델 없음", TEXT_MUTED, TEXT_MUTED);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if is_starting {
+                    if action_button(
+                        ui,
+                        "loc_top_load_cancel",
+                        true,
+                        ButtonVariant::Danger,
+                        "로드 중단",
+                    )
+                    .clicked()
+                    {
+                        actions.push(SettingsAction::CancelLocalLoad);
+                    }
+                } else if matches!(server_status, LocalServerStatus::Loaded { .. }) {
+                    if action_button(
+                        ui,
+                        "loc_top_unload",
+                        !locked,
+                        ButtonVariant::Secondary,
+                        "언로드",
+                    )
+                    .clicked()
+                    {
+                        actions.push(SettingsAction::UnloadLocalModel);
+                    }
+                    if is_installed
+                        && !is_loaded_same
+                        && action_button(
+                            ui,
+                            "loc_top_load_switch",
+                            !locked && detected_exe.is_some(),
+                            ButtonVariant::Primary,
+                            "선택 모델 로드",
+                        )
+                        .clicked()
+                    {
+                        actions.push(SettingsAction::LoadLocalModel);
+                    }
+                } else if action_button(
+                    ui,
+                    "loc_top_load",
+                    !locked && is_installed && detected_exe.is_some(),
+                    ButtonVariant::Primary,
+                    "선택 모델 로드",
+                )
+                .clicked()
+                {
+                    actions.push(SettingsAction::LoadLocalModel);
+                }
+            });
+        });
+
         ui.add_space(10.0);
         let dir_display = resolve_models_dir(&cfg.local).to_string_lossy().into_owned();
         ui.horizontal(|ui| {
@@ -1107,29 +1218,27 @@ fn render_local_section(
                 continue;
             };
             let row_path = find_artifact_local_path(&cfg.local, active_art, scanned);
-            let q4_installed = lookup_artifact(*fam, LocalQuant::UdQ4KXl)
-                .and_then(|a| find_artifact_local_path(&cfg.local, a, scanned))
-                .is_some();
-            let q5_installed = fam.supports_q5()
-                && lookup_artifact(*fam, LocalQuant::UdQ5KXl)
+            let q4_path = lookup_artifact(*fam, LocalQuant::UdQ4KXl)
+                .and_then(|a| find_artifact_local_path(&cfg.local, a, scanned));
+            let q5_path = if fam.supports_q5() {
+                lookup_artifact(*fam, LocalQuant::UdQ5KXl)
                     .and_then(|a| find_artifact_local_path(&cfg.local, a, scanned))
-                    .is_some();
+            } else {
+                None
+            };
+            let q4_installed = q4_path.is_some();
+            let q5_installed = q5_path.is_some();
             let fit = evaluate_model_fit(hw, *fam, row_quant);
             let is_loaded = matches!(
-                (server_status, &row_path),
-                (LocalServerStatus::Loaded { model_path, .. }, Some(lp)) if model_path == lp
+                server_status,
+                LocalServerStatus::Loaded { model_path, .. }
+                    if q4_path.as_ref() == Some(model_path)
+                        || q5_path.as_ref() == Some(model_path)
+                        || row_path.as_ref() == Some(model_path)
             );
-            let is_rec = rec.family == *fam && rec.quant == row_quant;
-            let mut status_parts = vec![
-                format!("{:.2} GB", active_art.approx_size_gb),
-                fit.label().to_string(),
-            ];
-            if is_loaded {
-                status_parts.push("로드됨".to_string());
-            } else if row_path.is_some() {
-                status_parts.push("설치됨".to_string());
-            }
-            let meta_txt = status_parts.join(" · ");
+            let is_rec_fam = rec.family == *fam;
+            let is_installed_any = q4_installed || q5_installed;
+            let meta_txt = format!("{:.2} GB · {}", active_art.approx_size_gb, fit.label());
 
             let clicked_q = render_local_preset_row(
                 ui,
@@ -1140,7 +1249,10 @@ fn render_local_section(
                 cfg.local.quant,
                 q4_installed,
                 q5_installed,
-                is_loaded || is_rec,
+                is_loaded,
+                is_installed_any,
+                is_rec_fam,
+                fit,
                 !locked,
             );
             if let Some(new_q) = clicked_q {
@@ -1178,14 +1290,10 @@ fn render_local_section(
                     server_status,
                     LocalServerStatus::Loaded { model_path, .. } if model_path == &file.path
                 );
-                let meta = if is_loaded {
-                    format!("{} · 로드됨", format_bytes_short(file.size_bytes))
-                } else {
-                    format_bytes_short(file.size_bytes)
-                };
-                if flat_selectable_row(
+                let meta = format_bytes_short(file.size_bytes);
+                if render_local_extra_row(
                     ui,
-                    &format!("loc_custom_{idx}"),
+                    idx,
                     &file.display_name,
                     &meta,
                     selected,
@@ -1205,7 +1313,7 @@ fn render_local_section(
 
         ui.add_space(14.0);
 
-        // 4. Right-aligned Download / Load / Unload control bar
+        // 4. Right-aligned Download progress / Model action bar
         if let Some(dl) = download {
             let ratio = dl
                 .total_bytes
@@ -1236,35 +1344,8 @@ fn render_local_section(
                 });
             });
         } else {
-            let active_local_path = if cfg.local.model_family == LocalModelFamily::CustomGguf {
-                let p = std::path::PathBuf::from(cfg.local.custom_gguf_path.trim());
-                p.is_file().then_some(p)
-            } else {
-                lookup_artifact(cfg.local.model_family, cfg.local.quant)
-                    .and_then(|a| find_artifact_local_path(&cfg.local, a, scanned))
-            };
-            let is_installed = active_local_path.is_some();
-            let is_ollama_blob = active_local_path
-                .as_deref()
-                .is_some_and(|p| is_ollama_blob_path(p, scanned));
-            let is_starting = matches!(server_status, LocalServerStatus::Starting { .. });
-            let is_loaded_same = matches!(
-                (server_status, &active_local_path),
-                (LocalServerStatus::Loaded { model_path, .. }, Some(lp)) if model_path == lp
-            );
-
             ui.horizontal(|ui| {
                 ui.set_height(CONTROL_HEIGHT);
-                if is_starting {
-                    status_dot_label(ui, "서버 시작 중", ACCENT, TEXT_SECONDARY);
-                } else if let LocalServerStatus::Loaded { port, gpu_mode, .. } = server_status {
-                    status_dot_label(
-                        ui,
-                        &format!("로드됨 · {gpu_mode} · :{port}"),
-                        SUCCESS,
-                        TEXT_PRIMARY,
-                    );
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_starting {
                         if action_button(
@@ -2180,6 +2261,34 @@ fn matches_any_preset_artifact(m: &ScannedGgufModel) -> bool {
     })
 }
 
+fn paint_inline_tag(
+    ui: &mut Ui,
+    left_x: f32,
+    center_y: f32,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) -> f32 {
+    let font_id = font_medium(10.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font_id.clone(), fg);
+    let w = galley.size().x + 10.0;
+    let h = 18.0_f32;
+    let rect = Rect::from_min_size(Pos2::new(left_x, center_y - h * 0.5), Vec2::new(w, h));
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(RADIUS_CONTROL),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, text, font_id, fg);
+    w + 6.0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_local_preset_row(
     ui: &mut Ui,
@@ -2190,15 +2299,18 @@ fn render_local_preset_row(
     selected_quant: LocalQuant,
     q4_installed: bool,
     q5_installed: bool,
-    emphasize_meta: bool,
+    is_loaded: bool,
+    is_installed_any: bool,
+    is_recommended: bool,
+    fit: crate::ai::hardware::ModelFit,
     enabled: bool,
 ) -> Option<LocalQuant> {
     let w = ui.available_width().max(180.0);
-    let h = 40.0_f32;
+    let h = 42.0_f32;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
 
-    let meta_col_w = 196.0_f32;
-    let q_zone_w = if fam.supports_q5() { 166.0_f32 } else { 70.0_f32 };
+    let meta_col_w = 136.0_f32;
+    let q_zone_w = if fam.supports_q5() { 188.0_f32 } else { 88.0_f32 };
     let body_right = (rect.right() - meta_col_w - q_zone_w - 22.0).max(rect.left() + 80.0);
     let body_rect = Rect::from_min_max(rect.min, Pos2::new(body_right, rect.bottom()));
 
@@ -2212,44 +2324,112 @@ fn render_local_preset_row(
     }
 
     if ui.is_rect_visible(rect) {
-        if enabled && body_resp.hovered() {
+        if is_loaded {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x09, 0x16, 0x10));
+        } else if enabled && body_resp.hovered() {
             ui.painter()
                 .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x10, 0x10, 0x10));
         }
-        if selected_fam {
+        if is_loaded {
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
+                CornerRadius::ZERO,
+                SUCCESS,
+            );
+        } else if selected_fam {
             ui.painter().rect_filled(
                 Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
                 CornerRadius::ZERO,
                 ACCENT,
             );
         }
+
+        let mut text_x = rect.left() + 12.0;
+        if is_loaded {
+            ui.painter()
+                .circle_filled(Pos2::new(text_x + 3.0, rect.center().y), 3.0, SUCCESS);
+            text_x += 12.0;
+        } else if is_installed_any {
+            ui.painter()
+                .circle_filled(Pos2::new(text_x + 3.0, rect.center().y), 2.5, TEXT_PRIMARY);
+            text_x += 11.0;
+        }
+
+        let name_font = if selected_fam || is_loaded || is_recommended {
+            font_medium(13.0)
+        } else {
+            egui::FontId::proportional(13.0)
+        };
+        let name_color = if !enabled {
+            TEXT_DISABLED
+        } else if is_loaded || selected_fam || is_installed_any {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        let name_galley =
+            ui.painter()
+                .layout_no_wrap(display_name.to_string(), name_font.clone(), name_color);
         ui.painter().text(
-            Pos2::new(rect.left() + 12.0, rect.center().y),
+            Pos2::new(text_x, rect.center().y),
             Align2::LEFT_CENTER,
             display_name,
-            if selected_fam {
-                font_medium(13.0)
-            } else {
-                egui::FontId::proportional(13.0)
-            },
-            if !enabled {
-                TEXT_DISABLED
-            } else if selected_fam {
-                TEXT_PRIMARY
-            } else {
-                TEXT_SECONDARY
-            },
+            name_font,
+            name_color,
         );
+        let mut tag_x = text_x + name_galley.size().x + 8.0;
+
+        if is_loaded {
+            tag_x += paint_inline_tag(
+                ui,
+                tag_x,
+                rect.center().y,
+                "로드됨",
+                SUCCESS,
+                Color32::from_rgb(0x0D, 0x24, 0x19),
+                Color32::from_rgb(0x25, 0x64, 0x45),
+            );
+        } else if is_installed_any {
+            tag_x += paint_inline_tag(
+                ui,
+                tag_x,
+                rect.center().y,
+                "설치됨",
+                TEXT_PRIMARY,
+                Color32::from_rgb(0x1A, 0x1A, 0x1A),
+                Color32::from_rgb(0x48, 0x48, 0x48),
+            );
+        }
+        if is_recommended {
+            let _ = paint_inline_tag(
+                ui,
+                tag_x,
+                rect.center().y,
+                "추천",
+                WARNING,
+                Color32::from_rgb(0x21, 0x19, 0x09),
+                Color32::from_rgb(0x78, 0x57, 0x19),
+            );
+        }
+
+        let meta_color = if is_loaded {
+            SUCCESS
+        } else {
+            match fit {
+                crate::ai::hardware::ModelFit::RecommendedGpu
+                | crate::ai::hardware::ModelFit::FitsGpu => TEXT_PRIMARY,
+                crate::ai::hardware::ModelFit::RecommendedHybrid
+                | crate::ai::hardware::ModelFit::FitsHybrid => TEXT_SECONDARY,
+                _ => TEXT_MUTED,
+            }
+        };
         ui.painter().text(
             Pos2::new(rect.right() - 4.0, rect.center().y),
             Align2::RIGHT_CENTER,
             meta_txt,
             egui::FontId::monospace(11.0),
-            if emphasize_meta {
-                TEXT_PRIMARY
-            } else {
-                TEXT_MUTED
-            },
+            meta_color,
         );
     }
 
@@ -2266,7 +2446,7 @@ fn render_local_preset_row(
         });
     }
 
-    // Inline quantization toggles on each model row (fixed column alignment)
+    // Inline quantization toggles on each model row (fixed column alignment + installed green dot)
     let q_right = rect.right() - meta_col_w - 16.0;
     let quant_opts: &[(LocalQuant, &str, bool)] = if fam.supports_q5() {
         &[
@@ -2282,15 +2462,16 @@ fn render_local_preset_row(
         let active = selected_fam && (q == selected_quant || !fam.supports_q5());
         let g = ui.painter().layout_no_wrap(
             lbl.to_string(),
-            if active {
+            if active || installed {
                 font_medium(f_sz)
             } else {
                 egui::FontId::monospace(f_sz)
             },
             TEXT_PRIMARY,
         );
-        let bw = g.size().x + 8.0;
-        let qr = Rect::from_min_size(Pos2::new(cur_right - bw, rect.top() + 9.0), Vec2::new(bw, 22.0));
+        let dot_pad = if installed { 9.0 } else { 0.0 };
+        let bw = g.size().x + 8.0 + dot_pad;
+        let qr = Rect::from_min_size(Pos2::new(cur_right - bw, rect.top() + 10.0), Vec2::new(bw, 22.0));
         let q_resp = ui.interact(
             qr,
             Id::new(("loc_row_q", fam as u8, q as u8)),
@@ -2304,18 +2485,24 @@ fn render_local_preset_row(
         } else if active {
             TEXT_PRIMARY
         } else if installed {
-            TEXT_SECONDARY
+            TEXT_PRIMARY
         } else if q_resp.hovered() {
             TEXT_PRIMARY
         } else {
             TEXT_MUTED
         };
         if ui.is_rect_visible(qr) {
+            let mut lx = qr.left() + 4.0;
+            if installed {
+                ui.painter()
+                    .circle_filled(Pos2::new(lx + 2.5, qr.center().y), 2.5, SUCCESS);
+                lx += dot_pad;
+            }
             ui.painter().text(
-                qr.center(),
-                Align2::CENTER_CENTER,
+                Pos2::new(lx, qr.center().y),
+                Align2::LEFT_CENTER,
                 lbl,
-                if active {
+                if active || installed {
                     font_medium(f_sz)
                 } else {
                     egui::FontId::monospace(f_sz)
@@ -2328,77 +2515,112 @@ fn render_local_preset_row(
                         Pos2::new(qr.left() + 4.0, qr.bottom() - 1.0),
                         Pos2::new(qr.right() - 4.0, qr.bottom() - 1.0),
                     ],
-                    Stroke::new(1.5_f32, ACCENT),
+                    Stroke::new(2.0_f32, ACCENT),
                 );
             }
         }
         if enabled && q_resp.clicked() {
             chosen = Some(q);
         }
-        cur_right -= bw + 8.0;
+        cur_right -= bw + 10.0;
     }
 
     chosen
 }
 
-fn flat_selectable_row(
+fn render_local_extra_row(
     ui: &mut Ui,
-    _id_salt: &str,
+    idx: usize,
     left_title: &str,
     right_meta: &str,
     selected: bool,
-    emphasize_meta: bool,
+    is_loaded: bool,
     enabled: bool,
 ) -> bool {
     let w = ui.available_width().max(100.0);
-    let h = 38.0_f32;
+    let h = 40.0_f32;
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(w, h),
         if enabled { Sense::click() } else { Sense::hover() },
     );
+    let _ = idx;
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if ui.is_rect_visible(rect) {
-        if resp.hovered() && enabled {
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x10, 0x10, 0x10));
+        if is_loaded {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x09, 0x16, 0x10));
+        } else if resp.hovered() && enabled {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x10, 0x10, 0x10));
         }
-        if selected {
+        if is_loaded {
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
+                CornerRadius::ZERO,
+                SUCCESS,
+            );
+        } else if selected {
             ui.painter().rect_filled(
                 Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
                 CornerRadius::ZERO,
                 ACCENT,
             );
         }
-        let title_color = if !enabled {
-            TEXT_DISABLED
-        } else if selected {
-            TEXT_PRIMARY
-        } else {
-            TEXT_SECONDARY
-        };
-        let title_font = if selected {
+        let mut text_x = rect.left() + 12.0;
+        let dot_color = if is_loaded { SUCCESS } else { TEXT_PRIMARY };
+        ui.painter()
+            .circle_filled(Pos2::new(text_x + 3.0, rect.center().y), 2.5, dot_color);
+        text_x += 12.0;
+        let title_font = if selected || is_loaded {
             font_medium(13.0)
         } else {
             egui::FontId::proportional(13.0)
         };
+        let title_color = if !enabled {
+            TEXT_DISABLED
+        } else {
+            TEXT_PRIMARY
+        };
+        let name_galley =
+            ui.painter()
+                .layout_no_wrap(left_title.to_string(), title_font.clone(), title_color);
         ui.painter().text(
-            Pos2::new(rect.left() + 12.0, rect.center().y),
+            Pos2::new(text_x, rect.center().y),
             Align2::LEFT_CENTER,
             left_title,
             title_font,
             title_color,
         );
+        let tag_x = text_x + name_galley.size().x + 8.0;
+        if is_loaded {
+            let _ = paint_inline_tag(
+                ui,
+                tag_x,
+                rect.center().y,
+                "로드됨",
+                SUCCESS,
+                Color32::from_rgb(0x0D, 0x24, 0x19),
+                Color32::from_rgb(0x25, 0x64, 0x45),
+            );
+        } else {
+            let _ = paint_inline_tag(
+                ui,
+                tag_x,
+                rect.center().y,
+                "설치됨",
+                TEXT_PRIMARY,
+                Color32::from_rgb(0x1A, 0x1A, 0x1A),
+                Color32::from_rgb(0x48, 0x48, 0x48),
+            );
+        }
         ui.painter().text(
             Pos2::new(rect.right() - 4.0, rect.center().y),
             Align2::RIGHT_CENTER,
             right_meta,
             egui::FontId::monospace(11.5),
-            if emphasize_meta {
-                TEXT_PRIMARY
-            } else {
-                TEXT_MUTED
-            },
+            if is_loaded { SUCCESS } else { TEXT_SECONDARY },
         );
     }
     enabled && resp.clicked()

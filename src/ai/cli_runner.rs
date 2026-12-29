@@ -439,7 +439,8 @@ pub fn parse_agy_models_output(stdout: &str) -> Vec<CliModelPreset> {
             continue;
         };
         let label_raw = parts.next().map(str::trim).unwrap_or(slug);
-        if slug.contains("orchestrator") {
+        let slug_low = slug.to_ascii_lowercase();
+        if slug_low.contains("orchestrator") || slug_low.starts_with("claude-") {
             continue;
         }
 
@@ -898,14 +899,11 @@ claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
 claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
 ";
         let models = parse_agy_models_output(sample);
-        assert_eq!(models.len(), 2);
+        assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "gemini-helium");
         assert_eq!(models[0].label, "Gemini Helium");
         assert_eq!(models[0].supported_efforts, vec!["low", "medium", "high"]);
         assert_eq!(models[0].max_chunk_tokens, 24576);
         assert!(models[0].default);
-        assert_eq!(models[1].id, "claude-sonnet-5-5");
-        assert_eq!(models[1].max_chunk_tokens, 16384);
-        assert_eq!(models[1].supported_efforts, vec!["low", "high"]);
     }
 }

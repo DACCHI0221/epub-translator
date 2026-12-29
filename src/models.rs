@@ -236,6 +236,7 @@ pub fn default_cli_model_catalog() -> CliModelCatalog {
     CliModelCatalog {
         claude_code: vec![
             cli_preset("claude-haiku-5-5", "Claude Haiku 5.5", true, 16384),
+            cli_preset("claude-fable-5-2", "Claude Fable 5.2", false, 16384),
             cli_preset("claude-sonnet-5-6", "Claude Sonnet 5.6", false, 16384),
             cli_preset("claude-opus-5-6", "Claude Opus 5.6", false, 16384),
         ],
@@ -244,14 +245,13 @@ pub fn default_cli_model_catalog() -> CliModelCatalog {
             cli_preset("gpt-6.1-terra", "GPT-6.1 Terra", false, 24576),
             cli_preset("gpt-6.2-sol", "GPT-6.2 Sol", false, 24576),
             cli_preset("gpt-6.2-astra", "GPT-6.2 Astra", false, 24576),
+            cli_preset("gpt-6.3-astra", "GPT-6.3 Astra", false, 24576),
         ],
         agy: vec![
             cli_preset("gemini-helium", "Gemini Helium", true, 24576),
             cli_preset("gemini-4-hydrogen", "Gemini 4 Hydrogen", false, 24576),
             cli_preset("gemini-4-neon", "Gemini 4 Neon", false, 24576),
             cli_preset("gemini-4-carbon", "Gemini 4 Carbon", false, 24576),
-            cli_preset("claude-sonnet-5-5", "Claude Sonnet 5.5", false, 16384),
-            cli_preset("claude-opus-5-5", "Claude Opus 5.5", false, 16384),
         ],
     }
 }

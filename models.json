@@ -141,6 +141,14 @@
         "max_chunk_tokens": 16384
       },
       {
+        "id": "claude-fable-5-2",
+        "label": "Claude Fable 5.2",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 16384
+      },
+      {
         "id": "claude-sonnet-5-6",
         "label": "Claude Sonnet 5.6",
         "default": false,
@@ -189,6 +197,14 @@
         "default_effort": "low",
         "supported_efforts": ["low", "medium", "high"],
         "max_chunk_tokens": 24576
+      },
+      {
+        "id": "gpt-6.3-astra",
+        "label": "GPT-6.3 Astra",
+        "default": false,
+        "default_effort": "low",
+        "supported_efforts": ["low", "medium", "high"],
+        "max_chunk_tokens": 24576
       }
     ],
     "agy": [
@@ -223,22 +239,6 @@
         "default_effort": "low",
         "supported_efforts": ["low", "medium", "high"],
         "max_chunk_tokens": 24576
-      },
-      {
-        "id": "claude-sonnet-5-5",
-        "label": "Claude Sonnet 5.5",
-        "default": false,
-        "default_effort": "low",
-        "supported_efforts": ["low", "medium", "high"],
-        "max_chunk_tokens": 16384
-      },
-      {
-        "id": "claude-opus-5-5",
-        "label": "Claude Opus 5.5",
-        "default": false,
-        "default_effort": "low",
-        "supported_efforts": ["low", "medium", "high"],
-        "max_chunk_tokens": 16384
       }
     ]
   }
