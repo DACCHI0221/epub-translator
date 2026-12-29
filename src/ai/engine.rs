@@ -287,7 +287,7 @@ pub fn build_translation_prompt(
     let system_content = format!(
         "[공리]\n\
 입력: 원문 섹션이 주어짐. 번역 섹션이 함께 주어질 수도 있으며, 기존 번역문이므로 그 다음 줄부터 마저 번역.\n\
-출력: 다른 어떠한 응답도 없이 한국어 번역 결과만을 즉시 제공. HTML 구조를 훼손하거나 삭제하지 않고 그대로 유지. 반드시 </main>으로 종료.{lookahead_note}\n\
+출력: 다른 어떠한 응답도 없이 <main id=\"번역\">으로 시작해 한국어 번역 결과만을 즉시 제공하고 반드시 </main>으로 종료. HTML 구조를 훼손하거나 삭제하지 않고 그대로 유지.{lookahead_note}\n\
 \n\
 섹션: <main id=\"섹션유형\">...</main> 형식.\n\
 원문 섹션: 각 줄은 <p id=\"ID\">원문</p> 형식. 번역 시 <p id=\"ID\"> 부분은 반드시 그대로 유지.\n\
@@ -442,11 +442,18 @@ pub enum StreamLineEvent {
     ChapterSeparator,
 }
 
+fn contains_hangul(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0xAC00..=0xD7AF | 0x3130..=0x318F))
+}
+
 #[derive(Debug)]
 pub struct XmlLineStreamParser {
     line_buf: String,
     pending_p: Option<String>,
     in_section: Option<String>,
+    orig_section_is_korean: bool,
+    pending_orig_events: Vec<StreamLineEvent>,
     context_count: usize,
     stopped: bool,
 }
@@ -457,6 +464,8 @@ impl XmlLineStreamParser {
             line_buf: String::new(),
             pending_p: None,
             in_section: None,
+            orig_section_is_korean: false,
+            pending_orig_events: Vec::new(),
             context_count,
             stopped: false,
         }
@@ -481,13 +490,16 @@ impl XmlLineStreamParser {
                     }
                     if starts_tag_boundary(trimmed) {
                         let prev = self.pending_p.take().unwrap_or_default();
-                        if let Some(ev) = self.process_line(&prev) {
+                        for ev in self.process_line(&prev) {
                             let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
                             events.push(ev);
                             if is_sep {
                                 self.stopped = true;
                                 break;
                             }
+                        }
+                        if self.stopped {
+                            break;
                         }
                         // Fall through to handle `trimmed` normally
                     } else {
@@ -501,13 +513,16 @@ impl XmlLineStreamParser {
                             .is_some_and(has_closing_p);
                         if is_closed {
                             let completed = self.pending_p.take().unwrap_or_default();
-                            if let Some(ev) = self.process_line(&completed) {
+                            for ev in self.process_line(&completed) {
                                 let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
                                 events.push(ev);
                                 if is_sep {
                                     self.stopped = true;
                                     break;
                                 }
+                            }
+                            if self.stopped {
+                                break;
                             }
                         }
                         continue;
@@ -526,13 +541,16 @@ impl XmlLineStreamParser {
                     continue;
                 }
 
-                if let Some(ev) = self.process_line(trimmed) {
+                for ev in self.process_line(trimmed) {
                     let is_sep = matches!(ev, StreamLineEvent::ChapterSeparator);
                     events.push(ev);
                     if is_sep {
                         self.stopped = true;
                         break;
                     }
+                }
+                if self.stopped {
+                    break;
                 }
             }
             if self.stopped {
@@ -562,25 +580,50 @@ impl XmlLineStreamParser {
         if !has_closing_p(&combined) {
             return Vec::new();
         }
-        self.process_line(&combined).into_iter().collect()
+        self.process_line(&combined)
     }
 
-    fn process_line(&mut self, raw_line: &str) -> Option<StreamLineEvent> {
+    fn emit_orig_section_event(&mut self, ev: StreamLineEvent) -> Vec<StreamLineEvent> {
+        if matches!(ev, StreamLineEvent::ChapterSeparator) {
+            self.pending_orig_events.clear();
+            return vec![ev];
+        }
+        if self.orig_section_is_korean {
+            return vec![ev];
+        }
+        let has_kr = match &ev {
+            StreamLineEvent::Translated { text, .. } => contains_hangul(text),
+            StreamLineEvent::ChapterSeparator => false,
+        };
+        if has_kr {
+            self.orig_section_is_korean = true;
+            let mut out = std::mem::take(&mut self.pending_orig_events);
+            out.push(ev);
+            out
+        } else {
+            self.pending_orig_events.push(ev);
+            Vec::new()
+        }
+    }
+
+    fn process_line(&mut self, raw_line: &str) -> Vec<StreamLineEvent> {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
-            return None;
+            return Vec::new();
         }
         if trimmed.contains("<hr id=\"ChapterSeparator\"")
             || trimmed.contains("<hr id='ChapterSeparator'")
         {
-            return Some(StreamLineEvent::ChapterSeparator);
+            return vec![StreamLineEvent::ChapterSeparator];
         }
         let lower = trimmed.to_ascii_lowercase();
         let ends_main = lower.contains("</main>");
         let has_p_tag = lower.contains("<p>") || lower.contains("<p ");
         if ends_main && !has_p_tag && !main_open_re().is_match(trimmed) {
             self.in_section = None;
-            return None;
+            self.orig_section_is_korean = false;
+            self.pending_orig_events.clear();
+            return Vec::new();
         }
         let stripped = if ends_main {
             main_strip_re().replace_all(trimmed, "")
@@ -595,20 +638,30 @@ impl XmlLineStreamParser {
             let rest_clean = main_strip_re().replace_all(rest_raw, "");
             let rest = rest_clean.trim();
             self.in_section = Some(sec_id);
-            if rest.is_empty()
-                || matches!(self.in_section.as_deref(), Some("원문") | Some("후속원문"))
-            {
-                None
-            } else {
+            self.orig_section_is_korean = false;
+            self.pending_orig_events.clear();
+            if rest.is_empty() || self.in_section.as_deref() == Some("후속원문") {
+                Vec::new()
+            } else if self.in_section.as_deref() == Some("원문") {
                 self.extract_p_line(rest)
+                    .map(|ev| self.emit_orig_section_event(ev))
+                    .unwrap_or_default()
+            } else {
+                self.extract_p_line(rest).into_iter().collect()
             }
-        } else if matches!(self.in_section.as_deref(), Some("원문") | Some("후속원문")) {
-            None
-        } else {
+        } else if self.in_section.as_deref() == Some("후속원문") {
+            Vec::new()
+        } else if self.in_section.as_deref() == Some("원문") {
             self.extract_p_line(work_line)
+                .map(|ev| self.emit_orig_section_event(ev))
+                .unwrap_or_default()
+        } else {
+            self.extract_p_line(work_line).into_iter().collect()
         };
         if ends_main {
             self.in_section = None;
+            self.orig_section_is_korean = false;
+            self.pending_orig_events.clear();
         }
         res
     }
@@ -1254,6 +1307,58 @@ mod tests {
         let mut p3 = XmlLineStreamParser::new(0);
         assert!(p3
             .feed_chunk("<main id=\"후속원문\"><p>참고</p></main>\n")
+            .is_empty());
+    }
+
+    #[test]
+    fn test_stream_parser_accepts_korean_inside_mirrored_orig_main_and_skips_japanese_echo() {
+        let mut p1 = XmlLineStreamParser::new(0);
+        let evs1 = p1.feed_chunk(
+            "<main id=\"원문\">\n<p id=\"1\">Prologue</p>\n<p id=\"2\">본 전자책을 보여주는...</p>\n<p id=\"3\">세로쓰기로...</p>\n</main>\n",
+        );
+        assert_eq!(
+            evs1,
+            vec![
+                StreamLineEvent::Translated {
+                    rel_idx: Some(0),
+                    text: "Prologue".to_string()
+                },
+                StreamLineEvent::Translated {
+                    rel_idx: Some(1),
+                    text: "본 전자책을 보여주는...".to_string()
+                },
+                StreamLineEvent::Translated {
+                    rel_idx: Some(2),
+                    text: "세로쓰기로...".to_string()
+                },
+            ]
+        );
+
+        let mut p2 = XmlLineStreamParser::new(0);
+        let evs2 = p2.feed_chunk(
+            "<main id=\"원문\">\n<p id=\"1\">魔法少女ノ魔女裁判</p>\n</main>\n<main id=\"번역\">\n<p id=\"1\">마법소녀의 마녀재판</p>\n</main>\n",
+        );
+        assert_eq!(
+            evs2,
+            vec![StreamLineEvent::Translated {
+                rel_idx: Some(0),
+                text: "마법소녀의 마녀재판".to_string()
+            }]
+        );
+
+        let mut p3 = XmlLineStreamParser::new(0);
+        let evs3 = p3.feed_chunk("<main id=\"원문\"><p id=\"1\">한국어 한 줄</p></main>\n");
+        assert_eq!(
+            evs3,
+            vec![StreamLineEvent::Translated {
+                rel_idx: Some(0),
+                text: "한국어 한 줄".to_string()
+            }]
+        );
+
+        let mut p4 = XmlLineStreamParser::new(0);
+        assert!(p4
+            .feed_chunk("<main id=\"후속원문\">\n<p>한국어라도 무시</p>\n</main>\n")
             .is_empty());
     }
 
